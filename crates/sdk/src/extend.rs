@@ -289,6 +289,7 @@ schema_values!(
     abi::ShipCollision,
     abi::MusicSource,
     abi::DimensionChange,
+    abi::TransferResult,
     abi::WeatherTick,
     abi::Spawned,
     abi::Removed,
@@ -392,6 +393,7 @@ pub mod actions {
     pub static HURT: Action<abi::Hurt> = Action::named(a::HURT);
     pub static DIE: Action<abi::Death> = Action::named(a::DIE);
     pub static PICKUP_ITEM: Action<abi::Pickup> = Action::named(a::PICKUP_ITEM);
+    pub static TRANSFER_RESULT: Action<abi::TransferResult> = Action::named(a::TRANSFER_RESULT);
     pub static ENTER_DIMENSION: Action<abi::DimensionChange> = Action::named(a::ENTER_DIMENSION);
     pub static CHAT: Action<abi::ChatMessage> = Action::named(a::CHAT);
     /// Asked with `entity` the rider, `other` the mount, `amount` the seat.

@@ -63,6 +63,7 @@ pub static HOST: Host = Host {
     entity_in_reach,
     raycast,
     entities_in,
+    mobile_entities,
     in_liquid,
     entity_swing_strength,
     entity_use_item,
@@ -137,6 +138,7 @@ pub static HOST: Host = Host {
     launch_option: crate::app::api::launch_option,
     send_packet,
     entity_teleport,
+    entity_transfer,
     set_day_time,
     day_time,
     skip_ticks,
@@ -1053,6 +1055,7 @@ unsafe extern "C" fn entity_set(w: *mut abi::WorldCtx, id: u64, set: u32, s: *co
         let pos = crate::world::dvec(s.pos);
         let teleport = set & es::POS != 0 && pos.is_finite();
         if teleport && !player {
+            e.relocation = e.relocation.wrapping_add(1);
             e.pos = place.to_world(pos);
         }
         let vel = crate::world::dvec(s.vel);
@@ -1284,6 +1287,20 @@ unsafe extern "C" fn component(w: *mut abi::WorldCtx, id: u64, comp: u32) -> *mu
     }
 }
 
+unsafe extern "C" fn mobile_entities(w: *mut abi::WorldCtx, out: *mut u64, max: usize) -> usize {
+    // SAFETY: the callback owns a live region and provides space for at least max IDs.
+    let region = unsafe { dim(w) };
+    let mut count = 0;
+    for e in region.entities.list.iter().filter(|e| e.in_world()) {
+        if count < max {
+            // SAFETY: count is within the caller's output buffer.
+            unsafe { out.add(count).write(e.id) };
+        }
+        count += 1;
+    }
+    count
+}
+
 unsafe extern "C" fn player_count(w: *mut abi::WorldCtx) -> u32 {
     unsafe { dim(w).visible_players().len() as u32 }
 }
@@ -1459,6 +1476,19 @@ unsafe extern "C" fn skip_ticks(w: *mut abi::WorldCtx, ticks: u64) {
         d.events
             .push(crate::server::DimEvent::SkipTicks { dim: d.id, ticks })
     }
+}
+
+unsafe extern "C" fn entity_transfer(w: *mut abi::WorldCtx, id: u64, transfer: *const abi::EntityTransfer) -> u32 {
+    // SAFETY: SDK callbacks supply a live world context and a readable descriptor.
+    let d = unsafe { dim(w) };
+    let Some(transfer) = (unsafe { transfer.as_ref() }) else { return 0 };
+    let Some(e) = d.entities.get(id).filter(|e| e.in_world()) else { return 0 };
+    if !transfer.valid() || transfer.dimension as usize >= content().dims.len() {
+        return 0;
+    }
+    d.events
+        .push(crate::server::DimEvent::Transfer { from: d.id, origin: e.pos, id, transfer: *transfer });
+    1
 }
 
 unsafe extern "C" fn entity_teleport(w: *mut abi::WorldCtx, id: u64, to: u32, pos: *const abi::Vec3) {

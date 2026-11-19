@@ -345,6 +345,7 @@ pub unsafe extern "C" fn client_set_player(c: *mut abi::ClientCtx, control: *con
         let ctl = *control;
         let p = &mut g.client.player;
         if ctl.mask & m::POS != 0 && crate::world::dvec(ctl.pos).is_finite() {
+            p.relocation = p.relocation.wrapping_add(1);
             p.pos = crate::world::dvec(ctl.pos);
             p.prev = p.pos;
         }

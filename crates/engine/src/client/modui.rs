@@ -714,6 +714,7 @@ pub unsafe extern "C" fn client_entity(c: *mut abi::ClientCtx, id: u64, out: *mu
         let content = crate::content::content();
         if id == cl.player_id || id == 0 {
             let state = abi::EntityState {
+                relocation: cl.player.relocation,
                 kind: content.game.player_kind,
                 pos: cl.player.pos.to_array().into(),
                 vel: cl.player.vel.to_array().into(),

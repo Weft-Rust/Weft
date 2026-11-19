@@ -468,6 +468,9 @@ wire_struct! {
         pub flags: u8,
         pub frame: u64,
         pub rotation: Option<[f32; 4]>,
+        // Counts the times it was put somewhere else (a teleport, a way through an opening):
+        // when it changes the entity is there at once, not on its way there.
+        pub relocation: u8,
     }
 }
 
@@ -595,6 +598,8 @@ messages! {
         world HelmProfile { mount: u64, controller: u64, data: Vec<u8> },
         world BodyGrab(Option<u64>),
         dim Lightning(Lightning),
+        session Transferred { serial:u64, token: u64, dim: u32, pos: DVec3, yaw: f32, pitch: f32, velocity: DVec3, frame: Option<(u64, DVec3)> },
+        session TransferDenied { token: u64 },
     }
 }
 
@@ -676,6 +681,8 @@ messages! {
         world ReleaseBody,
         world TurnGrab([f32; 2]),
         global WriteSign { window: u32, lines: Vec<String> },
+        /// All earlier moves on this ordered connection belonged to the source world.
+        global TransferAck { serial: u64 },
     }
 }
 

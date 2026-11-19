@@ -111,6 +111,12 @@ pub enum DimEvent {
         channel: u32,
         data: Vec<u8>,
     },
+    Transfer {
+        from: u32,
+        origin: DVec3,
+        id: u64,
+        transfer: abi::EntityTransfer,
+    },
     /// `dim` u32::MAX = the region's own dimension.
     Teleport {
         from: u32,

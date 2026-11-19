@@ -94,6 +94,7 @@ impl Server {
                             | (if e.mode.has(crate::tag_bits::game_mode::HIDDEN) { crate::net::move_flags::HIDDEN_MODE } else { 0 }),
                         frame: e.frame.unwrap_or(0),
                         rotation: e.wire_rotation(),
+                        relocation: e.relocation as u8,
                     };
                     // Solid bodies every tick: clients show them between server positions, and a
                     // body that stops must say so (two equal positions).

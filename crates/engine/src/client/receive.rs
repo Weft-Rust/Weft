@@ -35,6 +35,7 @@ impl Client {
     }
 
     fn receive_message(&mut self, msg: ToClient, fwd: &mut Vec<terrain::In>) {
+        let Some(msg) = self.transfer_message(msg, fwd) else { return };
         match msg {
             ToClient::BodyGrab(body) => {
                 self.grabbed_body = body;
@@ -409,26 +410,34 @@ impl Client {
     }
 
     fn teleported(&mut self, dim: u32, pos: DVec3, frame: Option<(u64, DVec3)>, fwd: &mut Vec<terrain::In>) {
+        self.enter_teleport_dimension(dim, fwd);
+        let (pos, frame) = self.arrival_at_frame(pos, frame);
+        self.player.pos = pos;
+        self.player.prev = pos;
+        self.player.support = frame.map(|(id, _)| id);
+        self.player.riding = None;
+        self.me.surface_pos = pos;
+        self.player.vel = DVec3::ZERO;
+    }
+
+    pub(super) fn enter_teleport_dimension(&mut self, dim: u32, fwd: &mut Vec<terrain::In>) {
         if dim != self.here.world.dim {
             self.forget_surroundings();
             self.clear_drawn();
             self.here.leave_for(dim, self.seed, fwd);
         }
+    }
+
+    pub(super) fn arrival_at_frame(&self, pos: DVec3, frame: Option<(u64, DVec3)>) -> (DVec3, Option<(u64, DVec3)>) {
         let at = self.body_tick(self.body_clock);
-        let on = frame.and_then(|(id, rel)| {
-            self.here
-                .entities
-                .get(&id)
-                .map(|b| (id, b.known(at).to_world(rel)))
-        });
-        let pos = on.map_or(pos, |o| o.1);
-        self.player.support = on.map(|o| o.0);
-        // Off whatever it rode, or the next step would put it back there.
-        self.player.riding = None;
-        self.player.pos = pos;
-        self.player.prev = pos;
-        self.player.vel = DVec3::ZERO;
-        self.me.surface_pos = pos;
+        frame
+            .and_then(|(id, rel)| {
+                self.here
+                    .entities
+                    .get(&id)
+                    .map(|body| (body.known(at).to_world(rel), Some((id, rel))))
+            })
+            .unwrap_or((pos, None))
     }
 
     fn spawn_entities(&mut self, list: Vec<crate::net::EntityView>) {
@@ -480,7 +489,9 @@ impl Client {
                 .then_some(id)
         });
         use crate::net::move_flags;
-        for crate::net::Move { id, pos, yaw, pitch, body_yaw, strode, stride, pose, flags, frame, rotation } in list.iter().copied() {
+        for crate::net::Move { id, pos, yaw, pitch, body_yaw, strode, stride, pose, flags, frame, rotation, relocation } in
+            list.iter().copied()
+        {
             if let Some(e) = self.here.entities.get_mut(&id) {
                 e.hidden_mode = flags & move_flags::HIDDEN_MODE != 0;
                 (e.body_target, e.walk_target, e.swing_target) = (body_yaw, strode, stride);
@@ -492,8 +503,19 @@ impl Client {
                     continue;
                 }
                 (e.pose, e.sprinting) = (pose, flags & move_flags::SPRINTING != 0);
-                let was = e.target;
                 let rot = entity_rotation(rotation);
+                // Put elsewhere, not gone there: it is shown there at once, with no way between
+                // (through an opening that way would be back across the room).
+                if e.relocation
+                    .replace(relocation)
+                    .is_some_and(|was| was != relocation)
+                {
+                    (e.pos, e.target, e.yaw, e.pitch) = (pos, pos, yaw, pitch);
+                    (e.body_yaw, e.target_rotation) = (body_yaw, rot);
+                    e.track.clear();
+                    e.rel_target = None;
+                }
+                let was = e.target;
                 let was_rotation = std::mem::replace(&mut e.target_rotation, rot);
                 e.target = pos;
                 e.target_yaw = yaw;

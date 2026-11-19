@@ -376,6 +376,7 @@ schema_data!(
     WeatherTick,
     Interaction,
     DimensionChange,
+    TransferResult,
     ItemUsed,
     Hurt,
     BlockChange,

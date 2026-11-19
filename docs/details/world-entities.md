@@ -10,6 +10,7 @@ What `w` can do with entities: spawning and finding them, making them walk, and 
 - `damage`, `heal`, `push` (a trampoline or a blast, players too)
 - `game_mode`, `creative`, `outside_survival` for a mode that spares damage and hunger, `set_game_mode(player, &game_modes::CREATIVE)`
 - `navigate` for pathfinding
+- [Entity transfer](entity-transfer.md) for moving a mobile entity within or between dimensions with a destination pose and velocity
 
 ## Walking like a player
 

@@ -127,6 +127,11 @@ impl Server {
         if matches!(msg, M::Ready) {
             return false;
         }
+        // A command at the world its client showed when it sent it: the player is in another
+        // now, and the client has not said it knows (`ToServer::TransferAck`).
+        if p.pending_transfer.is_some() && msg.scope() == crate::net::Scope::World {
+            return false;
+        }
         let Some(e) = self.dims[p.dim as usize]
             .entity(p.entity)
             .filter(|_| p.joined)
@@ -260,6 +265,14 @@ impl Server {
                 if crate::content::fits_one_hand(c, main.item) {
                     r.entities.set_slot(entity, sel, other);
                     r.entities.set_slot(entity, off, main);
+                }
+            }
+            ToServer::TransferAck { serial } => {
+                let p = &mut self.players[pi];
+                if p.pending_transfer == Some(serial) {
+                    p.pending_transfer = None;
+                    // Movement after the ack is already in destination coordinates.
+                    p.teleported = None;
                 }
             }
             ToServer::Move { pos, vel, yaw, pitch, on_ground, pose, sprint, flying, jumped, frame } => {

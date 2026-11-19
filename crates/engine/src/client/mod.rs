@@ -22,6 +22,7 @@ mod sun_shadow;
 pub mod terrain;
 pub mod terrain_gpu;
 pub mod textures;
+mod transfer;
 pub mod view_state;
 mod visual_clock;
 pub(crate) mod wake;
@@ -54,6 +55,7 @@ use world::ClientWorld;
 use world_render::{Camera, WorldRenderer};
 
 pub struct LocalPlayer {
+    pub(crate) relocation: u64,
     pub pos: DVec3,
     pub vel: DVec3,
     /// Position at the previous physics tick.
@@ -181,6 +183,8 @@ pub struct ClientEntity {
     /// Solid bodies: where the server had them at its last ticks (tick, position), oldest
     /// first; they are shown `INTERP_TICKS` behind the server (`pose`).
     pub track: std::collections::VecDeque<(f64, DVec3, glam::DQuat)>,
+    /// The server's count of the times it was put elsewhere, once heard (`net::Move`).
+    pub relocation: Option<u8>,
     pub target_rotation: glam::DQuat,
     /// A picked up item flying to who took it: where it started, the taker, seconds so far.
     pub pulled: Option<(DVec3, u64, f32)>,
@@ -228,6 +232,58 @@ const PULL_SECS: f32 = 0.15;
 const HURT_FLASH: f32 = 0.5;
 
 impl LocalPlayer {
+    fn new(size: weft_abi::EntitySize) -> Self {
+        Self {
+            relocation: 0,
+            pos: DVec3::new(0.0, 80.0, 0.0),
+            vel: DVec3::ZERO,
+            prev: DVec3::new(0.0, 80.0, 0.0),
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: false,
+            landed: false,
+            jumped: false,
+            jump_cooldown: 0,
+            eye: 1.62,
+            fov_mul: 1.0,
+            zoom: 1.0,
+            pose: Pose::STAND,
+            forced: None,
+            sprinting: false,
+            using: false,
+            swims_in: Vec::new(),
+            can_sprint: true,
+            support: None,
+            size,
+            riding: None,
+            flying: false,
+            noclip: false,
+            fly_speed: 1.0,
+            in_liquid: false,
+            climbing: false,
+            speed_mul: 1.0,
+            jump_mul: 1.0,
+            moves: physics::Moves::default(),
+        }
+    }
+
+    fn move_message(&self, landed: bool, jumped: bool) -> ToServer {
+        // On the ground the next physics step already has gravity queued.
+        let vel = if self.on_ground { self.vel.with_y(0.0) } else { self.vel };
+        ToServer::Move {
+            jumped,
+            frame: self.riding.map(|(b, _, now)| (b, now)),
+            pos: self.pos,
+            vel: vel * crate::world::TPS as f64,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            on_ground: landed || self.on_ground || self.flying,
+            pose: self.pose,
+            sprint: self.sprinting,
+            flying: self.flying,
+        }
+    }
+
     /// Its box now (crouching lowers it).
     pub fn dims(&self) -> physics::Dims {
         physics::posed(self.size, self.pose)
@@ -405,6 +461,7 @@ impl ClientEntity {
             pose: Pose::STAND,
             sprinting: false,
             track: Default::default(),
+            relocation: None,
             target_rotation: glam::DQuat::IDENTITY,
             pulled: None,
             size: None,
@@ -610,6 +667,7 @@ pub(crate) struct ClientBlock {
 }
 
 pub struct Client {
+    last_transfer_serial: Option<u64>,
     conn: ClientConn,
     skin: Option<crate::net::Skin>,
     /// The dimension the player is in: what goes when another takes its place.
@@ -978,41 +1036,12 @@ impl Client {
             frame_dt: 0.0,
             conn,
             skin,
+            last_transfer_serial: None,
             local_music: crate::audio::LocalMusic::default(),
             render,
             entity_render,
             view: ViewState::default(),
-            player: LocalPlayer {
-                pos: DVec3::new(0.0, 80.0, 0.0),
-                vel: DVec3::ZERO,
-                prev: DVec3::new(0.0, 80.0, 0.0),
-                yaw: 0.0,
-                pitch: 0.0,
-                on_ground: false,
-                landed: false,
-                jumped: false,
-                jump_cooldown: 0,
-                eye: 1.62,
-                fov_mul: 1.0,
-                zoom: 1.0,
-                pose: Pose::STAND,
-                forced: None,
-                sprinting: false,
-                using: false,
-                swims_in: Vec::new(),
-                can_sprint: true,
-                support: None,
-                size: c.game.entities[c.game.player_kind as usize].size(),
-                riding: None,
-                flying: false,
-                noclip: false,
-                fly_speed: 1.0,
-                in_liquid: false,
-                climbing: false,
-                speed_mul: 1.0,
-                jump_mul: 1.0,
-                moves: physics::Moves::default(),
-            },
+            player: LocalPlayer::new(c.game.entities[c.game.player_kind as usize].size()),
             joined: false,
             preparing_since: None,
             ready_sent: false,
@@ -1727,23 +1756,6 @@ impl Client {
         look
     }
 
-    fn move_message(&self, landed: bool, jumped: bool) -> ToServer {
-        // On the ground the next physics step already has gravity queued.
-        let vel = if self.player.on_ground { self.player.vel.with_y(0.0) } else { self.player.vel };
-        ToServer::Move {
-            jumped,
-            frame: self.player.riding.map(|(b, _, now)| (b, now)),
-            pos: self.player.pos,
-            vel: vel * crate::world::TPS as f64,
-            yaw: self.player.yaw,
-            pitch: self.player.pitch,
-            on_ground: landed || self.player.on_ground || self.player.flying,
-            pose: self.player.pose,
-            sprint: self.player.sprinting,
-            flying: self.player.flying,
-        }
-    }
-
     /// The server hears every action go down and up (`event::KEY`), what the world has of the
     /// input: none while a screen has it.
     fn send_keys(&mut self, input: &Input, send_look: &mut LookOnce) {
@@ -1779,7 +1791,7 @@ impl Client {
         // second: a turn made just before a click must arrive first.
         let mut send_look = LookOnce(
             self.joined
-                .then(|| self.move_message(self.player.landed, false)),
+                .then(|| self.player.move_message(self.player.landed, false)),
         );
         self.send_keys(input, &mut send_look);
         let grab_tool = content().body_grab_tool(self.held(), self.mode);
@@ -2114,7 +2126,7 @@ impl Client {
             if self.joined && !self.dead {
                 let landed = std::mem::replace(&mut self.player.landed, false);
                 let jumped = std::mem::replace(&mut self.player.jumped, false);
-                self.conn.send(self.move_message(landed, jumped));
+                self.conn.send(self.player.move_message(landed, jumped));
                 if self.grab_turn != Vec2::ZERO {
                     self.conn
                         .send(ToServer::TurnGrab(std::mem::take(&mut self.grab_turn).to_array()));

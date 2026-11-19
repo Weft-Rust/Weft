@@ -1,5 +1,6 @@
 //! Safe Rust API for writing Weft mods. The base game uses exactly this crate.
 
+pub use abi::EntityTransfer;
 pub use weft_abi as abi;
 
 pub mod ai;

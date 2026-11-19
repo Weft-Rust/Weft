@@ -143,6 +143,16 @@ impl Dim {
         }
     }
 
+    pub(super) fn deliver_event(&mut self, space_id: u64, c: &'static Content, event: u32, bytes: &[u8]) {
+        let def = &c.game.events[event as usize];
+        let stride = def.size.load(Ordering::Relaxed).max(1);
+        let count = bytes.len() as u32 / stride;
+        for &(owner, cb) in &def.handlers {
+            let data = bytes.as_ptr();
+            self.call(space_id, owner, cb, |w| abi::EventArgs { world: w, event, data, count, stride });
+        }
+    }
+
     /// Hands every queued value to the handlers: one call per event and handler with the batch.
     pub fn deliver_events(&mut self, space_id: u64, c: &'static Content) {
         for _ in 0..MAX_ROUNDS {
@@ -151,13 +161,7 @@ impl Dim {
             }
             let queue = std::mem::take(&mut self.space_mut(space_id).event_queue);
             for (event, bytes) in queue {
-                let def = &c.game.events[event as usize];
-                let stride = def.size.load(Ordering::Relaxed).max(1);
-                let count = bytes.len() as u32 / stride;
-                for &(owner, cb) in &def.handlers {
-                    let data = bytes.as_ptr();
-                    self.call(space_id, owner, cb, |w| abi::EventArgs { world: w, event, data, count, stride });
-                }
+                self.deliver_event(space_id, c, event, &bytes);
             }
         }
         if !self.space(space_id).event_queue.is_empty() {

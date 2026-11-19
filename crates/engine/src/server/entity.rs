@@ -24,6 +24,7 @@ pub struct Entity {
     pub fall: f32,
     pub moved: f32,
     pub health: f32,
+    pub relocation: u64,
     pub age: u64,
     pub hurt_cooldown: u32,
     /// AI steering requested this tick.
@@ -301,6 +302,7 @@ impl Entity {
             fall: 0.0,
             moved: 0.0,
             health,
+            relocation: 0,
             age: 0,
             hurt_cooldown: 0,
             blocking_disabled_until: 0,
@@ -464,6 +466,7 @@ impl Entity {
             jumped: self.jumped as u32,
             health: self.health,
             max_health,
+            relocation: self.relocation,
             age: self.age,
             fall_distance: self.fall,
             fire: self.fire,

@@ -1625,6 +1625,7 @@ pub const ENGINE_EVENTS: &[(&str, &str, u32)] = {
         (abi::action::MOUNT, abi::Mounting::SCHEMA, size_of::<abi::Mounting>() as u32),
         (abi::action::DISMOUNT, abi::Mounting::SCHEMA, size_of::<abi::Mounting>() as u32),
         (abi::event::SHIP_COLLISION, abi::ShipCollision::SCHEMA, size_of::<abi::ShipCollision>() as u32),
+        (abi::action::TRANSFER_RESULT, abi::TransferResult::SCHEMA, size_of::<abi::TransferResult>() as u32),
         (abi::action::ENTER_DIMENSION, abi::DimensionChange::SCHEMA, size_of::<abi::DimensionChange>() as u32),
         (abi::action::SPAWN, abi::Spawned::SCHEMA, size_of::<abi::Spawned>() as u32),
         (abi::event::ENTITY_REMOVED, abi::Removed::SCHEMA, size_of::<abi::Removed>() as u32),

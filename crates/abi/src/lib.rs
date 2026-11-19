@@ -96,6 +96,32 @@ impl core::ops::Sub for BlockPos {
     }
 }
 
+/// An atomic transfer expressed in the destination dimension's world axes.
+/// Angles are radians; pitch must be in [-π/2, π/2]. Velocity is blocks per second. A predicted local
+/// transfer and its authoritative counterpart must use the same token.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EntityTransfer {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub token: u64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub dimension: u32,
+}
+
+impl EntityTransfer {
+    pub fn valid(&self) -> bool {
+        self.position
+            .to_array()
+            .iter()
+            .all(|x| x.abs() < i32::MAX as f64 - 1024.)
+            && self.velocity.to_array().iter().all(|x| x.is_finite())
+            && self.yaw.is_finite()
+            && self.pitch.abs() <= core::f32::consts::FRAC_PI_2
+    }
+}
+
 /// A point in the world in blocks, or a direction or speed.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -3793,6 +3819,9 @@ pub struct EntityState {
     /// The item it is using (eating, a bow drawn), 0 for none, and for how many ticks so far.
     pub using: u32,
     pub using_ticks: u32,
+    /// Changes on discontinuous placement. Compare only consecutive samples of the same
+    /// server entity or local player. Remote client actors do not report this counter.
+    pub relocation: u64,
 }
 
 impl EntityState {
@@ -3811,6 +3840,7 @@ impl EntityState {
     }
 }
 defaults!(EntityState {
+    relocation: 0,
     kind: 0,
     flags: 0,
     pos: Vec3::ZERO,
@@ -4508,6 +4538,9 @@ pub struct Host {
     /// of `kind` (`u32::MAX`: any): writes up to `max` ids, returns how many there are.
     pub entities_in:
         unsafe extern "C" fn(world: *mut WorldCtx, shape: Slice<ShapeStep>, kind: u32, flags: u32, out: *mut u64, max: usize) -> usize,
+    /// Mobile entities in the current simulation region, including mounted actors and spectators.
+    /// Writes up to `max` IDs and returns the total number.
+    pub mobile_entities: unsafe extern "C" fn(world: *mut WorldCtx, out: *mut u64, max: usize) -> usize,
     /// An entity's component bytes, null if it has none. Changes are found by comparing with
     /// what was last sent, so writing through the pointer is enough.
     pub component: unsafe extern "C" fn(world: *mut WorldCtx, id: u64, comp: u32) -> *mut u8,
@@ -4650,6 +4683,8 @@ pub struct Host {
 
     /// Server: sends `data` on channel `name` to the clients of `who` (after this tick's changes).
     pub send_packet: unsafe extern "C" fn(world: *mut WorldCtx, who: Who, name: Str, schema: Str, data: Slice<u8>),
+    /// Enqueues a transfer. The resolved outcome is delivered through TRANSFER_RESULT.
+    pub entity_transfer: unsafe extern "C" fn(world: *mut WorldCtx, id: u64, transfer: *const EntityTransfer) -> u32,
     /// Moves an entity (players too, their client follows) at the end of the tick; `dim` is a
     /// dimension id, `u32::MAX` = the same one.
     pub entity_teleport: unsafe extern "C" fn(world: *mut WorldCtx, id: u64, dim: u32, pos: *const Vec3),
@@ -5429,6 +5464,21 @@ pub struct DimensionChange {
     pub from: u32,
     pub to: u32,
 }
+/// Result for the initiating entity. Published in the destination region on
+/// success, or in the source region when entry is denied.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransferResult {
+    pub entity: u64,
+    pub token: u64,
+    pub from: u32,
+    pub to: u32,
+    pub applied: u32,
+    pub reserved: u32,
+}
+impl Schema for TransferResult {
+    const SCHEMA: &'static str = "{entity:u64,token:u64,from:u32,to:u32,applied:u32,reserved:u32}";
+}
 impl Schema for DimensionChange {
     const SCHEMA: &'static str = "{entity:u64,from:u32,to:u32}";
 }
@@ -5565,6 +5615,7 @@ pub mod action {
     pub const CHAT: &str = "core:chat";
     /// `DimensionChange`. `entity` about to change dimension to `dim`.
     pub const ENTER_DIMENSION: &str = "core:enter_dimension";
+    pub const TRANSFER_RESULT: &str = "core:transfer_result";
     /// `Pickup`. `entity` (what has `comp::entity::PICKS_UP`) picking up `item` (count in
     /// `amount`), `other` the item entity.
     pub const PICKUP_ITEM: &str = "core:pickup_item";

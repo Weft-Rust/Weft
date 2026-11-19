@@ -67,6 +67,15 @@ impl Default for Cameras {
     }
 }
 
+impl Cameras {
+    /// A camera-mode blend or collision body in the departing world cannot interpolate across a portal.
+    pub(super) fn transferred(&mut self, eyes: Camera) {
+        self.blend = None;
+        self.first = true;
+        self.shown = eyes;
+    }
+}
+
 /// `t` (0..1) eased by `kind` (`abi::easing`).
 pub fn ease(kind: u32, t: f32) -> f32 {
     use abi::easing::*;

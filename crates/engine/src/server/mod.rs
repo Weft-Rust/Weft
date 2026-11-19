@@ -41,6 +41,7 @@ pub mod regions;
 pub mod riding;
 pub mod structure;
 pub mod terrain;
+mod transfer;
 pub mod visibility;
 
 use std::sync::Arc;
@@ -165,6 +166,9 @@ pub struct Player {
     /// Set by teleports: moves sent before the client saw the teleport are stale and would read
     /// as a long fall, so they are ignored until one arrives near this point.
     teleported: Option<DVec3>,
+    /// Ignore movement from the old world until the ordered transfer acknowledgement.
+    pending_transfer: Option<u64>,
+    transfer_serial: u64,
     /// Gizmo groups the client shows.
     gizmos: Vec<String>,
     /// Walking speed and jump multipliers the client has (attributes).
@@ -589,6 +593,8 @@ impl Server {
                 sync_range: None,
                 vis: None,
                 teleported: None,
+                pending_transfer: None,
+                transfer_serial: 0,
                 gizmos: Vec::new(),
                 view_radius: self.cfg.view_radius,
             });
@@ -954,6 +960,7 @@ impl Server {
                             .send(ToClient::Packet { channel, data: data.clone() });
                     }
                 }
+                DimEvent::Transfer { from, origin, id, transfer } => self.transfer(c, from, origin, id, transfer),
                 DimEvent::Teleport { from, id, dim, pos } => {
                     let to = if dim == u32::MAX { from } else { dim };
                     if (to as usize) < self.dims.len() && pos.is_finite() {
@@ -1204,74 +1211,6 @@ impl Server {
         }
     }
 
-    /// Moves a player (with inventory and components) to a position, possibly in another
-    /// dimension or region, without reloading anything.
-    pub fn change_dim(&mut self, c: &'static Content, pi: usize, to: u32, pos: DVec3) {
-        let Server { players, dims, storage, .. } = self;
-        let p = &mut players[pi];
-        let from = p.dim as usize;
-        if let Some(r) = dims[from].entity_region(p.entity) {
-            if let Some(m) = p.menu.take() {
-                menu::close(m, r, c, p.entity);
-                p.conn.send(ToClient::CloseMenu);
-            }
-        }
-        let taken = dims[from].entity_region(p.entity).and_then(|r| {
-            let entity = r.entities.take(p.entity)?;
-            r.clean_observations();
-            Some(entity)
-        });
-        let mut frame = None;
-        if let Some((mut e, inv, mut comps)) = taken {
-            extend::rebase_clock(c, &mut e, &mut comps, dims[to as usize].time as i64 - dims[from].time as i64);
-            e.pos = pos;
-            let id = e.id;
-            let r = dims[to as usize].ensure_region(c, pos);
-            let hw = e.dims(c).half_width;
-            frame = r
-                .body_under(c, pos, hw)
-                .map(|(b, at)| (b, at.to_local(pos)));
-            e.frame = frame.map(|f| f.0);
-            r.entities.insert_with(c, e, inv, comps);
-            // The client hears its inventory again (component changes are found by comparing).
-            r.entities.dirty_inv.insert(id);
-        }
-        if p.dim != to {
-            p.dim = to;
-            p.glow_sent = false;
-            p.sent.clear();
-            p.announced.clear();
-            p.to_send_far.clear();
-            p.gen_done = None;
-            p.unsent.clear();
-            p.sync_range = None;
-            p.vis = None;
-            p.known.clear();
-            p.known_blocks.clear();
-        }
-        p.last_place = (None, pos);
-        p.teleported = Some(pos);
-        p.conn.send(ToClient::Teleport { dim: to, pos, frame });
-        if from != to as usize
-            && let Some(s) = storage
-        {
-            let cols = s.lock().lod_columns(to);
-            players[pi]
-                .conn
-                .send(ToClient::LodColumns { dim: to, all: true, cols });
-        }
-        let p = &mut players[pi];
-        p.conn
-            .send(ToClient::Edits { dim: to, specs: dims[to as usize].edits.iter().map(|e| e.spec(c)).collect(), all: true });
-        let d = &dims[to as usize];
-        p.conn
-            .send(ToClient::Clock { dim: to, time: d.day_time(), ticks: d.time, weather: d.weather_wire(), rate: p.sent_rate });
-        if to == c.void_dim && from != to as usize {
-            p.conn
-                .send(ToClient::Show(crate::net::Shown::chat(void_note(c))));
-        }
-    }
-
     fn command(&mut self, c: &'static Content, pi: usize, line: &str) -> Vec<Msg> {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         let Some(&name) = tokens.first() else { return Vec::new() };
@@ -1429,91 +1368,6 @@ impl Server {
         self.players
             .iter()
             .position(|p| p.joined && p.entity == entity)
-    }
-
-    /// Moves any entity; players go through `change_dim` so their client follows. Changing
-    /// dimension asks `enter_dimension` first.
-    fn teleport(&mut self, c: &'static Content, dim: u32, id: u64, to_dim: u32, pos: DVec3) {
-        let id = if let Some(r) = self.dims[dim as usize].entity_region_ref(id)
-            && let Some(e) = r.entities.get(id).filter(|e| e.mount.is_some())
-        {
-            let root = r.entities.follows(e);
-            if root.mount.is_some() {
-                return;
-            }
-            root.id
-        } else {
-            id
-        };
-        if dim != to_dim {
-            let Some(r) = self.dims[dim as usize].entity_region(id) else { return };
-            let mut q = abi::Query { entity: id, dim: to_dim, ..abi::Query::DEFAULT };
-            if !r.ask(0, c, abi::action::ENTER_DIMENSION, &mut q) {
-                return;
-            }
-        }
-        if dim != to_dim {
-            if let Some(r) = self.dims[dim as usize].entity_region(id) {
-                r.emit_engine(0, c, abi::action::ENTER_DIMENSION, &abi::DimensionChange { entity: id, from: dim, to: to_dim });
-            }
-        }
-        // Off what it rides, as in vanilla; what rides it comes along.
-        let riders = match self.dims[dim as usize].entity_region(id) {
-            Some(r) => {
-                r.leave(c, id);
-                r.riders_of(id)
-            }
-            None => Vec::new(),
-        };
-        self.move_entity(c, dim, id, to_dim, pos);
-        for rider in riders {
-            self.move_entity(c, dim, rider, to_dim, pos);
-        }
-    }
-
-    /// `id` to `pos` in `to_dim`, a player's client told; riding or carried, it stays so.
-    fn move_entity(&mut self, c: &'static Content, dim: u32, id: u64, to_dim: u32, pos: DVec3) {
-        if let Some(pi) = self.player_index(id) {
-            self.change_dim(c, pi, to_dim, pos);
-            return;
-        }
-        let Some(from) = self.dims[dim as usize].entity_region(id) else { return };
-        let attached = from.entities.structure_tree(&[id]);
-        let Some((mut e, inv, mut comps)) = from.entities.take(id) else { return };
-        // The blocks of a structure travel with its entity.
-        let structure = from.bodies.remove(&id);
-        let blocks = from.entities.take_blocks(attached.iter().copied());
-        let on_it: Vec<_> = attached
-            .into_iter()
-            .skip(1)
-            .filter_map(|b| Some((from.entities.take(b)?, from.bodies.remove(&b))))
-            .collect();
-        from.clean_observations();
-        let delta = pos - e.pos;
-        e.pos = pos;
-        let by = self.dims[to_dim as usize].time as i64 - self.dims[dim as usize].time as i64;
-        extend::rebase_clock(c, &mut e, &mut comps, by);
-        let r = self.dims[to_dim as usize].ensure_region(c, pos);
-        r.entities.insert_with(c, e, inv, comps);
-        if let Some(mut s) = structure {
-            // It says what it gives all over again, where it is now.
-            (s.cell, s.in_touch) = (None, false);
-            r.bodies.insert(id, s);
-        }
-        for (id, block, inv, mut comps) in blocks {
-            extend::rebase_component_clock(c, &mut comps, by);
-            r.entities.insert_block(c, id, block, inv, comps);
-        }
-        for ((mut b, inv, mut comps), structure) in on_it {
-            let id = b.id;
-            b.pos += delta;
-            extend::rebase_clock(c, &mut b, &mut comps, by);
-            r.entities.insert_with(c, b, inv, comps);
-            if let Some(mut space) = structure {
-                (space.cell, space.in_touch) = (None, false);
-                r.bodies.insert(id, space);
-            }
-        }
     }
 
     fn position_of(&self, dim: u32, id: u64) -> Option<DVec3> {

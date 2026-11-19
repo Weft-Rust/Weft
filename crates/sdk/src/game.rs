@@ -435,6 +435,20 @@ impl World {
         unsafe { (host().energy_move)(self.raw(), &h.into(), amount, simulate as u32) }
     }
 
+    /// Mobile entities in this simulation region, including players, vehicles and dropped items.
+    pub fn mobile_entities(&self) -> Vec<u64> {
+        let mut ids = vec![0; 64];
+        // SAFETY: the host writes at most the supplied length during this world callback.
+        let read = |ids: &mut [u64]| unsafe { (host().mobile_entities)(self.raw(), ids.as_mut_ptr(), ids.len()) };
+        let count = read(&mut ids);
+        if count > ids.len() {
+            ids.resize(count, 0);
+            read(&mut ids);
+        }
+        ids.truncate(count);
+        ids
+    }
+
     pub fn players(&self) -> Vec<u64> {
         self.players_iter().collect()
     }
@@ -491,6 +505,14 @@ impl World {
     pub fn gizmo_shown(&self, group: &GizmoGroup) -> bool {
         unsafe { (host().gizmo_shown)(self.raw(), Str::new(group.name())) != 0 }
     }
+    /// Enqueue a transfer of a mobile entity's position, velocity and look.
+    /// All fields are in destination world coordinates. Observe the final
+    /// decision with `actions::TRANSFER_RESULT`. A false return rejects the request immediately.
+    pub fn transfer(&self, id: u64, transfer: &abi::EntityTransfer) -> bool {
+        // SAFETY: the host reads this descriptor only during the call.
+        unsafe { (host().entity_transfer)(self.raw(), id, transfer) != 0 }
+    }
+
     /// Moves an entity (players included) at the end of the tick, to `dim` or the same dimension.
     pub fn teleport(&self, id: u64, dim: Option<&crate::Dimension>, pos: impl Into<Vec3>) {
         let pos = pos.into();
