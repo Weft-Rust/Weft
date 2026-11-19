@@ -501,22 +501,46 @@ pub enum Loading {
     All,
 }
 
+impl Loading {
+    fn mode(self) -> u32 {
+        match self {
+            Self::BlockEntities => abi::force_load::BLOCK_ENTITIES,
+            Self::All => abi::force_load::ALL,
+        }
+    }
+}
+
 impl World {
-    /// Keeps the cubes from block `from` to `to` loaded for `ticks` more under ticket `key` (a
-    /// block instance ID, for example). Call again before it runs out, with other blocks
-    /// to move it. Kept across restarts. False when a mod refused (`question::FORCE_LOAD`); one
-    /// past `core:max_forced_cubes` in all is dropped.
+    /// Keep cubes between two block positions in the calling frame's local space. Reuse
+    /// the key to move the ticket or renew it for another `ticks` ticks. Tickets survive
+    /// restarts. Returns false on a `question::FORCE_LOAD` veto. The server drops requests
+    /// that exceed `core:max_forced_cubes`.
     pub fn keep_loaded(&self, key: u64, from: impl Into<BlockPos>, to: impl Into<BlockPos>, loading: Loading, ticks: u32) -> bool {
-        let mode = match loading {
-            Loading::BlockEntities => abi::force_load::BLOCK_ENTITIES,
-            Loading::All => abi::force_load::ALL,
-        };
-        let (a, b) = (from.into(), to.into());
-        unsafe { (host().force_load)(self.raw(), key, &a, &b, mode, ticks) != 0 }
+        // SAFETY: the callback world and both block endpoints are live for the host call.
+        unsafe { (host().force_load)(self.raw(), key, &from.into(), &to.into(), loading.mode(), ticks) != 0 }
+    }
+    /// Keep a region loaded using root block coordinates of `dimension`, including when
+    /// it is the calling dimension. Ticket keys are local to the target dimension.
+    pub fn keep_loaded_in(
+        &self,
+        dimension: u32,
+        key: u64,
+        from: impl Into<BlockPos>,
+        to: impl Into<BlockPos>,
+        loading: Loading,
+        ticks: u32,
+    ) -> bool {
+        // SAFETY: the callback world and both block endpoints are live for the host call.
+        unsafe { (host().force_load_in)(self.raw(), dimension, key, &from.into(), &to.into(), loading.mode(), ticks) != 0 }
     }
     /// Lets ticket `key`'s cubes go.
     pub fn release_loaded(&self, key: u64) {
+        self.release_loaded_in(self.dimension(), key);
+    }
+    /// Release a ticket in the dimension where it was created.
+    pub fn release_loaded_in(&self, dimension: u32, key: u64) {
         let p = BlockPos::ZERO;
-        unsafe { (host().force_load)(self.raw(), key, &p, &p, abi::force_load::OFF, 0) };
+        // SAFETY: the callback world and the placeholder endpoints are live for the call.
+        unsafe { (host().force_load_in)(self.raw(), dimension, key, &p, &p, abi::force_load::OFF, 0) };
     }
 }

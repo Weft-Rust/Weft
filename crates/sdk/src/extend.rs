@@ -94,8 +94,9 @@ pub mod question {
     /// Player `entity` turning on a camera mode with conditions (`.when(..)`), which one
     /// `Ask::is_camera` tells. `Allow` lets it where they wouldn't.
     pub static CAMERA: Question = Question::named(crate::abi::action::CAMERA);
-    /// Cubes kept loaded (`World::keep_loaded`) from block `pos`, `amount` the mode
-    /// (`force_load::*`), `other` the ticket's key: deny one in someone else's claim.
+    /// Asked in the caller's world and frame. `query().dim` identifies the target dimension
+    /// and `pos` is the first block endpoint in its root space. `other` is the ticket key and
+    /// `amount` is the loading mode. Denial preserves the prior ticket. Release skips this question.
     pub static FORCE_LOAD: Question = Question::named(crate::abi::action::FORCE_LOAD);
     /// Whether a melee hit (`entity` on `other` with `item`, swing `charge`) is a critical one;
     /// vanilla's test is the step `core:vanilla_crit`.

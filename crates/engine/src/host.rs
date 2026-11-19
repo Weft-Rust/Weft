@@ -267,6 +267,7 @@ pub static HOST: Host = Host {
     dim_column,
     ease,
     force_load,
+    force_load_in,
     asset_exists,
     player_camera,
 };
@@ -1560,35 +1561,58 @@ unsafe extern "C" fn force_load(
     mode: u32,
     ticks: u32,
 ) -> u32 {
-    unsafe {
-        let d = dim(w);
-        let (a, b) = (crate::world::ivec(*from), crate::world::ivec(*to));
-        if mode != abi::force_load::OFF {
-            let mut q = abi::Query { other: key, pos: *from, amount: mode as f64, ..abi::Query::DEFAULT };
-            if !d.ask(space_id(w), content(), abi::action::FORCE_LOAD, &mut q) {
-                return 0;
-            }
+    // SAFETY: the caller supplies a live callback world and two readable endpoints.
+    unsafe { queue_chunk_ticket(dim(w), space_id(w), content(), None, key, [ip(from), ip(to)], mode, ticks) as u32 }
+}
+
+unsafe extern "C" fn force_load_in(
+    w: *mut abi::WorldCtx,
+    dimension: u32,
+    key: u64,
+    from: *const abi::BlockPos,
+    to: *const abi::BlockPos,
+    mode: u32,
+    ticks: u32,
+) -> u32 {
+    // SAFETY: the caller supplies a live callback world and two readable endpoints.
+    unsafe { queue_chunk_ticket(dim(w), space_id(w), content(), Some(dimension), key, [ip(from), ip(to)], mode, ticks) as u32 }
+}
+
+/// The body of `keep_loaded` and `keep_loaded_in`: asks whether the ticket may be had and
+/// queues it for the dimension it is for.
+pub fn queue_chunk_ticket(
+    d: &mut Dim,
+    frame: u64,
+    c: &'static crate::content::Content,
+    target: Option<u32>,
+    key: u64,
+    endpoints: [IVec3; 2],
+    mode: u32,
+    ticks: u32,
+) -> bool {
+    let (dimension, [from, to]) = match target {
+        Some(id) if (id as usize) < c.dims.len() => (id, endpoints),
+        Some(_) => return false,
+        None => {
+            let pose = d.space_pose(frame);
+            (d.id, endpoints.map(|p| pose.to_world(p.as_dvec3()).floor().as_ivec3()))
         }
-        let (a, b) = (
-            d.space_pose(space_id(w))
-                .to_world(a.as_dvec3())
-                .floor()
-                .as_ivec3(),
-            d.space_pose(space_id(w))
-                .to_world(b.as_dvec3())
-                .floor()
-                .as_ivec3(),
-        );
-        d.events.push(crate::server::DimEvent::ForceLoad {
-            dim: d.id,
-            key,
-            min: crate::world::cube_of(a.min(b)),
-            max: crate::world::cube_of(a.max(b)),
-            mode,
-            ticks,
-        });
-        1
+    };
+    if mode != abi::force_load::OFF {
+        let q = abi::Query { dim: dimension, pos: from.to_array().into(), other: key, amount: mode as f64, ..abi::Query::DEFAULT };
+        if !d.ask(frame, c, abi::action::FORCE_LOAD, &q) {
+            return false;
+        }
     }
+    d.events.push(crate::server::DimEvent::ForceLoad {
+        dim: dimension,
+        key,
+        min: crate::world::cube_of(from.min(to)),
+        max: crate::world::cube_of(from.max(to)),
+        mode,
+        ticks,
+    });
+    true
 }
 
 unsafe extern "C" fn asset_exists(name: Str, kind: Str, ext: Str) -> u32 {

@@ -4989,11 +4989,23 @@ pub struct Host {
     /// 1 if mod `name`'s (`ns:path`) asset `<kind>/<path>.<ext>` is a file of that mod (not of
     /// a resource pack): `textures`, `png` for a texture.
     pub asset_exists: unsafe extern "C" fn(name: Str, kind: Str, ext: Str) -> u32,
-    /// Keeps the cubes from block `from` to `to` loaded for `ticks` more, as `mode`
-    /// (`force_load::*`, `OFF` lets them go), under ticket `key`: the same key again moves or
-    /// renews it. 0 when `action::FORCE_LOAD` was denied.
+    /// Retain or release a ticket in the calling dimension. Both block endpoints use the
+    /// calling frame. See `force_load_in` for ticket lifetime and return values.
     pub force_load:
         unsafe extern "C" fn(world: *mut WorldCtx, key: u64, from: *const BlockPos, to: *const BlockPos, mode: u32, ticks: u32) -> u32,
+    /// Both block endpoints use the root space of `dimension`, including when it is the
+    /// caller's dimension. Reusing a key in that dimension moves or renews its ticket for
+    /// `ticks` ticks. `force_load::OFF` releases it. Returns 0 for an unknown dimension or
+    /// a request denied by `action::FORCE_LOAD`, and 1 when the request is queued.
+    pub force_load_in: unsafe extern "C" fn(
+        world: *mut WorldCtx,
+        dimension: u32,
+        key: u64,
+        from: *const BlockPos,
+        to: *const BlockPos,
+        mode: u32,
+        ticks: u32,
+    ) -> u32,
     pub player_camera: unsafe extern "C" fn(world: *mut WorldCtx, player: u64, mode: u32, locked: u32, transition: f32, easing: u32),
 }
 
@@ -5637,8 +5649,10 @@ pub mod action {
     /// `Query`: player `entity` turning on camera mode `amount` (its id), one with conditions
     /// (`comp::camera::WHEN`). With nobody allowing or denying, it may where they hold.
     pub const CAMERA: &str = "core:camera";
-    /// `Query`: cubes from `pos` kept loaded (`Host::force_load`), `amount` the mode, `other`
-    /// the ticket's key.
+    /// Asked in the caller's world and frame before creating, moving or renewing a ticket.
+    /// `Query.dim` is the target dimension. `pos` is the first endpoint (`from`) in its root
+    /// block coordinates, `other` is the ticket key and `amount` is the loading mode.
+    /// Denial leaves the ticket untouched. Releasing a ticket bypasses the question.
     pub const FORCE_LOAD: &str = "core:force_load";
     /// `Spawned`. Asked with `entity` made but not yet seen, `cause` (`spawn_cause`), `pos`:
     /// no, and it never was. Moving blocks are blocks: their comings and goings
