@@ -630,8 +630,11 @@ fn shown_by_cubes(pos: vec3<f32>, part: u32) -> bool {
             }
         }
     }
-    // A column that is only partly here holds both cubes that are drawn and cubes still to
-    // come: the tile gives way to exactly the drawn ones.
+    // A partial column can contain both missing terrain and finished chunks.
+    // Only suppress the proxy where this pass can actually draw the full-detail cube.
+    if g.extra.x != 0u && distance >= i32(g.extra.x) {
+        return false;
+    }
     let y = i32(floor(pos.y / 16.0));
     let group = vec3<i32>(col.x, y >> 5u, col.y);
     if arrayLength(&ready_chunks) < 3u || any(group < bitcast<vec3<i32>>(ready_chunks[0].xyz)) || any(group > bitcast<vec3<i32>>(ready_chunks[1].xyz)) {

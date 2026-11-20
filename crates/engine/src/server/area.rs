@@ -99,6 +99,14 @@ pub struct FillStats {
     pub light_ms: f64,
 }
 
+/// The same edit of the same world: what `spec` writes is equal.
+impl PartialEq for AreaFill {
+    fn eq(&self, other: &Self) -> bool {
+        (self.id, self.state, &self.keep, &self.only) == (other.id, other.state, &other.keep, &other.only)
+            && self.shape.spec() == other.shape.spec()
+    }
+}
+
 impl AreaFill {
     /// The fill, its matchers compiled (an empty one: none).
     pub fn new(c: &Content, shape: Shape, state: u32, keep: &str, only: &str) -> Result<AreaFill, String> {

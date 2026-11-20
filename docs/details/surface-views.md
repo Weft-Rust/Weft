@@ -20,3 +20,5 @@ frame draws at most; the rest, and all of them at 0, stand closed with fog. So d
 the player is farther from than its scene opens (`SceneInterest::reach`, 48 blocks for a holder
 that does not say).
 See [Scene interest](scene-interest.md) for subscribing to a remote scene and displaying it on a monitor.
+
+See [Terrain in surface views](surface-terrain.md) for distant tiles and full-resolution chunks.

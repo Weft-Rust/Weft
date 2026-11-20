@@ -716,7 +716,7 @@ gpu_struct! {
         pub ids: [u32; 4],
         /// Origins are relative to this cube.
         pub cam_cube: [i32; 4],
-        /// x, y unused, z tint kinds, w half the width of `lod_mask`.
+        /// x: full-detail draw radius plus one (zero for unrestricted), z: tint kinds, w: LOD mask radius.
         pub extra: [u32; 4],
     }
 }

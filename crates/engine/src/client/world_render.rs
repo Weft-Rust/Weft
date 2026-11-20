@@ -1766,11 +1766,11 @@ impl WorldRenderer {
     fn bind_run(&self, state: &TerrainView, list: &mut CommandList, pipe: PipelineId, records: BufferId, origins: BufferId) {
         let Some((gbuf, _, _, fbuf, scene, rbuf, dry)) = state.buffers else { return };
         let mask = state.lod.mask(self.empty_lod_mask);
-        self.bind_world(list, pipe, records, origins, gbuf, fbuf, scene, rbuf, dry, mask, state.sun_depth);
+        self.bind_world(list, pipe, records, origins, gbuf, fbuf, scene, rbuf, dry, mask, state.sun_depth, self.primary_dimension);
     }
 
     /// `lod_mask` and `sun_depth` are the camera's own: where its distant terrain gives way to
-    /// cubes, and the sun's maps its scene reads.
+    /// cubes, and the sun's maps its scene reads. `dimension`: whose table of drawn cubes.
     fn bind_world(
         &self,
         list: &mut CommandList,
@@ -1784,6 +1784,7 @@ impl WorldRenderer {
         dry: BufferId,
         lod_mask: BufferId,
         sun_depth: Option<BufferId>,
+        dimension: u32,
     ) {
         list.push(Cmd::IndexBuffer(self.quad_index));
         list.pipeline(pipe);
@@ -1802,7 +1803,7 @@ impl WorldRenderer {
         list.bind(b::SCENE, scene);
         let ready = self
             .coverage
-            .get(&self.primary_dimension)
+            .get(&dimension)
             .and_then(|c| c.buffer)
             .map_or(self.empty_lod_mask, |(id, _)| id);
         list.bind(b::READY_CHUNKS, ready);

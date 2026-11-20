@@ -32,6 +32,10 @@ pub(super) struct TileMesh {
 }
 
 impl LodGpu {
+    pub(in crate::client) fn another_view(&self) -> Self {
+        Self { forest_textures: self.forest_textures.clone(), ..Default::default() }
+    }
+
     pub(super) fn release_forest(&mut self, gpu: &mut dyn Backend) {
         if let Some(textures) = Arc::into_inner(std::mem::take(&mut self.forest_textures)) {
             for (texture, _) in textures {
@@ -40,7 +44,8 @@ impl LodGpu {
         }
     }
 
-    /// What the view's distant terrain holds but `key`, in bytes.
+    /// What the view's distant terrain holds but `key`, in bytes. A tile shared with another
+    /// view counts in each.
     pub(super) fn bytes_except(&self, key: TileKey) -> usize {
         let old = self
             .tiles
@@ -55,11 +60,23 @@ impl LodGpu {
         (self.tiles.len() + self.far.len(), self.quads)
     }
 
+    pub(in crate::client) fn reuse_tile(&mut self, key: TileKey, other: &Self) -> bool {
+        if let Some(mesh) = other.tiles.get(&key) {
+            // Forest records embed bindless handles from the atlas used during upload.
+            if mesh.counts[crate::client::lod::FOREST][0] > 0 && !Arc::ptr_eq(&self.forest_textures, &other.forest_textures) {
+                return false;
+            }
+            self.quads += mesh.allocation.len as usize;
+            self.tiles.insert(key, mesh.clone());
+        }
+        true
+    }
+
     pub(super) fn mask(&self, empty: BufferId) -> BufferId {
         self.mask.map_or(empty, |(buffer, _)| buffer)
     }
 
-    /// The draws of the tiles selected: their side ranges, heights and fade.
+    /// Emit the same tiles, side ranges, heights and fade for primary and surface passes.
     pub(super) fn records(
         &self,
         cam: &Camera,

@@ -57,9 +57,7 @@ impl Client {
             return;
         }
         if let ToClient::LodColumns { dim, all, cols } = msg {
-            if dim == self.here.world.dim {
-                self.lod.set_columns(dim, all, &cols);
-            }
+            self.receive_lod_columns(dim, all, &cols);
             return;
         }
         let Some(msg) = self.take_own(msg) else { return };
@@ -127,7 +125,6 @@ impl Client {
             ToClient::Saved { dim, cubes } if dim == self.here.world.dim => fwd.push(terrain::In::Saved(cubes)),
             ToClient::Edits { dim, specs, all } if dim == self.here.world.dim => {
                 let edits = self.here.world.set_area_edits(all, specs);
-                self.lod.set_edits(dim, all, &edits);
                 fwd.push(terrain::In::Edits { edits, all });
             }
             ToClient::Signals { dim, frame, changes } if dim == self.here.world.dim => self.wires.power_changed(frame, &changes),
@@ -431,6 +428,8 @@ impl Client {
     /// With the dimension itself (`ClientDim::reset_terrain`).
     fn forget_surroundings(&mut self) {
         self.forget_place();
+        self.surfaces.lods.reset();
+        self.lod.reload();
         self.surfaces.scenes.clear();
     }
 

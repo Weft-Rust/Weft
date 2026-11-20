@@ -26,6 +26,8 @@ pub(super) struct WorldView<'a> {
     pub(super) scene_buf: BufferId,
     /// The dimension of a scene elsewhere, or none for the world shown.
     pub(super) foreign: Option<u32>,
+    /// When distant terrain stops being made for this frame.
+    pub(super) deadline: std::time::Instant,
     pub(super) stages: Stages,
 }
 
@@ -33,12 +35,13 @@ impl Client {
     pub(super) fn record_surface_world(
         &mut self,
         gpu: &mut dyn Backend,
+        early: &mut CommandList,
         frame: &FrameInfo,
         textures: &crate::client::GameTextures,
         main: &mut ViewState,
         recorded: WorldView<'_>,
     ) -> Option<([f32; 4], CommandList, CommandList)> {
-        let WorldView { slot, index, surface: view, size, scissor, scene_buf, foreign, stages } = recorded;
+        let WorldView { slot, index, surface: view, size, scissor, scene_buf, foreign, deadline, stages } = recorded;
         debug_assert!(!stages.has(MAIN_ONLY), "a stage this path cannot record");
         let body_tick = self.anim_tick();
         let (world, entities, time, ticks, weather, generation, me) = if let Some(dim) = foreign {
@@ -71,6 +74,29 @@ impl Client {
         opaque.push(scissor);
 
         let mut translucent = CommandList::default();
+        // The view's own distant terrain, or the main camera's while it has none.
+        let lod = if stages.has(Stages::TERRAIN) {
+            self.surfaces.lods.prepare(
+                gpu,
+                &mut self.render,
+                &self.lod,
+                &main.terrain.lod,
+                textures,
+                world,
+                self.seed,
+                &view.path,
+                generation,
+                &view.camera,
+                frame,
+                early,
+                self.gpu_terrain.far_lod_pipeline,
+                view.aspect,
+                self.view_radius,
+                deadline,
+            )
+        } else {
+            None
+        };
         if stages.has(Stages::TERRAIN) {
             self.render.draw_surface_terrain(
                 gpu,
@@ -78,6 +104,7 @@ impl Client {
                 &mut translucent,
                 &mut pass.terrain,
                 &main.terrain,
+                lod.unwrap_or(&main.terrain.lod),
                 frame.slot,
                 scene_buf,
                 &view.camera,
@@ -86,6 +113,7 @@ impl Client {
                 lens.culling,
             );
         }
+
         let offscreen = FrameInfo { width: size[0], height: size[1], slot: frame.slot };
 
         // Poses and animation state belong to this scene. Entity IDs and coordinates from a

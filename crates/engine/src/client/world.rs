@@ -110,6 +110,7 @@ pub struct ClientWorld {
     /// (`column_shown`), or rising made loaded ground flicker to distant terrain.
     eye: i32,
     changed_columns: ColumnChanges,
+    pub(super) lod_columns: super::lod::WorldColumns,
 }
 
 /// Columns whose cubes changed what is shown, in the order they did. A reader (the distant
@@ -340,6 +341,7 @@ impl ClientWorld {
             range: (0, -1),
             eye: 0,
             changed_columns: ColumnChanges::default(),
+            lod_columns: Default::default(),
         }
     }
 
@@ -535,6 +537,7 @@ impl ClientWorld {
     pub fn clear(&mut self) {
         self.area_edits.clear();
         self.parsed_edits = Default::default();
+        self.lod_columns = Default::default();
         self.removed.extend(self.cubes.keys().copied());
         self.cubes.clear();
         self.exhaust.clear();

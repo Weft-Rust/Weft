@@ -45,6 +45,52 @@ enum BuiltTile {
 type TileResult = Result<BuiltTile, TileKey>;
 type SavedColumns = BTreeMap<(i32, i32), Arc<LodColumn>>;
 
+/// Saved column overrides travel with their world, shared by all its cameras and tile jobs.
+#[derive(Default)]
+pub(super) struct WorldColumns(Arc<SavedColumns>);
+
+impl WorldColumns {
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn apply(&mut self, all: bool, cols: &[LodColumn]) -> Vec<(i32, i32)> {
+        let mut changed = Vec::new();
+        if all && !self.0.is_empty() {
+            let retained: FxHashSet<_> = cols
+                .iter()
+                .filter(|c| c.top != u32::MAX)
+                .map(|c| (c.z, c.x))
+                .collect();
+            if self.0.keys().any(|k| !retained.contains(k)) {
+                Arc::make_mut(&mut self.0).retain(|&(z, x), _| {
+                    if retained.contains(&(z, x)) {
+                        true
+                    } else {
+                        changed.push((x, z));
+                        false
+                    }
+                });
+            }
+        }
+        for col in cols {
+            let key = (col.z, col.x);
+            let value = (col.top != u32::MAX).then_some(col);
+            if self.0.get(&key).map(Arc::as_ref) == value {
+                continue;
+            }
+            let map = Arc::make_mut(&mut self.0);
+            if let Some(value) = value {
+                map.insert(key, Arc::new(value.clone()));
+            } else {
+                map.remove(&key);
+            }
+            changed.push((col.x, col.z));
+        }
+        changed
+    }
+}
+
 /// Cells a tile side.
 pub const CELLS: i32 = 32;
 /// Columns a tile is made from: its cells and one around them (for the walls at its edges).
@@ -1369,9 +1415,6 @@ pub struct Lod {
     half: i32,
     center: IVec2,
     mask_changed: bool,
-    /// What the server said of columns of `columns_dim`.
-    columns: Arc<SavedColumns>,
-    columns_dim: u32,
     edits: Arc<Vec<crate::server::area::AreaFill>>,
     edits_dim: u32,
     covered_radius: i32,
@@ -1439,8 +1482,6 @@ impl Lod {
             half: 0,
             center: IVec2::ZERO,
             mask_changed: false,
-            columns: Arc::default(),
-            columns_dim: u32::MAX,
             edits: Arc::default(),
             edits_dim: u32::MAX,
             covered_radius: 0,
@@ -1455,30 +1496,12 @@ impl Lod {
         }
     }
 
-    /// `ToClient::LodColumns`: tiles with those columns are made again.
-    pub fn set_columns(&mut self, dim: u32, all: bool, cols: &[LodColumn]) {
-        if all || dim != self.columns_dim {
-            self.columns = Arc::default();
-            self.columns_dim = dim;
-            // One still being made has the columns from before this, so it is made again too.
-            self.stale.extend(self.ready.keys().copied());
-            self.stale.extend(self.pending.iter().copied());
+    /// Rebuild tiles sampled from changed world columns, retaining their old mesh until ready.
+    pub(super) fn invalidate_columns(&mut self, changes: &[(i32, i32)]) {
+        if self.ready.is_empty() && self.pending.is_empty() {
+            return;
         }
-        let map = Arc::make_mut(&mut self.columns);
-        for col in cols {
-            let (x, z) = (col.x, col.z);
-            let new = (col.top != u32::MAX).then_some(col);
-            if map.get(&(z, x)).map(Arc::as_ref) == new {
-                continue;
-            }
-            if let Some(col) = new {
-                map.insert((z, x), Arc::new(col.clone()));
-            } else {
-                map.remove(&(z, x));
-            }
-            if all || self.ready.is_empty() && self.pending.is_empty() {
-                continue;
-            }
+        for &(x, z) in changes {
             for level in 0..=MAX_LEVEL {
                 let side = (CELLS as i64) << level;
                 let border = i64::from(sample_margin(level, self.terrain.as_deref().map_or(1, |t| t.detail_margin)));
@@ -1521,6 +1544,18 @@ impl Lod {
         Arc::make_mut(&mut self.edits).extend_from_slice(edits);
     }
 
+    /// Take the world's edits. Appending one copies the shared list, so a new pointer alone
+    /// does not mean that the tiles made with the edits before it are out of date.
+    fn follow_edits(&mut self, dim: u32, edits: &Arc<Vec<crate::server::area::AreaFill>>) {
+        if Arc::ptr_eq(edits, &self.edits) {
+            return;
+        }
+        let appended = dim == self.edits_dim && edits.starts_with(&self.edits);
+        let known = if appended { self.edits.len() } else { 0 };
+        self.set_edits(dim, !appended, &edits[known..]);
+        self.edits = edits.clone();
+    }
+
     pub fn reload(&mut self) {
         self.save_view();
         self.dim = u32::MAX;
@@ -1549,8 +1584,74 @@ impl Lod {
         cache::write_heights(&self.cache_dir, self.dim, self.seed, terrain.signature, ordinary.into_iter().chain(previous));
     }
 
-    pub fn columns_len(&self) -> usize {
-        self.columns.len()
+    pub(super) fn dimension(&self) -> u32 {
+        self.dim
+    }
+
+    /// Whether the pictures of its forests are still being made: it shows no tiles until then.
+    pub(super) fn is_baking(&self) -> bool {
+        self.baking.is_some()
+    }
+
+    pub(super) fn eye(&self) -> Option<DVec3> {
+        self.wanted_at.map(|v| v.pos)
+    }
+
+    pub(super) fn another_view(&self) -> Self {
+        let mut view = Self::new(self.jobs.clone(), self.cache_dir.clone(), self.shader);
+        if self.baking.is_none() {
+            view.dim = self.dim;
+            view.seed = self.seed;
+            view.terrain = self.terrain.clone();
+            view.edits = self.edits.clone();
+            view.edits_dim = self.edits_dim;
+        }
+        view
+    }
+
+    /// Reuse finished geometry within the arriving camera's range. Selection, fades,
+    /// the full-resolution mask and pending jobs still belong to each observer.
+    pub(super) fn reuse_terrain(
+        &mut self,
+        gpu: &mut super::world_render::LodGpu,
+        other: &Self,
+        other_gpu: &super::world_render::LodGpu,
+        pos: DVec3,
+    ) {
+        if (self.dim, self.seed) != (other.dim, other.seed) {
+            return;
+        }
+        let center = glam::DVec2::new(pos.x, pos.z);
+        let reach = Self::distance() as f64;
+        for (&key, tile) in &other.ready {
+            if other.stale.contains(&key) || other.pending.contains(&key) || key.distance(center).0 > reach {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.ready.entry(key) {
+                if tile.far {
+                    let Some(shared) = other_gpu.far.get(&key) else { continue };
+                    let compatible = self
+                        .terrain
+                        .as_ref()
+                        .zip(other.terrain.as_ref())
+                        .is_some_and(|(target, source)| {
+                            Arc::ptr_eq(target, source)
+                                || target
+                                    .far
+                                    .get()
+                                    .is_some_and(|data| data.key == shared.terrain)
+                        });
+                    if !compatible {
+                        continue;
+                    }
+                    gpu.far.insert(key, shared.clone());
+                } else if !gpu.reuse_tile(key, other_gpu) {
+                    continue;
+                }
+                entry.insert(ReadyTile { last_used: self.generation, ..*tile });
+                self.dirty = true;
+            }
+        }
     }
 
     /// Tiles asked for and not back yet.
@@ -1579,7 +1680,9 @@ impl Lod {
 
     /// Picks, asks for and hands the renderer this frame's tiles, into `gpu_lod`, what the
     /// camera's view holds of them. `view`: the view radius in cubes (inside it the real cubes
-    /// are drawn).
+    /// are drawn). `cubes_coming`: the cubes are loaded around this camera, so those within
+    /// `view` that have not come are on their way (`LodView::fill`); around another camera the
+    /// tiles are all there will be where the cubes end.
     pub fn update(
         &mut self,
         gpu: &mut dyn weft_render::Backend,
@@ -1594,9 +1697,11 @@ impl Lod {
         far_compute: Option<weft_render::PipelineId>,
         normal_fov: f32,
         view: i32,
+        cubes_coming: bool,
         upload_budget: Duration,
         animate: bool,
     ) {
+        self.follow_edits(world.dim, &world.parsed_edits);
         let cam = camera.pos;
         let c = content();
         let dim = world.dim;
@@ -1667,7 +1772,11 @@ impl Lod {
         // High above the land the tiles are the picture there, at full detail.
         let above = land.is_some_and(|h| cam.y > (h + view * 8) as f64);
         let hide = if above { 0 } else { (self.covered_radius - spill).max(0) };
-        let fill = if above { 0 } else { (view / 2 * 16 - spill).max(0) };
+        let fill = match (above, cubes_coming) {
+            (true, _) => 0,
+            (false, true) => (view / 2 * 16 - spill).max(0),
+            (false, false) => hide,
+        };
         gpu_lod.shadow_hole = hide;
         let upload_start = Instant::now();
         // An eased FOV can settle a few float steps below its target at high frame rates.
@@ -1819,7 +1928,7 @@ impl Lod {
             }
             self.trim(&needed, render, gpu_lod);
             self.needed = needed;
-            self.request(far_compute.is_some());
+            self.request(&world.lod_columns.0, far_compute.is_some());
             log::debug!(target: "load", "lod fov {:.2}, range {}, hole {} of {}, tiles {}, levels {}..{}, shown {} (finest {:?}), zoom-only resident {}, far GPU {}",
                 camera.fov, reach, hide, view / 2 * 16, self.wanted.len(), self.wanted.iter().map(|k| k.level).min().unwrap_or(0), self.max_level,
                 self.frontier.len(), self.frontier.iter().map(|k| k.level).min(), self.zoom_only.iter().filter(|k| self.ready.contains_key(k)).count(),
@@ -2433,12 +2542,11 @@ impl Lod {
     }
 
     /// Asks for the nearest wanted tiles not made yet, or made before columns changed.
-    fn request(&mut self, far: bool) {
+    fn request(&mut self, columns: &Arc<SavedColumns>, far: bool) {
         if self.memory_retry.is_some() {
             return;
         }
         let Some(terrain) = &self.terrain else { return };
-        let columns = (self.columns_dim == self.dim).then_some(&self.columns);
         let edits = (self.edits_dim == self.dim).then_some(&self.edits);
         // Released zoom jobs may finish, but no longer occupy ordinary request slots.
         let retired = if self.zooming { 0 } else { self.zoom_only.len() };
@@ -2459,13 +2567,13 @@ impl Lod {
                 self.zoom_only.insert(key);
             }
             let (dim, seed) = (self.dim, self.seed);
-            let (done, terrain, columns) = (self.done.0.clone(), terrain.clone(), columns.cloned());
+            let (done, terrain, columns) = (self.done.0.clone(), terrain.clone(), columns.clone());
             let edits = edits.cloned();
             let dir = self.cache_dir.clone();
             let jobs = self.jobs.clone();
             let probe = !again && key.level < self.max_level && self.cached_heights.contains_key(&key) && !self.cache_misses.contains(&key);
             background().spawn(move || {
-                let (columns, column_hash) = tile_columns(key, columns.as_deref(), terrain.detail_margin);
+                let (columns, column_hash) = tile_columns(key, Some(&columns), terrain.detail_margin);
                 let edits: Vec<_> = edits
                     .iter()
                     .flat_map(|edits| edits.iter())
@@ -2950,5 +3058,33 @@ mod tests {
             assert_eq!((r[0] >> lod_face::EXTRUDE_SHIFT) & 1, 0);
             assert_eq!((r[2] >> lod_face::HALF_SHIFT) & lod_face::EDGE_MASK, 3);
         }
+    }
+
+    #[test]
+    fn appended_edit_remakes_only_the_tiles_it_meets() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let c = crate::content::freeze(vec![], vec![], "", &assets).unwrap();
+        let edit = |id: u32, x: i32| crate::server::area::AreaFill::parse(&c, &format!("{id} core:air ball:{x},30,8,1||")).unwrap();
+        let near = TileKey { level: 0, x: 0, z: 0 };
+        let far = TileKey { level: 0, x: 40, z: 0 };
+        let mut lod = Lod::new(unbounded().0, PathBuf::new(), None);
+        lod.ready.insert(near, ReadyTile::default());
+        lod.pending.insert(far);
+
+        // The world keeps the list behind an `Arc` this view also holds, as `ClientWorld` does.
+        let mut world = Arc::new(vec![edit(1, far.origin().x + 8)]);
+        lod.follow_edits(0, &world);
+        lod.stale.clear();
+        Arc::make_mut(&mut world).push(edit(2, 8));
+        lod.follow_edits(0, &world);
+        assert_eq!(lod.stale, FxHashSet::from_iter([near]), "an appended edit reaches the tiles it meets and no others");
+        assert!(Arc::ptr_eq(&lod.edits, &world));
+
+        lod.stale.clear();
+        lod.follow_edits(0, &Arc::new(vec![edit(1, 8)]));
+        assert_eq!(lod.stale, FxHashSet::from_iter([near, far]), "a replaced list makes every tile again");
+        lod.stale.clear();
+        lod.follow_edits(1, &Arc::new(vec![edit(1, 8)]));
+        assert_eq!(lod.stale.len(), 2, "so does the same list in another dimension");
     }
 }

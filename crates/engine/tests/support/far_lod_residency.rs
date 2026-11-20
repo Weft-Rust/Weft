@@ -36,7 +36,7 @@ fn drawn(renderer: &WorldRenderer, view: &LodGpu) -> BufferId {
 }
 
 #[test]
-fn views_share_one_far_dispatch_and_free_it_after_the_last() {
+fn camera_and_two_apertures_share_one_far_dispatch_through_promotion() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
     let content = crate::content::freeze(vec![], vec![], "", &root).unwrap();
     let assets = Assets::new([("core".into(), root)], vec![]);
@@ -77,7 +77,7 @@ fn views_share_one_far_dispatch_and_free_it_after_the_last() {
     renderer.release_lod(&mut gpu, first);
     renderer.release_lod(&mut gpu, own);
     renderer.far_lod.begin_frame(&mut gpu);
-    assert_eq!(drawn(&renderer, &second), shared, "the view left still holds the tile");
+    assert_eq!(drawn(&renderer, &second), shared, "first primary draw after promotion");
     assert_eq!(gpu.mapped(shared).len() as u64, TILE_BYTES);
 
     // Keep every namespace live together to catch accidental aliasing.

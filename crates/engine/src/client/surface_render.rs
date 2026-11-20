@@ -115,7 +115,9 @@ impl SurfaceRenderer {
 }
 
 impl Client {
-    pub(crate) fn reload_surface_assets(&mut self, _gpu: &mut dyn Backend, assets: &Assets) {
+    pub(crate) fn reload_surface_assets(&mut self, gpu: &mut dyn Backend, assets: &Assets) {
+        self.surfaces.lods.reset();
+        self.surfaces.lods.collect(gpu, &mut self.render);
         self.surfaces.renderer.assets = assets.clone();
         self.surfaces.renderer.prepared.clear();
         for pass in &mut self.surfaces.renderer.passes {
@@ -153,6 +155,10 @@ impl Client {
         mut roots: Vec<VisibleSurface>,
     ) {
         self.surfaces.renderer.begin(gpu, self.surfaces.frame);
+        self.surfaces
+            .lods
+            .begin_frame(gpu, &mut self.render, &self.surfaces.scenes, self.here.world.dim);
+        let deadline = std::time::Instant::now() + self.budget;
         for pass in &mut self.surfaces.renderer.passes {
             if pass.source.is_some_and(|(dim, generation)| {
                 if generation == 0 {
@@ -201,6 +207,7 @@ impl Client {
             }
             let Some((fog, mut world_draws, mut translucent)) = self.record_surface_world(
                 gpu,
+                early,
                 frame,
                 textures,
                 main_view,
@@ -212,6 +219,7 @@ impl Client {
                     scissor: view.scissor(size).0.into(),
                     scene_buf,
                     foreign,
+                    deadline,
                     stages: record::SURFACE,
                 },
             ) else {

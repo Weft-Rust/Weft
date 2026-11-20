@@ -10,6 +10,9 @@ pub(in crate::client) struct SurfaceTerrain {
     origins: Vec<(BufferId, u32)>,
     draws: Vec<(BufferId, u32)>,
     records: Vec<DrawRecord>,
+    /// Kept for their memory between the passes putting `records` in order.
+    ordered: Vec<DrawRecord>,
+    starts: Vec<u32>,
 }
 
 impl SurfaceTerrain {
@@ -134,6 +137,8 @@ impl WorldRenderer {
         }
     }
 
+    /// The cubes within `view_radius` of `cam` and the distant terrain `lod` around them. `main`:
+    /// what the main camera's draw left this frame.
     pub(in crate::client) fn draw_surface_terrain(
         &self,
         gpu: &mut dyn Backend,
@@ -141,6 +146,7 @@ impl WorldRenderer {
         translucent: &mut CommandList,
         storage: &mut SurfaceTerrain,
         main: &TerrainView,
+        lod: &LodGpu,
         slot: usize,
         scene: BufferId,
         cam: &Camera,
@@ -150,7 +156,7 @@ impl WorldRenderer {
     ) {
         // The structures' places and turns are the ones the main camera's draw wrote this frame.
         let Some((_, _, _, offsets, _, rotations, _)) = main.buffers else { return };
-        let radius = view_radius;
+        let radius = view_radius.max(lod.half as i32);
         let eye = cam.pos.floor().as_ivec3() >> 4i32;
         let fraction = (cam.pos - (eye * 16).as_dvec3()).as_vec3();
         let planes = frustum_planes(view_proj);
@@ -205,13 +211,42 @@ impl WorldRenderer {
                 }
             }
         }
-        if records.is_empty() {
+        lod.records(cam, eye, &planes, |_, _, _| false, |record, _| records.push(record));
+        if records.is_empty() && lod.far.is_empty() {
             return;
         }
-        records.sort_unstable_by_key(|d| {
-            let distance = d.5.length_squared().to_bits();
-            if d.1 == 2 { (1, u32::MAX - distance, d.0, d.2) } else { (0, d.1 as u32, d.0, d.2) }
-        });
+        // As the main view orders them: what is opaque by material, then the distant terrain's
+        // see-through surfaces a run per page, then the cubes' from the farthest. Sorted in with
+        // the cubes by distance, the tiles' surfaces cut every run in two.
+        // Nearly all are opaque, and only have to lie together by material: those are counted
+        // into place, which comparing them all took several times as long as.
+        let pages = records.iter().map(|d| d.2 as usize + 1).max().unwrap_or(0);
+        let place = |d: &DrawRecord| match (d.1, d.0) {
+            (2, 3) => 16 * pages,
+            (2, _) => 16 * pages + 1,
+            (layer, kind) => (layer as usize * 4 + kind as usize) * pages + d.2 as usize,
+        };
+        let starts = &mut storage.starts;
+        starts.clear();
+        starts.resize(16 * pages + 3, 0);
+        for d in records.iter() {
+            starts[place(d) + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let (tiles, cubes) = (starts[16 * pages] as usize, starts[16 * pages + 1] as usize);
+        let ordered = &mut storage.ordered;
+        ordered.clear();
+        ordered.extend_from_slice(records);
+        for d in records.iter() {
+            let at = &mut starts[place(d)];
+            ordered[*at as usize] = *d;
+            *at += 1;
+        }
+        std::mem::swap(records, ordered);
+        records[tiles..cubes].sort_unstable_by_key(|d| (d.2, d.5.length_squared().to_bits()));
+        records[cubes..].sort_unstable_by_key(|d| (std::cmp::Reverse(d.5.length_squared().to_bits()), d.0, d.2));
         // The main observer's dry hulls and shader-pack shadow volume are camera-relative.
         // Empty auxiliaries keep an unrelated hull or identically placed cube out of this view.
         let empty = *storage.empty.get_or_insert_with(|| {
@@ -231,7 +266,7 @@ impl WorldRenderer {
             cam_frac: fraction.extend(0.0).to_array(),
             cam_cube: eye.extend(0).to_array(),
             ids: [0, 0, empty_tile, 1],
-            extra: [0, 0, kinds as u32, 0],
+            extra: [radius as u32 + 1, 0, kinds as u32, lod.half],
         };
         gpu.mapped(gbuf)[..size_of::<Globals>()].copy_from_slice(bytemuck::bytes_of(&globals));
         for (bytes, record) in gpu.mapped(origins).chunks_exact_mut(16).zip(records.iter()) {
@@ -246,13 +281,26 @@ impl WorldRenderer {
             let args = DrawIndexedArgs { first_instance: i as u32, ..record.3 };
             bytes.copy_from_slice(bytemuck::bytes_of(&args));
         }
+        let mask = lod.mask(self.empty_lod_mask);
         let mut first = 0;
         for group in records.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
             let (kind, layer, page, ..) = group[0];
             let (pipe, data) = self.pipe_of(kind, layer, page);
             let list = if layer == 2 { &mut *translucent } else { &mut *opaque };
-            // No distant terrain here to give way to cubes: the mask is an empty one.
-            self.bind_world(list, pipe, data, origins, gbuf, offsets, scene, rotations, empty, empty, main.sun_depth);
+            self.bind_world(
+                list,
+                pipe,
+                data,
+                origins,
+                gbuf,
+                offsets,
+                scene,
+                rotations,
+                empty,
+                mask,
+                main.sun_depth,
+                foreign_dimension.unwrap_or(self.primary_dimension),
+            );
             list.bind(crate::gpu_layout::bind::world::SOLID, empty);
             list.bind(crate::gpu_layout::bind::world::CLOUD_CELLS, empty);
             list.bind(crate::gpu_layout::bind::world::RAIN_DEPTH, empty);
@@ -260,6 +308,29 @@ impl WorldRenderer {
 
             list.push(Cmd::DrawIndexedIndirect { buffer: indirect, offset: first * 20, count: group.len() as u32 });
             first += group.len() as u64;
+        }
+        for (water, list) in [(false, opaque), (true, translucent)] {
+            self.far_lod
+                .draw(list, &lod.far, &lod.draw, eye, water, |list, pipe, buffer| {
+                    self.bind_world(
+                        list,
+                        pipe,
+                        buffer,
+                        origins,
+                        gbuf,
+                        offsets,
+                        scene,
+                        rotations,
+                        empty,
+                        mask,
+                        main.sun_depth,
+                        foreign_dimension.unwrap_or(self.primary_dimension),
+                    );
+                    list.bind(crate::gpu_layout::bind::world::SOLID, empty);
+                    list.bind(crate::gpu_layout::bind::world::CLOUD_CELLS, empty);
+                    list.bind(crate::gpu_layout::bind::world::RAIN_DEPTH, empty);
+                    list.bind(crate::gpu_layout::bind::world::RAIN_COVER, empty);
+                });
         }
     }
 }

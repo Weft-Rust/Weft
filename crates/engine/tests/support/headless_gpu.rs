@@ -48,8 +48,8 @@ impl Backend for HeadlessGpu {
     }
     fn write_buffer(&mut self, id: BufferId, offset: u64, data: &[u8]) {
         self.written += data.len() as u64;
-        // Keep the device-only geometry and tables inspected by terrain and posed-model regression tests.
-        if matches!(self.buffer_names[id.0 as usize].as_str(), "face page" | "model cuboids" | "ready chunks") {
+        // Keep the device-only geometry inspected by terrain and posed-model regression tests.
+        if matches!(self.buffer_names[id.0 as usize].as_str(), "face page" | "model cuboids" | "cube table" | "lod mask" | "ready chunks") {
             let bytes = &mut self.buffers[id.0 as usize].1;
             let start = offset as usize;
             bytes.resize(bytes.len().max(start + data.len()), 0);

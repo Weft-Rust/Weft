@@ -21,6 +21,7 @@ pub mod remote_scene;
 pub mod sky;
 mod structure_effects;
 mod sun_shadow;
+mod surface_lod;
 mod surface_plan;
 mod surface_render;
 mod surface_views;
@@ -1048,6 +1049,7 @@ impl Client {
                 scenes: FxHashMap::default(),
                 frame: 0,
                 renderer: surface_render::SurfaceRenderer::new(gpu, assets)?,
+                lods: Default::default(),
                 views: FxHashMap::default(),
             },
             last_transfer_serial: None,
@@ -3087,7 +3089,7 @@ impl Client {
 
     /// Columns distant terrain takes from saved cubes.
     pub fn lod_columns(&self) -> usize {
-        self.lod.columns_len()
+        self.here.world.lod_columns.len()
     }
 
     pub fn set_view_distance(&mut self, r: i32) {
@@ -3108,6 +3110,8 @@ impl Client {
             shadow.destroy(gpu);
         }
         self.render.release_view(gpu, &mut self.view.terrain);
+        self.surfaces.lods.reset();
+        self.surfaces.lods.collect(gpu, &mut self.render);
         self.surfaces.renderer.destroy(gpu);
         self.render.destroy(gpu);
         self.entity_render.destroy(gpu);
@@ -3280,6 +3284,9 @@ impl Client {
             );
         });
         self.here.world.finish_lod_frame();
+        for remote in self.surfaces.scenes.values_mut() {
+            remote.world.finish_lod_frame();
+        }
     }
 
     /// Runs `record` with the main camera's state (`view`) apart from the rest of the client:
@@ -3303,8 +3310,16 @@ impl Client {
             self.entity_render.set_skin(gpu, entity, &skin);
         }
         if lod::Lod::distance() > 0 {
-            // The worlds drawn this frame: the one the camera is in.
-            let mut worlds = [&mut self.here.world];
+            // The worlds drawn this frame: the one the camera is in, and the scenes seen through
+            // surfaces.
+            let mut worlds: Vec<&mut ClientWorld> = std::iter::once(&mut self.here.world)
+                .chain(
+                    self.surfaces
+                        .scenes
+                        .values_mut()
+                        .map(|scene| &mut scene.world),
+                )
+                .collect();
             self.render.coverage.retain(|id, table| {
                 let live = worlds.iter().any(|world| world.dim == *id);
                 if !live {
@@ -3348,6 +3363,7 @@ impl Client {
                 self.gpu_terrain.far_lod_pipeline,
                 normal_fov,
                 self.view_radius,
+                true,
                 self.budget.min(remaining),
                 animate_lod,
             );
