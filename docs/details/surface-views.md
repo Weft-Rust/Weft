@@ -24,3 +24,5 @@ See [Scene interest](scene-interest.md) for subscribing to a remote scene and di
 See [Terrain in surface views](surface-terrain.md) for distant tiles and full-resolution chunks.
 
 See [Model projection](model-projection.md) for bodies, equipment and held items crossing an opening.
+
+See [Recursive surface views](recursive-surface-views.md) for pass selection, stencil rendering and caching.

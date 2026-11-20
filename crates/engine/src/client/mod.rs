@@ -3271,7 +3271,8 @@ impl Client {
         self.update_lod(gpu, early, frame, textures, lens.cam, animate_lod);
         let mut scene = self.scene(&lens, frame);
         let sun = self.fit_sun(gpu, &lens.cam, &mut scene);
-        let views = self.surface_views(&lens, frame.width as f32 / frame.height.max(1) as f32, frame.width as f32 * frame.height as f32);
+        let views =
+            self.surface_views(&lens, frame.width as f32 / frame.height.max(1) as f32, None, frame.width as f32 * frame.height as f32);
         log::trace!(target: "surface_trace", "frame={} event=frame main_dim={} eye={:?} body={:?} surfaces={} visible={}",
             self.surfaces.frame, self.here.world.dim, lens.cam.pos, self.player.pos, self.surfaces.views.len(), views.len());
         let marks = Some(self.marks(signs));

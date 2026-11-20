@@ -17,6 +17,7 @@ feet would for a while be drawn with its halves the wrong way round.
 
 
 Adjoining openings with the same transform produce one projected model instance.
+Projection applies in both the primary camera and [nested views](recursive-surface-views.md).
 The server controls the entity's state and the timing of its transfer.
 
 ## First-person body

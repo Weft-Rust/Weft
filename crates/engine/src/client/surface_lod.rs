@@ -40,12 +40,24 @@ impl SurfaceLods {
         render: &mut WorldRenderer,
         scenes: &FxHashMap<u32, RemoteScene>,
         primary: u32,
+        nearby: Option<u64>,
     ) {
         self.frame = self.frame.wrapping_add(1);
         let frame = self.frame;
+        // The view last used of each scene elsewhere stays while the scene is open. Without one
+        // the next look into that dimension builds its terrain's description and bakes its
+        // forests again, a stall of tens of milliseconds and an empty horizon until they are done.
+        let mut kept: FxHashMap<(u32, u64), u64> = FxHashMap::default();
+        for v in self.views.iter().filter(|v| v.dim != primary) {
+            let last = kept.entry((v.dim, v.generation)).or_insert(v.last_frame);
+            *last = (*last).max(v.last_frame);
+        }
         // Keep briefly occluded apertures warm, including an edge-on frame just before crossing.
         for old in self.views.extract_if(.., |v| {
-            frame.wrapping_sub(v.last_frame) > 60
+            let nearby = matches!(v.path.as_slice(), [(source, holder)] if *source == primary && Some(*holder) == nearby);
+            // One of a scene's views at most: of two used in the same frame the first found stays.
+            let keeper = kept.get(&(v.dim, v.generation)) == Some(&v.last_frame) && kept.remove(&(v.dim, v.generation)).is_some();
+            (!nearby && !keeper && frame.wrapping_sub(v.last_frame) > 60)
                 || if v.dim == primary {
                     v.generation != 0
                 } else {
@@ -180,6 +192,45 @@ impl SurfaceLods {
 }
 
 impl Client {
+    /// Advance the destination LOD without recording a world pass.
+    pub(super) fn warm_surface_lod(
+        &mut self,
+        gpu: &mut dyn Backend,
+        textures: &GameTextures,
+        frame: &FrameInfo,
+        holder: u64,
+        primary_gpu: &LodGpu,
+        early: &mut weft_render::CommandList,
+        deadline: Instant,
+    ) {
+        let Some((dim, camera)) = self.offscreen_camera(holder) else { return };
+        let source = self.here.world.dim;
+        let (world, generation) = if dim == source {
+            (&self.here.world, 0)
+        } else {
+            let Some(scene) = self.surfaces.scenes.get(&dim) else { return };
+            (&scene.world, scene.generation)
+        };
+        self.surfaces.lods.prepare(
+            gpu,
+            &mut self.render,
+            &self.lod,
+            primary_gpu,
+            textures,
+            world,
+            self.seed,
+            &[(source, holder)],
+            generation,
+            &camera,
+            frame,
+            early,
+            self.gpu_terrain.far_lod_pipeline,
+            frame.width as f32 / frame.height.max(1) as f32,
+            self.view_radius,
+            deadline,
+        );
+    }
+
     pub(super) fn receive_lod_columns(&mut self, dim: u32, all: bool, cols: &[LodColumn]) {
         let world = if dim == self.here.world.dim {
             &mut self.here.world

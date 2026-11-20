@@ -168,6 +168,10 @@ pub fn shader_pack() -> Option<String> {
 pub fn occlusion_culling() -> bool {
     number("core:occlusion_culling") != 0.0
 }
+/// The most views through surfaces drawn in a frame. With none, they all stand closed with fog.
+pub fn surface_views() -> usize {
+    number("core:surface_views") as usize
+}
 /// How far from a surface the scene behind it is open, in blocks: what its holder asks
 /// (`abi::SceneInterest::reach`, the default of that for a holder that does not say), and no
 /// farther than the world's rule `core:scene_reach`. The server and the client both ask here.

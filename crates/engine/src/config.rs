@@ -467,6 +467,9 @@ pub fn engine_configs(keys: &[(String, String)]) -> Vec<RawEntry> {
         number("core:show_avatars", ck::BOOL, 1.0, 0.0, 1.0, 0.0),
         number("core:skin_model", ck::CHOICE, 0.0, 0.0, 1.0, 0.0).set(c::CHOICES, ["classic", "slim"].map(String::from).to_vec()),
         number("core:occlusion_culling", ck::BOOL, 1.0, 0.0, 1.0, 0.0),
+        // Views through surfaces drawn in a frame at most (client::surface_plan): fog closes
+        // the smaller ones past that, and with 0 every one of them.
+        number("core:surface_views", ck::INT, 12.0, 0.0, 32.0, 1.0),
         // The farthest a surface opens the scene behind it, in blocks, whatever its holder asks
         // (`abi::SceneInterest::reach`). A rule: the server that sends the scene and the client
         // that shows it go by the same number. 128 is as far as entities are told at the

@@ -10,6 +10,9 @@ struct Surface {
     image: u32,
     mapping: u32,
     mirror_x: u32,
+    // How far fog has closed over the view, 0 to 1, and the seconds its mist drifts by.
+    veil: f32,
+    time: f32,
     clear: vec4<f32>,
 }
 
@@ -34,14 +37,57 @@ struct Fragment {
     @builtin(frag_depth) depth: f32,
 }
 
+fn mist_cell(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+fn mist_layer(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    let low = mix(mist_cell(cell), mist_cell(cell + vec2(1.0, 0.0)), s.x);
+    let high = mix(mist_cell(cell + vec2(0.0, 1.0)), mist_cell(cell + vec2(1.0, 1.0)), s.x);
+    return mix(low, high, s.y);
+}
+
+// Slow drifting mist over the surface, 0 to 1.
+fn mist(uv: vec2<f32>) -> f32 {
+    let drift = surface.time * vec2(0.07, -0.04);
+    return 0.65 * mist_layer(uv * 3.0 + drift) + 0.35 * mist_layer(uv * 7.0 - drift * 1.7);
+}
+
+// How much of the fog shows here: it closes in wisps, the thin places last.
+fn veiled(uv: vec2<f32>) -> f32 {
+    if surface.veil <= 0.0 {
+        return 0.0;
+    }
+    let width = 0.35;
+    let reach = mix(-0.5 * width, 1.0 + 0.5 * width, surface.veil);
+    return clamp((reach - mist(uv)) / width + 0.5, 0.0, 1.0);
+}
+
 @fragment
 fn fs_solid(input: Vertex) -> Fragment {
     return Fragment(surface.clear, clamp(input.clip_zw.x / input.clip_zw.y, 0.0, 1.0));
 }
 
+// A view the frame has no room for: fog, a little uneven and drifting.
+@fragment
+fn fs_mist(input: Vertex) -> Fragment {
+    let shade = 0.95 + 0.1 * mist(input.uv);
+    return Fragment(vec4(surface.clear.rgb * shade, surface.clear.a), clamp(input.clip_zw.x / input.clip_zw.y, 0.0, 1.0));
+}
+
 @fragment
 fn fs_clear(input: Vertex) -> Fragment {
     return Fragment(surface.clear, 0.0);
+}
+
+// Fog closing over a view drawn into the frame itself, or clearing from it.
+@fragment
+fn fs_veil(input: Vertex) -> @location(0) vec4<f32> {
+    let shade = 0.95 + 0.1 * mist(input.uv);
+    return vec4(surface.clear.rgb * shade, veiled(input.uv));
 }
 
 @fragment
@@ -51,5 +97,7 @@ fn fs(input: Vertex) -> Fragment {
     // Recover the original projected depth after perspective interpolation.
     // clamping corners instead changes depth and occlusion across a tilted triangle.
     let depth = clamp(input.clip_zw.x / input.clip_zw.y, 0.0, 1.0);
-    return Fragment(textureSampleLevel(textures[surface.image], linear_clamp, uv, 0.0), depth);
+    let seen = textureSampleLevel(textures[surface.image], linear_clamp, uv, 0.0);
+    let shade = 0.95 + 0.1 * mist(input.uv);
+    return Fragment(mix(seen, vec4(surface.clear.rgb * shade, seen.a), veiled(input.uv)), depth);
 }

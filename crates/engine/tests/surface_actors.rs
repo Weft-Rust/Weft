@@ -218,4 +218,43 @@ fn views_share_the_entity_renderer_and_keep_their_targets_by_surface() {
     }
     assert_eq!(gpu.destroyed_textures, 2, "the targets of a display no longer shown were kept");
     assert_eq!(targets(&gpu), made, "the display still shown lost its targets");
+
+    // A display sixty blocks off. Farther than its scene opens it stands closed with fog, drawn
+    // on the screen with no view behind it; the reach its holder asks decides, as it does for
+    // what the server sends.
+    let mut gpu = HeadlessGpu::default();
+    let (tex, mut game, mut server) = start(&mut gpu, &assets, &cache);
+    let far = DVec3::new(0., 1.62, -60.);
+    // A place past the display: the view of it does not see the display again.
+    let beyond = START - DVec3::Z * 200.;
+    server.send(ToClient::Spawn { dim: origin() as u32, list: vec![entity(2, screen, START + far)] });
+    show(&mut server, 2, display_at(far, [6., 6.], beyond, SceneInterest::REACH));
+    // The quads the main pass closes with fog alone, and the views it puts on the screen.
+    let drawn = |gpu: &HeadlessGpu, main: &CommandList| {
+        let (mut pipeline, mut sealed, mut views) = ("", 0, 0);
+        for cmd in &main.cmds {
+            match *cmd {
+                Cmd::SetPipeline(p) => pipeline = gpu.pipeline_names[p.0 as usize - 1].as_str(),
+                Cmd::Draw { .. } if pipeline == "surface seal" => sealed += 1,
+                Cmd::Draw { .. } if pipeline == "surface view" => views += 1,
+                _ => {}
+            }
+        }
+        (sealed, views)
+    };
+    let mut closed = (0, 0);
+    for _ in 0..4 {
+        let (main, _) = frame(&mut game, &mut gpu, &tex, &assets);
+        closed = drawn(&gpu, &main);
+    }
+    assert_eq!(closed, (1, 0), "a display past its reach is closed with fog and shows no view");
+    assert_eq!(targets(&gpu), 0, "a view was drawn for a display past its reach");
+    show(&mut server, 2, display_at(far, [6., 6.], beyond, 80.));
+    let mut open = (0, 0);
+    for _ in 0..4 {
+        let (main, _) = frame(&mut game, &mut gpu, &tex, &assets);
+        open = drawn(&gpu, &main);
+    }
+    assert_eq!(open, (0, 1), "a display within the reach its holder asks stayed closed");
+    assert_eq!(targets(&gpu), 2, "a color and a depth target for the display that opened");
 }
