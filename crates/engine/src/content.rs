@@ -329,6 +329,7 @@ pub struct BlockCallbacks {
     pub on_grow: Option<(ModId, Callback)>,
     pub on_signal: Option<(ModId, Callback)>,
     pub signal_gate: Option<(ModId, Callback)>,
+    pub surface_camera: Option<(ModId, Callback)>,
 }
 
 pub struct BlockDef {
@@ -1068,6 +1069,9 @@ pub struct Content {
     pub dims: Vec<DimensionDef>,
     /// The hash of each dimension's name, what mods name a dimension by (`dim_by_key`).
     dim_keys: Vec<u64>,
+    /// The cameras blocks give the surfaces they hold. A block that holds a surface
+    /// is not known by its kind on the client: each is asked until one answers.
+    pub surface_cameras: Vec<(ModId, Callback)>,
     /// A bit per state some block spreads onto (`StateInfo::spread`).
     pub spread_targets: Vec<u64>,
     /// From a target, the box holding everything that may spread onto it.
@@ -2333,6 +2337,10 @@ pub fn freeze(
         mods,
         tight,
         states,
+        surface_cameras: block_defs
+            .iter()
+            .filter_map(|block| block.cb.surface_camera)
+            .collect(),
         blocks: block_defs,
         items: item_defs,
         biomes: biome_defs,

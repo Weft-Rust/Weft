@@ -78,6 +78,7 @@ impl Client {
                 let reply = TransferReply::after(self.last_transfer_serial, serial, authoritative, |arrival| {
                     self.enter_teleport_dimension(arrival.dimension, fwd);
                     self.place_transfer(&arrival, frame);
+                    log::trace!(target: "surface_trace", "frame={} event=ack serial={serial} token={token} dim={dim} pos={pos:?}", self.surfaces.frame);
                     self.player
                         .move_message(self.player.landed, self.player.jumped)
                 });

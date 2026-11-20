@@ -264,6 +264,7 @@ pub(crate) fn freeze(
             on_grow: e.callback(b::ON_GROW),
             on_signal: e.callback(b::ON_SIGNAL),
             signal_gate: e.callback(b::SIGNAL_GATE),
+            surface_camera: e.callback(b::SURFACE_CAMERA),
         };
         let sneak_use = e.or(b::SNEAK_USE, abi::sneak_use::EMPTY_HANDS);
         let grid_placement = e.has(b::GRID_PLACEMENT) || e.has("plantable");
@@ -423,7 +424,7 @@ fn full_key(props: &[Prop], s: u32) -> String {
 }
 
 /// What only a block as a whole has: its states leave it out.
-const BLOCK_ONLY: [&str; 24] = [
+const BLOCK_ONLY: [&str; 25] = [
     b::INSTANCE_DATA,
     b::INSTANCE_ATTACH,
     b::INSTANCE_SLOTS,
@@ -441,6 +442,7 @@ const BLOCK_ONLY: [&str; 24] = [
     b::GRID_PLACEMENT,
     b::MERGE,
     b::ON_SIGNAL,
+    b::SURFACE_CAMERA,
     b::SIGNAL_GATE,
     b::SIGNAL_READ,
     b::OPENS,

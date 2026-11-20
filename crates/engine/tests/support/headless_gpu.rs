@@ -1,4 +1,4 @@
-//! Graphics device for exercising the client's renderers without a window. Only mapped host
+//! Graphics device for exercising real client frames without a window. Only mapped host
 //! buffers need backing memory; meshes and pipeline handles still follow their normal lifetime.
 use weft_render::*;
 
@@ -6,13 +6,21 @@ use weft_render::*;
 pub struct HeadlessGpu {
     buffers: Vec<(usize, Vec<u8>)>,
     pub buffer_names: Vec<String>,
-    pipelines: u32,
-    textures: u32,
+    pub pipeline_names: Vec<String>,
+    pub scene_buffers: Vec<BufferId>,
+    pub gpu_ms: Vec<f32>,
+    pub stencil: bool,
+    /// By texture id, from 1.
+    pub texture_names: Vec<String>,
+    pub destroyed_textures: u32,
     /// Bytes given to `write_buffer`.
     pub written: u64,
 }
 
 impl Backend for HeadlessGpu {
+    fn gpu_times(&self) -> &[f32] {
+        &self.gpu_ms
+    }
     fn name(&self) -> &str {
         "headless test"
     }
@@ -28,6 +36,9 @@ impl Backend for HeadlessGpu {
         let id = self.buffers.len() as u32;
         self.buffers.push((size as usize, Vec::new()));
         self.buffer_names.push(label.into());
+        if label == "scene" {
+            self.scene_buffers.push(BufferId(id));
+        }
         BufferId(id)
     }
     fn mapped(&mut self, id: BufferId) -> &mut [u8] {
@@ -37,8 +48,8 @@ impl Backend for HeadlessGpu {
     }
     fn write_buffer(&mut self, id: BufferId, offset: u64, data: &[u8]) {
         self.written += data.len() as u64;
-        // Keep the device-only tables the tests read back.
-        if self.buffer_names[id.0 as usize] == "ready chunks" {
+        // Keep the device-only geometry and tables inspected by terrain and posed-model regression tests.
+        if matches!(self.buffer_names[id.0 as usize].as_str(), "face page" | "model cuboids" | "ready chunks") {
             let bytes = &mut self.buffers[id.0 as usize].1;
             let start = offset as usize;
             bytes.resize(bytes.len().max(start + data.len()), 0);
@@ -48,22 +59,30 @@ impl Backend for HeadlessGpu {
     fn destroy_buffer(&mut self, id: BufferId) {
         self.buffers[id.0 as usize] = (0, Vec::new());
     }
-    fn create_texture(&mut self, _: &TextureDesc, _: &str) -> TextureId {
-        self.textures += 1;
-        TextureId(self.textures)
+    fn create_texture(&mut self, _: &TextureDesc, label: &str) -> TextureId {
+        self.texture_names.push(label.into());
+        TextureId(self.texture_names.len() as u32)
     }
     fn write_texture(&mut self, _: TextureId, _: u32, _: &[u8]) {}
     fn texture_index(&self, id: TextureId) -> u32 {
         id.0
     }
-    fn destroy_texture(&mut self, _: TextureId) {}
-    fn create_pipeline(&mut self, _: &PipelineDesc) -> Result<PipelineId, Error> {
-        self.pipelines += 1;
-        Ok(PipelineId(self.pipelines))
+    fn destroy_texture(&mut self, _: TextureId) {
+        self.destroyed_textures += 1;
     }
-    fn create_compute(&mut self, _: &ComputeDesc) -> Result<PipelineId, Error> {
-        self.pipelines += 1;
-        Ok(PipelineId(self.pipelines))
+    fn supports_stencil(&self) -> bool {
+        self.stencil
+    }
+    fn create_stencil_pipeline(&mut self, desc: &PipelineDesc, _: StencilOp) -> Result<PipelineId, Error> {
+        self.create_pipeline(desc)
+    }
+    fn create_pipeline(&mut self, desc: &PipelineDesc) -> Result<PipelineId, Error> {
+        self.pipeline_names.push(desc.label.into());
+        Ok(PipelineId(self.pipeline_names.len() as u32))
+    }
+    fn create_compute(&mut self, desc: &ComputeDesc) -> Result<PipelineId, Error> {
+        self.pipeline_names.push(desc.label.into());
+        Ok(PipelineId(self.pipeline_names.len() as u32))
     }
     fn destroy_pipeline(&mut self, _: PipelineId) {}
     fn prepare_uploads(&mut self) {}

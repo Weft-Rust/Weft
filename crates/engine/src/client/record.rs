@@ -5,6 +5,7 @@ use weft_render::{Backend, Cmd, CommandList, FrameInfo, Target, TextureId};
 
 use super::entity_render::{Crack, Hand};
 use super::sun_shadow::SunFit;
+use super::surface_plan::VisibleSurface;
 use super::view_state::ViewState;
 use super::world_render::{Camera, Occlusion, TerrainView};
 use crate::gpu_layout::{GpuBox, Scene};
@@ -32,6 +33,9 @@ impl Stages {
     pub const PRECIPITATION: Self = Self(1 << 8);
     /// What the environment lays over the screen. Its entries are made with the sky's.
     pub const OVERLAY: Self = Self(1 << 9);
+    /// What shows through the surfaces the camera sees: each a world recorded in its turn, into
+    /// the solid part of this one or into a picture put there (`Client::draw_surfaces`).
+    pub const VIEWS: Self = Self(1 << 10);
 
     /// All of them: the camera the player looks through.
     pub const MAIN: Self = Self(
@@ -44,8 +48,14 @@ impl Stages {
             | Self::ACTORS.0
             | Self::PARTICLES.0
             | Self::PRECIPITATION.0
-            | Self::OVERLAY.0,
+            | Self::OVERLAY.0
+            | Self::VIEWS.0,
     );
+
+    /// These and `more`.
+    pub const fn with(self, more: Self) -> Self {
+        Self(self.0 | more.0)
+    }
 
     pub fn has(self, stage: Self) -> bool {
         self.0 & stage.0 != 0
@@ -74,6 +84,8 @@ pub(super) struct WorldView<'a> {
     pub sun: SunFit,
     pub stages: Stages,
     pub marks: Option<Marks<'a>>,
+    /// The surfaces the camera sees and what each shows, for `Stages::VIEWS`.
+    pub views: Vec<VisibleSurface>,
 }
 
 /// A camera and the projection its world is drawn by. What draws and what culls take the
@@ -81,13 +93,18 @@ pub(super) struct WorldView<'a> {
 pub struct Lens {
     pub cam: Camera,
     pub projection: Mat4,
+    /// From the world about the camera to the clip, for leaving out actors that are not in the
+    /// picture: `projection` after the camera's view, or narrower where the picture shows through
+    /// a window (a view through a surface).
+    pub culling: Mat4,
 }
 
 impl Lens {
     /// The camera's own projection, onto a picture of `frame`'s shape.
     pub fn of(cam: Camera, frame: &FrameInfo) -> Lens {
         let aspect = frame.width as f32 / frame.height.max(1) as f32;
-        Lens { cam, projection: cam.proj(aspect) }
+        let projection = cam.proj(aspect);
+        Lens { cam, projection, culling: projection * cam.view() }
     }
 }
 

@@ -5,6 +5,12 @@ The client passes the viewer's `ViewPose` to the holder's `surface_camera` callb
 Return a `SurfaceOutput` with the destination dimension, camera pose and projection settings.
 Return `None` to skip the view for this frame. Zeroing the geometry disables the display.
 
+The holder is whatever carries the components: an entity or a placed block. Register the
+camera with `surface_camera` on the entity kind or on the block that attaches `SURFACE_VIEW`.
+The client knows a block that holds a surface only by its components, so it asks every
+block's camera in turn: return `None` for a holder that is not yours. On the server a block's
+components go by its instance, `Holder::block_id(w.block_instance(pos))`.
+
 With `SurfaceOutput::UV`, the image fills the display. With `SurfaceOutput::PROJECTIVE`,
 each fragment samples the image at the viewer's screen coordinates. Set `mirror_x` to
 flip the image horizontally. In the destination world, `clip_plane = [nx, ny, nz, d]`

@@ -715,11 +715,14 @@ impl Sky {
         lightning: &super::lightning::LightningEffects,
         weights: &FxHashMap<String, f32>,
         overlays: &[Overlay],
+        primary: bool,
     ) -> (GpuSky, Option<AtmosphereFrame>) {
         let dim = world.dim as usize;
         let cam = &lens.cam;
-        view.overlay = None;
-        view.compute.clear();
+        if primary {
+            view.overlay = None;
+            view.compute.clear();
+        }
         let Some(pipe) = self.pipe else { return (GpuSky::default(), None) };
         let c = content();
         let d = &c.dims[dim];
@@ -737,7 +740,9 @@ impl Sky {
                     "sky",
                 );
                 gpu.mapped(buf)[..self.list.len() * size_of::<GpuSky>()].copy_from_slice(bytemuck::cast_slice(&self.list));
-                view.overlay = Some((buf, 0, n));
+                if primary {
+                    view.overlay = Some((buf, 0, n));
+                }
             }
             return (GpuSky::default(), None);
         }
@@ -940,7 +945,9 @@ impl Sky {
         let stride = size_of::<GpuSky>() as u64;
         let buf = crate::gpu_layout::frame_buffer(gpu, &mut view.buffers, frame.slot, n, stride, usage::STORAGE, "sky");
         gpu.mapped(buf)[..self.list.len() * stride as usize].copy_from_slice(bytemuck::cast_slice(&self.list));
-        view.overlay = (over > 0).then_some((buf, over_from, over));
+        if primary {
+            view.overlay = (over > 0).then_some((buf, over_from, over));
+        }
         list.pipeline(pipe);
         list.bind(bind::sky::OBJECTS, buf);
         list.bind(bind::sky::SCENE, scene);

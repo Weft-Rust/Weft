@@ -1,0 +1,169 @@
+//! Records the world one view shows: its terrain, actors and sky.
+
+use super::*;
+
+/// What a view through a surface records, of the stages `Client::record_world` names for the
+/// main camera. What a view lacks is a stage left out here, not a call that happens to be
+/// missing.
+pub(super) const SURFACE: Stages = Stages::TERRAIN.with(Stages::SKY).with(Stages::ACTORS);
+/// What only `Client::record_world` records, for the main camera: each keeps state for one camera.
+const MAIN_ONLY: Stages = Stages::STRUCTURES
+    .with(Stages::SUN_CAST)
+    .with(Stages::WIRES)
+    .with(Stages::WAKE)
+    .with(Stages::PARTICLES)
+    .with(Stages::PRECIPITATION)
+    .with(Stages::OVERLAY)
+    .with(Stages::VIEWS);
+/// One camera's look at a world, and where its commands and buffers go.
+pub(super) struct WorldView<'a> {
+    /// Its pass, and its place in the frame's plan.
+    pub(super) slot: usize,
+    pub(super) index: usize,
+    pub(super) surface: &'a VisibleSurface,
+    pub(super) size: [u32; 2],
+    pub(super) scissor: Cmd,
+    pub(super) scene_buf: BufferId,
+    /// The dimension of a scene elsewhere, or none for the world shown.
+    pub(super) foreign: Option<u32>,
+    pub(super) stages: Stages,
+}
+
+impl Client {
+    pub(super) fn record_surface_world(
+        &mut self,
+        gpu: &mut dyn Backend,
+        frame: &FrameInfo,
+        textures: &crate::client::GameTextures,
+        main: &mut ViewState,
+        recorded: WorldView<'_>,
+    ) -> Option<([f32; 4], CommandList, CommandList)> {
+        let WorldView { slot, index, surface: view, size, scissor, scene_buf, foreign, stages } = recorded;
+        debug_assert!(!stages.has(MAIN_ONLY), "a stage this path cannot record");
+        let body_tick = self.anim_tick();
+        let (world, entities, time, ticks, weather, generation, me) = if let Some(dim) = foreign {
+            let remote = self.surfaces.scenes.get(&dim)?;
+            let fraction = remote.clock_received.elapsed().as_secs_f64().min(1.0) * remote.rate as f64;
+            (
+                &remote.world,
+                &remote.entities,
+                remote.world.time as f64 + fraction,
+                remote.world.ticks,
+                remote.weather(),
+                remote.generation,
+                None,
+            )
+        } else {
+            (&self.here.world, &self.here.entities, self.smooth_time(), self.ticks(), self.weather_id as u32, 0, Some(&self.me))
+        };
+        log::trace!(target: "surface_trace", "frame={} event=draw path={:?} main_dim={} target_dim={} generation={generation}",
+                self.surfaces.frame, view.path, self.here.world.dim, view.dimension);
+        let forced = if foreign.is_some() { u16::try_from(weather).ok() } else { self.here.weather_override };
+        let weather_field = crate::weather::WeatherField::new(crate::content::content(), world.dim, self.seed, ticks as f64, forced);
+        let weather = u32::from(weather_field.at_pos(view.camera.pos));
+        let (environment, sky) = self
+            .environment
+            .surface_values(world, time, weather, &view.camera, self.view_radius);
+        let lens = view.lens();
+        let mut scene = Self::scene_for(&lens, frame.height, world.dim, time, &environment, &sky, self.brightness);
+        let pass = &mut self.surfaces.renderer.passes[slot];
+        let mut opaque = CommandList::default();
+        opaque.push(scissor);
+
+        let mut translucent = CommandList::default();
+        if stages.has(Stages::TERRAIN) {
+            self.render.draw_surface_terrain(
+                gpu,
+                &mut opaque,
+                &mut translucent,
+                &mut pass.terrain,
+                &main.terrain,
+                frame.slot,
+                scene_buf,
+                &view.camera,
+                self.view_radius,
+                foreign,
+                lens.culling,
+            );
+        }
+        let offscreen = FrameInfo { width: size[0], height: size[1], slot: frame.slot };
+
+        // Poses and animation state belong to this scene. Entity IDs and coordinates from a
+        // different dimension must never reach the primary pass.
+        if pass.source != Some((world.dim, generation)) {
+            pass.forget_actors();
+            pass.source = Some((world.dim, generation));
+        }
+        // The blocks that move are the world's own: a scene elsewhere sends none.
+        let mut none = rustc_hash::FxHashMap::default();
+        let blocks = if foreign.is_some() { &mut none } else { &mut self.here.showing_blocks };
+        if stages.has(Stages::ACTORS)
+            && (!entities.is_empty() || !blocks.is_empty() || me.is_some_and(|e| e.pos.distance_squared(view.camera.pos) < 160.0 * 160.0))
+        {
+            pass.actors.next_frame();
+            self.entity_render.draw(
+                &mut pass.actors,
+                gpu,
+                &mut opaque,
+                &offscreen,
+                &lens,
+                ticks,
+                entities,
+                blocks,
+                body_tick,
+                me,
+                None,
+                textures,
+                &|p| world.light_shown(p),
+                &|p| world.biome_at(p),
+                &scene,
+                scene_buf,
+                None,
+                None,
+                &[],
+                &[],
+                &[],
+                // The text of signs is laid out for the main camera alone.
+                &[],
+                &mut translucent,
+                None,
+                false,
+            );
+        }
+        let sky_frame = FrameInfo { slot: (index + 1) * gpu.frames_in_flight() + frame.slot, ..offscreen };
+        let empty_lightning = crate::client::lightning::LightningEffects::default();
+        let lightning = if world.dim == self.here.world.dim { &self.here.lightning } else { &empty_lightning };
+        (scene.lightning_start, scene.lightning_end) = lightning.lights(view.camera.pos);
+        if stages.has(Stages::SKY) {
+            // The air's caches and the frame's buffers are the main camera's still: this view
+            // draws with them, its buffers at slots of its own (`sky_frame`).
+            // The sky's rays are laid out from the near plane, and a plane tilted to the camera's
+            // axis bends them: it is drawn by the camera's projection with nothing clipped off.
+            scene.cloud = self
+                .sky
+                .draw(
+                    &mut main.sky,
+                    gpu,
+                    &mut opaque,
+                    &sky_frame,
+                    &Lens::of(view.camera, &sky_frame),
+                    scene_buf,
+                    None,
+                    world,
+                    time,
+                    weather_field,
+                    false,
+                    scene.cloud_lod[1].min(environment.cloud_fog_end),
+                    view.camera.pos.y,
+                    &environment,
+                    lightning,
+                    &sky,
+                    &[],
+                    false,
+                )
+                .0;
+        }
+        gpu.mapped(scene_buf)[..size_of::<Scene>()].copy_from_slice(bytemuck::bytes_of(&scene));
+        Some((scene.fog_color, opaque, translucent))
+    }
+}

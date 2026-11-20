@@ -5,7 +5,11 @@
 //! remeshes only its cube.
 
 mod projection;
+mod surface;
 pub use projection::{ApertureVertex, clip_aperture, select_apertures};
+pub(crate) use projection::{clip_polygon, projected_apertures, signed_area};
+pub(super) use surface::SurfaceTerrain;
+use surface::TerrainMeshes;
 
 use glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
 use rayon::prelude::*;
@@ -268,10 +272,11 @@ fn mesh_draws(
     k: i32,
     cam_cube: IVec3,
     sun: Option<Vec3>,
+    all_layers: bool,
     out: &mut Vec<DrawRecord>,
 ) -> u64 {
     // The world's own are the cube table's but what is translucent.
-    let drawn = |layer: usize| if sun.is_some() { layer < 2 } else { k != 0 || layer == 2 };
+    let drawn = |layer: usize| if sun.is_some() { layer < 2 } else { all_layers || k != 0 || layer == 2 };
     let rel = if k == 0 { key.1 - cam_cube } else { key.1 };
     let origin = [rel.x, rel.y, rel.z, k];
     let mut faces = 0u64;
@@ -334,6 +339,7 @@ struct Solid {
     /// The tags as uploaded: sent whole when one changes, since copies within a frame have no
     /// order between them and a slot's tag must never lose to an older write.
     tags: Vec<[u32; 4]>,
+    tags_dirty: bool,
     /// Per block state: casts a shadow.
     casts: Vec<bool>,
 }
@@ -349,7 +355,14 @@ impl Solid {
             .iter()
             .map(|st| st.opacity > 0 && st.liquid.is_none())
             .collect();
-        let mut s = Solid { buf: gpu.create_buffer(4, usage::STORAGE, "solid"), on: false, held: Vec::new(), tags: Vec::new(), casts };
+        let mut s = Solid {
+            buf: gpu.create_buffer(4, usage::STORAGE, "solid"),
+            on: false,
+            held: Vec::new(),
+            tags: Vec::new(),
+            tags_dirty: false,
+            casts,
+        };
         s.set_on(gpu, crate::packs::pack_uses("world.wgsl", "solid_at"));
         s
     }
@@ -362,6 +375,7 @@ impl Solid {
         self.on = on;
         self.held = vec![None; if on { SOLID_SLOTS } else { 0 }];
         self.tags = vec![[0; 4]; if on { SOLID_SLOTS } else { 0 }];
+        self.tags_dirty = false;
         let words = if on { SOLID_SLOTS * (4 + 128) } else { 1 };
         self.buf = gpu.create_buffer(words as u64 * 4, usage::STORAGE, "solid");
         gpu.write_buffer(self.buf, 0, &vec![0u8; words * 4]);
@@ -465,7 +479,8 @@ pub struct WorldRenderer {
     regions: FxHashMap<(u64, IVec3), Vec<(MeshKey, GpuMesh)>>,
     /// Meshes the CPU has nothing to do for each frame, there being no translucent draws: they are
     /// in `table` and not in `regions`.
-    table_only: FxHashMap<MeshKey, GpuMesh>,
+    table_only: TerrainMeshes,
+    remote_meshes: FxHashMap<u32, surface::RemoteTerrain>,
     table: CubeTable,
     /// Not drawing what the last frame shows to be behind something.
     pub occlusion: Occlusion,
@@ -482,6 +497,7 @@ pub struct WorldRenderer {
     biomes: BufferId,
     biome_table: Vec<u32>,
     tint_tiles: u32,
+    tint_atlas_stale: bool,
     tex_info: BufferId,
     anim: BufferId,
     /// Block shader slot per texture id (`shader_table`).
@@ -576,8 +592,7 @@ impl WorldRenderer {
                 .flat_map(|b| b.tints.iter().copied())
                 .collect()
         };
-        let biomes = gpu.create_buffer((biome_data.len() * 4) as u64, usage::STORAGE, "biomes");
-        gpu.write_buffer(biomes, 0, bytemuck::cast_slice(&biome_data));
+        let biomes = Self::biome_colors(gpu, &biome_data, c.tint_kinds.len(), 0);
 
         let indices: Vec<u32> = (0..MAX_QUADS_PER_DRAW)
             .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i))
@@ -610,7 +625,8 @@ impl WorldRenderer {
             quads: Pool { words: QUAD_WORDS, pages: Vec::new(), label: "quad page" },
             meshes: FxHashMap::default(),
             regions: FxHashMap::default(),
-            table_only: FxHashMap::default(),
+            table_only: TerrainMeshes::default(),
+            remote_meshes: FxHashMap::default(),
             table: CubeTable::new(gpu),
             parts: Vec::new(),
             occlusion: Occlusion::new(gpu, assets)?,
@@ -620,6 +636,7 @@ impl WorldRenderer {
             biomes,
             biome_table: biome_data,
             tint_tiles: 0,
+            tint_atlas_stale: false,
             tex_info,
             anim,
             glow: textures.glow_buffer(),
@@ -815,19 +832,26 @@ impl WorldRenderer {
         }
     }
 
+    /// Static biome colors, the primary camera's rolling column atlas, then one empty tile.
+    /// Auxiliary views bind that tile to select the mesh's own biome in standard world shaders.
+    fn biome_colors(gpu: &mut dyn Backend, table: &[u32], kinds: usize, tiles: u32) -> BufferId {
+        let columns = (tiles as usize * tiles as usize + 1) * 256 * kinds;
+        let buffer = gpu.create_buffer(((table.len() + columns) * 4) as u64, usage::STORAGE, "biomes");
+        gpu.write_buffer(buffer, 0, bytemuck::cast_slice(table));
+        gpu.write_buffer(buffer, (table.len() * 4) as u64, &vec![0; columns * 4]);
+        buffer
+    }
+
     /// Sizes the blended color area to `tiles` x `tiles` columns; true when it was reallocated
     /// and every column has to be uploaded again.
     pub fn set_tint_tiles(&mut self, gpu: &mut dyn Backend, tiles: u32) -> bool {
-        if tiles == self.tint_tiles {
+        if tiles == self.tint_tiles && !self.tint_atlas_stale {
             return false;
         }
         gpu.destroy_buffer(self.biomes);
-        let size = (self.biome_table.len() + (tiles * tiles) as usize * 256 * crate::content::content().tint_kinds.len()) * 4;
-        self.biomes = gpu.create_buffer(size as u64, usage::STORAGE, "biomes");
-        gpu.write_buffer(self.biomes, 0, bytemuck::cast_slice(&self.biome_table));
-        // Zero marks a block without blended colors yet.
-        gpu.write_buffer(self.biomes, self.biome_table.len() as u64 * 4, &vec![0u8; size - self.biome_table.len() * 4]);
+        self.biomes = Self::biome_colors(gpu, &self.biome_table, crate::content::content().tint_kinds.len(), tiles);
         self.tint_tiles = tiles;
+        self.tint_atlas_stale = false;
         true
     }
 
@@ -838,11 +862,18 @@ impl WorldRenderer {
     }
 
     pub fn remove(&mut self, key: MeshKey) {
-        let m = if let Some(m) = self.table_only.remove(&key) {
+        if let Some(m) = self.take_mesh(key) {
+            self.free_mesh(m);
+        }
+        self.sorted.remove(&key);
+    }
+
+    fn take_mesh(&mut self, key: MeshKey) -> Option<GpuMesh> {
+        let table_mesh = if key.0 == 0 { self.table_only.remove(key.1) } else { None };
+        let mut m = if let Some(m) = table_mesh {
             m
         } else {
-            let Some(i) = self.meshes.remove(&key) else { return };
-            self.sorted.remove(&key);
+            let i = self.meshes.remove(&key)?;
             let r = region_of(key);
             let list = self.regions.get_mut(&r).unwrap();
             let (_, m) = list.swap_remove(i);
@@ -859,6 +890,11 @@ impl WorldRenderer {
             self.invalidate_sun_at(key.1);
         }
         self.table.remove(m.slots);
+        m.slots = [u32::MAX; 6];
+        Some(m)
+    }
+
+    fn free_mesh(&mut self, m: GpuMesh) {
         if let Some(a) = m.faces {
             self.faces.free(a);
         }
@@ -881,7 +917,8 @@ impl WorldRenderer {
         }
         self.meshes.clear();
         self.regions.clear();
-        self.table_only.clear();
+        self.table_only.regions.clear();
+        self.remote_meshes.clear();
         self.table.destroy(gpu);
         self.far_lod.destroy(gpu);
         for (b, _) in self
@@ -971,9 +1008,7 @@ impl WorldRenderer {
                 }
             }
         }
-        if rebuilt > 0 {
-            gpu.write_buffer(s.buf, 0, bytemuck::cast_slice(&s.tags));
-        }
+        s.tags_dirty |= rebuilt > 0;
     }
 
     pub(super) fn set_forest(&mut self, gpu: &mut dyn Backend, lod: &mut LodGpu, atlases: Vec<Vec<Vec<u8>>>) {
@@ -1060,6 +1095,41 @@ impl WorldRenderer {
         if mesh.is_empty() {
             return;
         }
+        if key.0 == 0 {
+            self.invalidate_sun_at(key.1);
+            let cutouts = mesh.faces[1]
+                .iter()
+                .map(|f| f[1])
+                .chain(mesh.quads[1].iter().map(|q| q[4]))
+                .map(|texture| texture & crate::gpu_layout::face::TEX_MASK);
+            if textures.any_animation(cutouts) {
+                self.sun_animated.insert(key.1);
+            }
+        }
+        let (allocated, sorted) = self.allocate_mesh(gpu, textures, mesh);
+        self.insert_mesh(key, allocated, sorted);
+    }
+
+    fn insert_mesh(&mut self, key: MeshKey, mut allocated: GpuMesh, sorted: Option<SortedQuads>) {
+        if let Some(sorted) = sorted {
+            self.sorted.insert(key, sorted);
+            self.sorted_from = None;
+        }
+        if key.0 == 0 {
+            allocated.slots = self
+                .table
+                .add(key.1, allocated.faces, &allocated.face_counts, allocated.quads, &allocated.quad_counts);
+            if allocated.face_counts[2].iter().sum::<u32>() + allocated.quad_counts[2] == 0 {
+                self.table_only.insert(key.1, allocated);
+                return;
+            }
+        }
+        let list = self.regions.entry(region_of(key)).or_default();
+        self.meshes.insert(key, list.len());
+        list.push((key, allocated));
+    }
+
+    fn allocate_mesh(&mut self, gpu: &mut dyn Backend, textures: &GameTextures, mesh: &Mesh) -> (GpuMesh, Option<SortedQuads>) {
         // The textures it shows are loaded before it is drawn.
         let used = mesh
             .faces
@@ -1073,17 +1143,6 @@ impl WorldRenderer {
                     .map(|q| q[4] & crate::gpu_layout::face::TEX_MASK),
             );
         textures.ensure_blocks(gpu, used);
-        if key.0 == 0 {
-            self.invalidate_sun_at(key.1);
-            let cutouts = mesh.faces[1]
-                .iter()
-                .map(|f| f[1])
-                .chain(mesh.quads[1].iter().map(|q| q[4]))
-                .map(|texture| texture & crate::gpu_layout::face::TEX_MASK);
-            if textures.any_animation(cutouts) {
-                self.sun_animated.insert(key.1);
-            }
-        }
         let face_counts = mesh.faces.each_ref().map(|v| {
             let mut n = [0u32; 6];
             for f in v {
@@ -1104,34 +1163,17 @@ impl WorldRenderer {
             let a = self.quads.alloc(gpu, total_q);
             let data: Vec<[u32; 8]> = mesh.quads.concat();
             gpu.write_buffer(self.quads.buffer(a.page), a.offset as u64 * 32, bytemuck::cast_slice(&data));
-            if !mesh.quads[2].is_empty() {
-                self.sorted.insert(
-                    key,
-                    SortedQuads {
-                        page: a.page,
-                        offset: a.offset + quad_counts[0] + quad_counts[1],
-                        quads: mesh.quads[2].clone(),
-                        seen_from: None,
-                    },
-                );
-                self.sorted_from = None;
-            }
             a
         });
-        let slots = if key.0 == 0 {
-            self.table
-                .add(key.1, faces, &face_counts, quads, &quad_counts)
-        } else {
-            [u32::MAX; 6]
-        };
-        let mesh = GpuMesh { slots, faces, face_counts, quads, quad_counts };
-        if key.0 == 0 && face_counts[2].iter().sum::<u32>() + quad_counts[2] == 0 {
-            self.table_only.insert(key, mesh);
-            return;
-        }
-        let list = self.regions.entry(region_of(key)).or_default();
-        self.meshes.insert(key, list.len());
-        list.push((key, mesh));
+        let sorted = quads
+            .filter(|_| !mesh.quads[2].is_empty())
+            .map(|a| SortedQuads {
+                page: a.page,
+                offset: a.offset + quad_counts[0] + quad_counts[1],
+                quads: mesh.quads[2].clone(),
+                seen_from: None,
+            });
+        (GpuMesh { slots: [u32::MAX; 6], faces, face_counts, quads, quad_counts }, sorted)
     }
 
     /// `frames`: structures to draw and where their block (0, 0, 0) is in the world.
@@ -1153,6 +1195,9 @@ impl WorldRenderer {
     ) {
         let cam = &lens.cam;
         state.sun_depth = sun_depth;
+        if std::mem::take(&mut self.solid.tags_dirty) {
+            gpu.write_buffer(self.solid.buf, 0, bytemuck::cast_slice(&self.solid.tags));
+        }
         self.sort_translucent(gpu, cam.pos, frames);
         let view_proj = lens.projection * cam.view();
         let last_frame = self
@@ -1161,11 +1206,20 @@ impl WorldRenderer {
         let cam_block = cam.pos.floor();
         let cam_cube: IVec3 = cam_block.as_ivec3() >> 4i32;
         let cam_frac = (cam.pos - (cam_cube * 16).as_dvec3()).as_vec3();
+        let kinds = crate::content::content().tint_kinds.len() as u32;
+        let table_end = self.biome_table.len() as u32 / kinds;
+        // A handoff after this frame's uploads still renders once using the mesh's
+        // own biome. The next upload starts with a clean rolling column atlas.
+        let (tint_base, tint_width) = if self.tint_atlas_stale || self.tint_tiles == 0 {
+            (table_end + self.tint_tiles * self.tint_tiles * 256, 1)
+        } else {
+            (table_end, self.tint_tiles)
+        };
         let globals = Globals {
             cam_frac: [cam_frac.x, cam_frac.y, cam_frac.z, 0.0],
-            ids: [0, 0, (self.biome_table.len() / crate::content::content().tint_kinds.len()) as u32, self.tint_tiles],
+            ids: [0, 0, tint_base, tint_width],
             cam_cube: cam_cube.extend(0).to_array(),
-            extra: [0, 0, crate::content::content().tint_kinds.len() as u32, state.lod.half],
+            extra: [0, 0, kinds, state.lod.half],
         };
         while state.globals.len() < gpu.frames_in_flight() {
             state
@@ -1237,7 +1291,7 @@ impl WorldRenderer {
                         (lo, center, cube_pick.get(&key).copied().unwrap_or(k as i32 + 1))
                     };
                     if planes.iter().all(|pl| pl.dot(center.extend(1.0)) > -13.86) {
-                        faces += mesh_draws(&m, key, lo, center, k, cam_cube, None, out);
+                        faces += mesh_draws(&m, key, lo, center, k, cam_cube, None, false, out);
                     }
                 }
                 faces
@@ -1535,7 +1589,7 @@ impl WorldRenderer {
                         continue;
                     }
                     let key = (0, cube);
-                    let mesh = self.table_only.get(&key).or_else(|| {
+                    let mesh = self.table_only.get(cube).or_else(|| {
                         let index = *self.meshes.get(&key)?;
                         self.regions
                             .get(&region_of(key))?
@@ -1543,7 +1597,7 @@ impl WorldRenderer {
                             .map(|(_, mesh)| mesh)
                     });
                     if let Some(mesh) = mesh {
-                        mesh_draws(mesh, key, Vec3::ZERO, center, 0, camera_cube, Some(view.direction), draws);
+                        mesh_draws(mesh, key, Vec3::ZERO, center, 0, camera_cube, Some(view.direction), false, draws);
                     }
                 }
             }
@@ -1557,7 +1611,7 @@ impl WorldRenderer {
                 for &(key, mesh) in cubes {
                     let center = (place.to_world(key.1.as_dvec3() * 16.0 + DVec3::splat(8.0)) - camera).as_vec3();
                     if within(center) {
-                        mesh_draws(&mesh, key, Vec3::ZERO, center, index as i32 + 1, camera_cube, Some(sun.as_vec3()), draws);
+                        mesh_draws(&mesh, key, Vec3::ZERO, center, index as i32 + 1, camera_cube, Some(sun.as_vec3()), false, draws);
                     }
                 }
             }
@@ -1711,6 +1765,26 @@ impl WorldRenderer {
 
     fn bind_run(&self, state: &TerrainView, list: &mut CommandList, pipe: PipelineId, records: BufferId, origins: BufferId) {
         let Some((gbuf, _, _, fbuf, scene, rbuf, dry)) = state.buffers else { return };
+        let mask = state.lod.mask(self.empty_lod_mask);
+        self.bind_world(list, pipe, records, origins, gbuf, fbuf, scene, rbuf, dry, mask, state.sun_depth);
+    }
+
+    /// `lod_mask` and `sun_depth` are the camera's own: where its distant terrain gives way to
+    /// cubes, and the sun's maps its scene reads.
+    fn bind_world(
+        &self,
+        list: &mut CommandList,
+        pipe: PipelineId,
+        records: BufferId,
+        origins: BufferId,
+        gbuf: BufferId,
+        fbuf: BufferId,
+        scene: BufferId,
+        rbuf: BufferId,
+        dry: BufferId,
+        lod_mask: BufferId,
+        sun_depth: Option<BufferId>,
+    ) {
         list.push(Cmd::IndexBuffer(self.quad_index));
         list.pipeline(pipe);
         use crate::gpu_layout::bind::world as b;
@@ -1732,9 +1806,9 @@ impl WorldRenderer {
             .and_then(|c| c.buffer)
             .map_or(self.empty_lod_mask, |(id, _)| id);
         list.bind(b::READY_CHUNKS, ready);
-        list.bind(b::LOD_MASK, state.lod.mask(self.empty_lod_mask));
+        list.bind(b::LOD_MASK, lod_mask);
         list.bind(b::SOLID, self.solid.buf);
-        list.bind(b::SUN_DEPTH, state.sun_depth.unwrap_or(scene));
+        list.bind(b::SUN_DEPTH, sun_depth.unwrap_or(scene));
     }
 
     fn upload_dry_volumes(

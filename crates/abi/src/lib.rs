@@ -1308,6 +1308,8 @@ pub mod comp {
         pub const GRID_PLACEMENT: &str = "block.grid_placement";
         pub const MERGE: &str = "block.merge";
         pub const ON_SIGNAL: &str = "block.on_signal";
+        /// `SurfaceCameraArgs`: what the surface this block holds shows, as `entity::SURFACE_CAMERA`.
+        pub const SURFACE_CAMERA: &str = "block.surface_camera";
         pub const SIGNAL_GATE: &str = "block.signal_gate";
         pub const SIGNAL_READ: &str = "block.signal_read";
         pub const OPENS: &str = "block.opens";

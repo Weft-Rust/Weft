@@ -571,7 +571,7 @@ pub fn frame_buffer(
     label: &str,
 ) -> weft_render::BufferId {
     use weft_render::usage::HOST;
-    while slots.len() < gpu.frames_in_flight() {
+    while slots.len() < gpu.frames_in_flight().max(slot + 1) {
         slots.push((gpu.create_buffer(stride * 1024, usage | HOST, label), 1024));
     }
     if slots[slot].1 < needed {

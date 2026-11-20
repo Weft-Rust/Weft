@@ -485,6 +485,15 @@ impl ModelView {
         self.kept.clear();
     }
 
+    /// Drops what is known of entities: the view shows another scene now.
+    pub(super) fn forget(&mut self) {
+        self.swings.clear();
+        self.turned.clear();
+        self.located.clear();
+        self.rows.clear();
+        self.kept.clear();
+    }
+
     pub fn destroy(&mut self, gpu: &mut dyn Backend) {
         for (buffer, _) in self
             .instances

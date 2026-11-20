@@ -157,3 +157,32 @@ fn coincident_exit_plane_preserves_depth_order_at_both_orientations() {
         }
     }
 }
+
+/// `sky::screen_rays`: the sky's shader takes the ray through the screen at (x, y) for the
+/// middle one plus x and y times the two beside it. That has to hold for a view cut at the
+/// plane of its opening, whose near plane is tilted, as it does for the main camera.
+#[test]
+fn the_skys_rays_of_a_cut_view_are_those_of_the_same_view_uncut() {
+    use weft_engine::client::{record::Lens, sky::screen_rays};
+    let cam = Camera { pos: DVec3::new(3., 70., -9.), yaw: 0.7, pitch: -0.3, fov: 70., bob: (Vec3::new(0.02, -0.03, 0.), 0.01, 0.02) };
+    let aspect = 1.6;
+    let whole = cam.proj(aspect);
+    let cut = cam
+        .clipped_projection(aspect, Vec4::new(0.3, 0.1, -1., -4.))
+        .unwrap();
+    assert_ne!(whole, cut);
+    let through = |projection: glam::Mat4, x: f32, y: f32| {
+        let (middle, right, up) = screen_rays(&Lens { cam, projection, culling: projection * cam.view() });
+        middle + (right - middle) * x + (up - middle) * y
+    };
+    for (x, y) in [(0., 0.), (1., 1.), (-1., 0.5), (0.3, -0.9), (-0.7, -0.2)] {
+        let ray = through(cut, x, y);
+        let same = through(whole, x, y);
+        assert!((ray.normalize() - same.normalize()).length() < 1e-5, "({x}, {y}): {ray} against {same}");
+        // And it is the ray of that place on the screen: a point along it, seen from the eye,
+        // falls there.
+        let eye = cam.view().inverse().w_axis.truncate();
+        let clip = cut * cam.view() * (eye + ray.normalize() * 30.).extend(1.);
+        assert!((clip.x / clip.w - x).abs() < 1e-4 && (clip.y / clip.w - y).abs() < 1e-4, "({x}, {y}) falls at {clip}");
+    }
+}

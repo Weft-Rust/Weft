@@ -171,6 +171,18 @@ impl ActorView {
         self.models.reloaded();
     }
 
+    /// Drops what is known of entities: the view shows another scene now.
+    pub(super) fn forget(&mut self) {
+        self.fades.clear();
+        self.models.forget();
+    }
+
+    /// Counts a frame of a camera `EntityRenderer::preload` is not called with: a view through a
+    /// surface, before it draws.
+    pub(super) fn next_frame(&mut self) {
+        self.frame_count = self.frame_count.wrapping_add(1);
+    }
+
     pub fn destroy(&mut self, gpu: &mut dyn Backend) {
         for (b, _) in self.buffers.drain(..) {
             gpu.destroy_buffer(b);
@@ -249,6 +261,9 @@ pub struct EntityRenderer {
     item_models: FxHashMap<(u32, Option<&'static str>, Option<u16>), ItemModel>,
     item_boxes: Vec<GpuBox>,
     item_buf: Option<(BufferId, u32, usize)>,
+    /// Outgrown item buffers: lists recorded earlier in the frame still name them, so they go
+    /// with the next `preload`.
+    retired: Vec<BufferId>,
     item_generation: u64,
     /// This frame's item instances: (item, instance).
     instances: Vec<(u64, GpuBox)>,
@@ -333,6 +348,7 @@ impl EntityRenderer {
             item_models: FxHashMap::default(),
             item_boxes: Vec::new(),
             item_buf: None,
+            retired: Vec::new(),
             item_generation: 0,
             instances: Vec::new(),
             pipeline,
@@ -709,7 +725,13 @@ impl EntityRenderer {
         if let Some(sun) = self.sun_item_pipe.take() {
             gpu.destroy_pipeline(sun);
         }
-        if let Some((b, ..)) = self.item_buf.take() {
+        for b in self
+            .item_buf
+            .take()
+            .map(|b| b.0)
+            .into_iter()
+            .chain(self.retired.drain(..))
+        {
             gpu.destroy_buffer(b);
         }
     }
@@ -724,7 +746,9 @@ impl EntityRenderer {
         entities: &FxHashMap<u64, ClientEntity>,
         me: &ClientEntity,
     ) {
-        let c = content();
+        for buffer in self.retired.drain(..) {
+            gpu.destroy_buffer(buffer);
+        }
         view.frame_count = view.frame_count.wrapping_add(1);
         for (id, sent) in std::mem::take(&mut self.avatar_pending) {
             self.set_avatar(gpu, id, sent);
@@ -738,6 +762,7 @@ impl EntityRenderer {
                 gpu.destroy_texture(skin.texture);
             }
         }
+        let c = content();
         let mut changed = std::mem::take(&mut self.changed_items);
         if !self.preloaded {
             changed.extend(entities.keys());
@@ -779,23 +804,7 @@ impl EntityRenderer {
             .filter_map(|id| entities.get(id).map(|e| (*id, e)))
             .chain(std::iter::once((self.local, me)))
         {
-            self.load(gpu, assets, &c.game.entities[e.look() as usize].texture);
-            for stack in e.displayed() {
-                self.load_sprite(assets, &stack);
-                self.models.model_for(assets, stack);
-                for embedded in crate::stack::embedded(&stack) {
-                    if let Some(kind) = c.game.catalog.find(ek::ENTITY, &embedded.kind) {
-                        self.load(gpu, assets, &c.game.entities[kind as usize].texture);
-                    }
-                }
-            }
-            let drawn = self.model_of(id, e.look());
-            for &stack in &e.worn {
-                if let Some((_, texture)) = c.worn(&stack) {
-                    self.load(gpu, assets, texture);
-                }
-                self.models.prepare_worn(assets, drawn, stack);
-            }
+            self.preload_entity(gpu, assets, id, e);
         }
         changed.clear();
         self.changed_items = changed;
@@ -808,6 +817,39 @@ impl EntityRenderer {
                 },
                 None => super::models::icon_done(stack, None),
             }
+        }
+        for skin in std::mem::take(&mut self.models.new_skins) {
+            self.load(gpu, assets, &skin);
+        }
+        self.models.sync(gpu);
+    }
+
+    fn preload_entity(&mut self, gpu: &mut dyn Backend, assets: &Assets, id: u64, e: &ClientEntity) {
+        let c = content();
+        self.load(gpu, assets, &c.game.entities[e.look() as usize].texture);
+        for stack in e.displayed() {
+            self.load_sprite(assets, &stack);
+            self.models.model_for(assets, stack);
+            for embedded in crate::stack::embedded(&stack) {
+                if let Some(kind) = c.game.catalog.find(ek::ENTITY, &embedded.kind) {
+                    self.load(gpu, assets, &c.game.entities[kind as usize].texture);
+                }
+            }
+        }
+        let drawn = self.model_of(id, e.look());
+        for &stack in &e.worn {
+            if let Some((_, texture)) = c.worn(&stack) {
+                self.load(gpu, assets, texture);
+            }
+            self.models.prepare_worn(assets, drawn, stack);
+        }
+    }
+
+    /// What the actors of a scene seen through a surface show. With `preload`, before any list of
+    /// the frame is recorded: a new model replaces buffers that every list names.
+    pub(super) fn preload_scene(&mut self, gpu: &mut dyn Backend, assets: &Assets, entities: &FxHashMap<u64, ClientEntity>) {
+        for (&id, e) in entities {
+            self.preload_entity(gpu, assets, id, e);
         }
         for skin in std::mem::take(&mut self.models.new_skins) {
             self.load(gpu, assets, &skin);
@@ -1067,9 +1109,7 @@ impl EntityRenderer {
         let (buf, cap, done) = match self.item_buf {
             Some((b, cap, done)) if (n as u32) <= cap => (b, cap, done.min(n)),
             old => {
-                if let Some((b, ..)) = old {
-                    gpu.destroy_buffer(b);
-                }
+                self.retired.extend(old.map(|b| b.0));
                 let cap = (n as u32).max(1024).next_power_of_two();
                 (gpu.create_buffer(cap as u64 * 128, usage::STORAGE, "item models"), cap, 0)
             }
@@ -1572,7 +1612,6 @@ impl EntityRenderer {
             .elapsed()
             .as_secs_f32();
         let moved = (cam.pos - std::mem::replace(&mut view.last_cam, cam.pos)).as_vec3();
-
         // Models: bones posed here (in parallel when many), drawn instanced per kind.
         let mut posed = std::mem::take(&mut self.posed);
         posed.clear();
@@ -1583,7 +1622,7 @@ impl EntityRenderer {
             view.camera_kick = (Vec3::ZERO, 0.0, 0.0);
         }
         let mut carried: Vec<Carry> = Vec::new();
-        let planes = super::world_render::frustum_planes(lens.projection * cam.view());
+        let planes = super::world_render::frustum_planes(lens.culling);
         let frame_count = view.frame_count;
         // The first person: its place in `posed`, its layers before the arms were left out of
         // them and which arms the clips bring up.

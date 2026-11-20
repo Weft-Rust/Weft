@@ -569,6 +569,7 @@ pub mod block {
     pub static PLACEMENT: Component<Callback, Block> = Component::named(b::PLACEMENT);
     pub static MERGE: Component<Callback, Block> = Component::named(b::MERGE);
     pub static ON_SIGNAL: Component<Callback, Block> = Component::named(b::ON_SIGNAL);
+    pub static SURFACE_CAMERA: Component<Callback, Block> = Component::named(b::SURFACE_CAMERA);
     pub static SIGNAL_GATE: Component<Callback, Block> = Component::named(b::SIGNAL_GATE);
     pub static SIGNAL_READ: Component<Callback, Block> = Component::named(b::SIGNAL_READ);
     pub static OPENS: Component<Text, Block> = Component::named(b::OPENS);

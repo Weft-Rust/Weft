@@ -21,6 +21,9 @@ pub mod remote_scene;
 pub mod sky;
 mod structure_effects;
 mod sun_shadow;
+mod surface_plan;
+mod surface_render;
+mod surface_views;
 mod surfaces;
 pub mod terrain;
 pub mod terrain_gpu;
@@ -57,6 +60,7 @@ pub use view_state::ViewState;
 use world::ClientWorld;
 use world_render::{Camera, WorldRenderer};
 
+#[derive(Clone)]
 pub struct LocalPlayer {
     pub(crate) relocation: u64,
     pub pos: DVec3,
@@ -670,12 +674,12 @@ pub(crate) struct ClientBlock {
 }
 
 pub struct Client {
-    pub(crate) surfaces: surfaces::Surfaces,
-    last_transfer_serial: Option<u64>,
     conn: ClientConn,
     skin: Option<crate::net::Skin>,
     /// The dimension the player is in: what goes when another takes its place.
     pub here: ClientDim,
+    pub(crate) surfaces: surfaces::Surfaces,
+    last_transfer_serial: Option<u64>,
     pub(crate) local_music: crate::audio::LocalMusic,
     pub render: WorldRenderer,
     pub entity_render: EntityRenderer,
@@ -1040,7 +1044,12 @@ impl Client {
             frame_dt: 0.0,
             conn,
             skin,
-            surfaces: surfaces::Surfaces { scenes: FxHashMap::default(), views: FxHashMap::default() },
+            surfaces: surfaces::Surfaces {
+                scenes: FxHashMap::default(),
+                frame: 0,
+                renderer: surface_render::SurfaceRenderer::new(gpu, assets)?,
+                views: FxHashMap::default(),
+            },
             last_transfer_serial: None,
             local_music: crate::audio::LocalMusic::default(),
             render,
@@ -1280,6 +1289,7 @@ impl Client {
     }
 
     pub fn update(&mut self, gpu: &mut dyn Backend, textures: &GameTextures, input: &mut Input, dt: f64) {
+        self.surfaces.frame = self.surfaces.frame.wrapping_add(1);
         // The server ended the sprint (no food, say): a toggle or a double tap has to be pressed again.
         if std::mem::take(&mut self.sprint_stopped) {
             input.stop("core:sprint");
@@ -1324,7 +1334,6 @@ impl Client {
         self.update_camera(input, dt as f32);
         let look = self.aim(input);
         self.act(input, dt, look);
-        self.send_move(dt);
         self.animate_entities(dt);
         if moved_for != 0.0 {
             self.motion_effects(moved_for);
@@ -1342,7 +1351,10 @@ impl Client {
             .map(|s| if s.is_empty() { 0 } else { s.item | (s.count.min(255) << 24) })
             .collect();
 
+        self.send_move(dt);
         self.upload_meshes(gpu, textures);
+        self.render
+            .upload_remote_terrain(gpu, textures, &mut self.surfaces.scenes);
     }
 
     fn take_messages(&mut self, dt: f64) {
@@ -2123,7 +2135,7 @@ impl Client {
         }
     }
 
-    fn send_move(&mut self, dt: f64) {
+    pub(crate) fn send_move(&mut self, dt: f64) {
         self.tick_accum += dt;
         if self.tick_accum >= STEP {
             // Keeps the fraction, so moves go out 20 times a second at any frame rate.
@@ -2753,6 +2765,10 @@ impl Client {
         use crate::net::codec::Wire;
         let c = content();
         let id = self.player_id;
+        if Some(comp) == c.ids.surface_view {
+            self.update_surface_view(id, bytes);
+            return;
+        }
         let crate::registry::FieldComps { health, shape, forced, riding, game_mode, permission, attributes, .. } = c.game.fields;
         if Some(comp) == c.components.id(weft_abi::environment::COMPONENT) {
             self.environment_shared(id, bytes);
@@ -3092,6 +3108,7 @@ impl Client {
             shadow.destroy(gpu);
         }
         self.render.release_view(gpu, &mut self.view.terrain);
+        self.surfaces.renderer.destroy(gpu);
         self.render.destroy(gpu);
         self.entity_render.destroy(gpu);
         self.view.destroy(gpu);
@@ -3154,15 +3171,37 @@ impl Client {
 
     /// The frame as every world pass sees it (`gpu_layout::Scene`).
     fn scene(&self, lens: &Lens, frame: &FrameInfo) -> Scene {
+        let mut scene = Self::scene_for(
+            lens,
+            frame.height,
+            self.here.world.dim,
+            self.smooth_time(),
+            &self.environment.values,
+            &self.environment.sky,
+            self.brightness,
+        );
+        (scene.lightning_start, scene.lightning_end) = self.here.lightning.lights(lens.cam.pos);
+        scene
+    }
+
+    /// The scene of a world at `time` under `environment`, as `lens` shows it into a picture
+    /// `height` pixels high. The lightning, the sun's maps and the air are the caller's to set.
+    fn scene_for(
+        lens: &Lens,
+        height: u32,
+        dimension: u32,
+        time: f64,
+        environment: &weft_abi::environment::EnvironmentValues,
+        sky: &FxHashMap<String, f32>,
+        brightness: f32,
+    ) -> Scene {
         let cam = &lens.cam;
-        let environment = &self.environment.values;
         let (fog_start, fog_end) = (environment.fog_start, environment.fog_end);
-        let (lightning_start, lightning_end) = self.here.lightning.lights(cam.pos);
         let view = cam.view();
         let inv = view.inverse();
         // Animated textures follow the game's ticks: between two from the server the client
         // counts on for a second at most, so they stop with the game.
-        let ticks = (self.smooth_time() % (1 << 20) as f64) as f32;
+        let ticks = (time % (1 << 20) as f64) as f32;
         let cloud_detail = content()
             .game
             .catalog
@@ -3171,25 +3210,25 @@ impl Client {
             .map_or(2048.0, |&id| crate::config::get(id) as f32);
         let projection = lens.projection;
         // Keep voxel detail when a higher resolution or a zoom makes it visible farther away.
-        let relative_pixel_scale = (frame.height as f32 / 900.0).clamp(0.5, 2.0) * projection.y_axis.y.abs() * 35.0_f32.to_radians().tan();
+        let relative_pixel_scale = (height as f32 / 900.0).clamp(0.5, 2.0) * projection.y_axis.y.abs() * 35.0_f32.to_radians().tan();
         let cloud_lod = (cloud_detail * relative_pixel_scale).max(256.0);
         Scene {
             view_proj: (projection * view).to_cols_array_2d(),
             right: inv.transform_vector3(Vec3::X).extend(0.0).to_array(),
             up: inv.transform_vector3(Vec3::Y).extend(0.0).to_array(),
-            fog_color: self.fog_color(),
+            fog_color: Self::environment_fog(environment),
             params: [fog_start, fog_end, environment.daylight, crate::shaders::time()],
-            light: [environment.ambient, self.brightness, ticks, environment.night_vision],
+            light: [environment.ambient, brightness, ticks, environment.night_vision],
             environment: [environment.sunlight, environment.cloud_fog_start, environment.cloud_fog_end, 0.0],
-            sun: self.sun(),
+            sun: Self::sun(dimension, time, environment, sky),
             cloud: Default::default(),
             atmosphere_extent: [0; 4],
             cloud_lod: [cloud_lod, cloud_lod * 1.35, 0.0, 0.0],
             cloud_cache: [0; 4],
             atmosphere_cache: [0; 4],
             rain_cover: [0.0; 4],
-            lightning_start,
-            lightning_end,
+            lightning_start: Default::default(),
+            lightning_end: Default::default(),
             sun_view: [[0.0; 4]; 4],
             sun_far_view: [[0.0; 4]; 4],
             sun_grid: [0.0; 4],
@@ -3199,15 +3238,13 @@ impl Client {
     }
 
     /// Toward the glowing body that lights the sky, including its configured orbit.
-    fn sun(&self) -> [f32; 4] {
-        let time = self.smooth_time();
-        if let Some((direction, opacity)) = sky::sun_vector(self.here.world.dim as usize, time, &self.environment.sky) {
-            let values = &self.environment.values;
+    fn sun(dim: u32, time: f64, values: &weft_abi::environment::EnvironmentValues, sky: &FxHashMap<String, f32>) -> [f32; 4] {
+        if let Some((direction, opacity)) = sky::sun_vector(dim as usize, time, sky) {
             return direction
                 .extend(direction.y.max(0.0) * values.sunlight * values.sky_opacity * opacity)
                 .to_array();
         }
-        let a = content().dims[self.here.world.dim as usize].day_turn(time) * std::f64::consts::TAU;
+        let a = content().dims[dim as usize].day_turn(time) * std::f64::consts::TAU;
         [a.cos() as f32, a.sin() as f32, 0.0, 0.0]
     }
 
@@ -3228,6 +3265,9 @@ impl Client {
         self.update_lod(gpu, early, frame, textures, lens.cam, animate_lod);
         let mut scene = self.scene(&lens, frame);
         let sun = self.fit_sun(gpu, &lens.cam, &mut scene);
+        let views = self.surface_views(&lens, frame.width as f32 / frame.height.max(1) as f32, frame.width as f32 * frame.height as f32);
+        log::trace!(target: "surface_trace", "frame={} event=frame main_dim={} eye={:?} body={:?} surfaces={} visible={}",
+            self.surfaces.frame, self.here.world.dim, lens.cam.pos, self.player.pos, self.surfaces.views.len(), views.len());
         let marks = Some(self.marks(signs));
         self.with_main_view(|client, state| {
             client.record_world(
@@ -3235,7 +3275,7 @@ impl Client {
                 early,
                 frame,
                 textures,
-                WorldView { lens: &lens, state, scene, sun, stages: Stages::MAIN, marks },
+                WorldView { lens: &lens, state, scene, sun, stages: Stages::MAIN, marks, views },
                 recorded,
             );
         });
@@ -3443,7 +3483,7 @@ impl Client {
         view: WorldView,
         recorded: &mut Recorded,
     ) {
-        let WorldView { lens, state, mut scene, sun, stages, marks } = view;
+        let WorldView { lens, state, mut scene, sun, stages, marks, views } = view;
         let Recorded { clear, opaque: list, air, over: after, wants_depth } = recorded;
         list.clear();
         after.clear();
@@ -3550,6 +3590,7 @@ impl Client {
                 &self.here.lightning,
                 &self.environment.sky,
                 &overlays,
+                true,
             );
             scene.cloud = cloud;
             atmosphere = laid;
@@ -3619,6 +3660,9 @@ impl Client {
                 .unwrap()
                 .record(gpu, early, &mut self.sun_draws, view, 0, near_reuse);
         }
+        if stages.has(Stages::VIEWS) {
+            self.draw_surfaces(gpu, early, list, frame, textures, state, views);
+        }
         if stages.has(Stages::PARTICLES) {
             self.particles.draw(list, &mut late, scene_buf);
         }
@@ -3685,7 +3729,10 @@ impl Client {
     }
 
     pub fn fog_color(&self) -> [f32; 4] {
-        let values = &self.environment.values;
+        Self::environment_fog(&self.environment.values)
+    }
+
+    fn environment_fog(values: &weft_abi::environment::EnvironmentValues) -> [f32; 4] {
         sky::rained(Vec3::from_array(values.fog_color).powf(1.0 / 2.2), 1.0, values.fog_gray)
             .powf(2.2)
             .extend(1.0)

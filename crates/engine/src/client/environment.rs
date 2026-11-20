@@ -61,6 +61,112 @@ fn approach(value: f32, target: f32, seconds: f32, dt: f32) -> f32 {
     if seconds <= 0.0 { target } else { value + (target - value).clamp(-dt / seconds, dt / seconds) }
 }
 
+/// Per-dimension daylight, sky and base fog shared by every world camera.
+fn base_values(d: &crate::content::DimensionDef, time: f64, fog_day: f32, view_radius: i32, night_vision: f32) -> (Values, Vec3) {
+    let c = content();
+    let view_distance = (view_radius * 16).max(super::lod::Lod::distance()) as f32;
+    let day = d.daylight_at(time);
+    let height = (d.day_turn(time) * std::f64::consts::TAU).sin() as f32;
+    let cloud_day = if d.sky_light { (height * 2.0 + 0.5).clamp(0.0, 1.0) } else { 1.0 };
+    let ambient_level = d.ambient as f32 / 15.0;
+    let ambient = (ambient_level / (4.0 - 3.0 * ambient_level)).max(0.04);
+    let cloud_distance = c
+        .game
+        .catalog
+        .ids(ek::CONFIG)
+        .get("core:cloud_distance")
+        .map_or(0.0, |&id| crate::config::get(id)) as f32;
+    let fog = sky::rgb(d.fog_color) * Vec3::new(fog_day * 0.94 + 0.06, fog_day * 0.94 + 0.06, fog_day * 0.91 + 0.09);
+    let values = Values {
+        fog_color: fog.powf(2.2).to_array(),
+        sky_color: (sky::rgb(d.sky_color) * if d.sky_light { day } else { 1.0 })
+            .powf(2.2)
+            .to_array(),
+        cloud_color: Vec3::new(cloud_day * 0.9 + 0.1, cloud_day * 0.9 + 0.1, cloud_day * 0.85 + 0.15)
+            .powf(2.2)
+            .to_array(),
+        fog_start: view_distance * 0.6,
+        fog_end: view_distance,
+        daylight: day,
+        ambient,
+        sunlight: 1.0,
+        sky_opacity: 1.0,
+        cloud_opacity: 1.0,
+        cloud_fog_start: cloud_distance * 0.5,
+        cloud_fog_end: cloud_distance,
+        lowpass: 20_000.0,
+        volume: 1.0,
+        night_vision,
+        ..Default::default()
+    };
+    (values, fog)
+}
+
+impl Environment {
+    /// A scene camera observes the target world's dimension, current weather and voxel.
+    /// Local effects worn by the player belong to the primary camera.
+    pub(super) fn surface_values(
+        &mut self,
+        world: &super::world::ClientWorld,
+        time: f64,
+        weather: u32,
+        camera: &super::world_render::Camera,
+        view_radius: i32,
+    ) -> (Values, FxHashMap<String, f32>) {
+        let c = content();
+        let d = &c.dims[world.dim as usize];
+        let look = c
+            .game
+            .weathers
+            .get(weather as usize)
+            .map(|w| w.look)
+            .unwrap_or_default();
+        let day = d.daylight_at(time) * (1.0 - look.darkness);
+        let (mut values, fog) = base_values(d, time, day, view_radius, 0.0);
+        values.daylight = day;
+        values.sky_cover = look.sky_cover;
+        values.sky_gray = look.sky_gray;
+        values.fog_gray = look.fog_gray;
+        values.cloud_gray = look.cloud_gray;
+        values.cloud_dark = look.cloud_dark;
+        let p = camera.pos.floor().as_ivec3();
+        let entries = [
+            Some((components::DIMENSION, world.dim)),
+            Some((ek::WEATHER as usize, weather)),
+            world.biome_at(p).map(|b| (ek::BIOME as usize, b as u32)),
+            world
+                .block_or_air(p)
+                .map(|state| (components::BLOCK, state)),
+        ];
+        let groups: Vec<_> = entries
+            .into_iter()
+            .flatten()
+            .map(|(kind, id)| self.layers(c, kind, id))
+            .collect();
+        let mut layers: Vec<_> = groups
+            .iter()
+            .flat_map(|layers| layers.iter())
+            .filter(|l| l.when.is_empty())
+            .collect();
+        layers.sort_by_key(|l| l.priority);
+        let mut sky = FxHashMap::default();
+        for layer in &layers {
+            for obj in &layer.sky {
+                let value = sky.entry(obj.name.clone()).or_insert(1.0);
+                *value = abi::environment::mix_value(*value, obj.weight, layer.blend, 1.0);
+            }
+        }
+        values.fog_color = super::sky::warmed_by_glows(world.dim as usize, d, time, fog, camera.forward(), &sky)
+            .powf(2.2)
+            .to_array();
+        for layer in layers {
+            values.mix(&layer.values, layer.blend, 1.0);
+        }
+        values.fog_end = values.fog_end.max(values.fog_start + 0.001);
+        (values, sky)
+    }
+}
+
 impl Client {
     fn environment_material(&self, mut layer: Layer, point: DVec3, state: Option<u32>) -> Layer {
         let c = content();
@@ -167,44 +273,9 @@ impl Client {
         for active in env.active.values_mut() {
             active.seen = false;
         }
-        let time = self.smooth_time();
-        let day = d.daylight_at(time);
-        let height = (d.day_turn(time) * std::f64::consts::TAU).sin() as f32;
-        let cloud_day = if d.sky_light { (height * 2.0 + 0.5).clamp(0.0, 1.0) } else { 1.0 };
-        let ambient_level = d.ambient as f32 / 15.0;
-        let ambient = (ambient_level / (4.0 - 3.0 * ambient_level)).max(0.04);
-        let view_distance = (self.view_radius * 16).max(super::lod::Lod::distance()) as f32;
-        let cloud_distance = c
-            .game
-            .catalog
-            .ids(ek::CONFIG)
-            .get("core:cloud_distance")
-            .map_or(0.0, |&id| crate::config::get(id)) as f32;
-        let fog_day = self.daylight();
-        let fog = sky::rgb(d.fog_color) * Vec3::new(fog_day * 0.94 + 0.06, fog_day * 0.94 + 0.06, fog_day * 0.91 + 0.09);
-        let mut values = Values {
-            fog_color: fog.powf(2.2).to_array(),
-            sky_color: (sky::rgb(d.sky_color) * if d.sky_light { day } else { 1.0 })
-                .powf(2.2)
-                .to_array(),
-            cloud_color: Vec3::new(cloud_day * 0.9 + 0.1, cloud_day * 0.9 + 0.1, cloud_day * 0.85 + 0.15)
-                .powf(2.2)
-                .to_array(),
-            fog_start: view_distance * 0.6,
-            fog_end: view_distance,
-            daylight: day,
-            ambient,
-            sunlight: 1.0,
-            sky_opacity: 1.0,
-            cloud_opacity: 1.0,
-            cloud_fog_start: cloud_distance * 0.5,
-            cloud_fog_end: cloud_distance,
-            lowpass: 20_000.0,
-            volume: 1.0,
-            reverb: self.soundscape.reverb,
-            night_vision: self.night_vision,
-            ..Default::default()
-        };
+        let day = d.daylight_at(self.smooth_time());
+        let (mut values, fog) = base_values(d, self.smooth_time(), self.daylight(), self.view_radius, self.night_vision);
+        values.reverb = self.soundscape.reverb;
         let dim_layers = env.layers(c, components::DIMENSION, self.here.world.dim);
         self.environment_layers(&mut env, &dim_layers, "dimension", 0, cam.pos);
 

@@ -1,6 +1,6 @@
 # Scene interest
 
-Attach `SCENE_INTEREST` to a block entity to subscribe nearby players to a bounded area
+Attach `SCENE_INTEREST` to an entity or a block to subscribe nearby players to a bounded area
 of the target dimension. The server sends available snapshots and saved edits. The client
 prepares full-resolution terrain once per dimension for all views, including the player's.
 A display can also draw a scene that the client already has.
@@ -48,7 +48,9 @@ Use `World::keep_loaded_in` separately when remote blocks need to keep simulatin
 A monitor can read its camera position and dimension from the subscription.
 
 ```rust
-.entity(|e| e.attach(&SURFACE_VIEW).attach(&SCENE_INTEREST)
+r.block(&MONITOR)
+    .attach(&SURFACE_VIEW)
+    .attach(&SCENE_INTEREST)
     .surface_camera(|client, holder, _surface, _viewer| {
         let interest = client.component_of(holder, &SCENE_INTEREST)?;
         Some(SurfaceOutput {
@@ -61,12 +63,13 @@ A monitor can read its camera position and dimension from the subscription.
             },
             ..SurfaceOutput::default()
         })
-    }))
+    });
 ```
 
 The server callback sets the display geometry and the subscription independently.
 
 ```rust
+let holder = Holder::block_id(w.block_instance(pos));
 w.set_component(holder, &SURFACE_VIEW, SurfaceView {
     center: [16.0, 72.0, 5.0],
     half_right: [2.0, 0.0, 0.0],

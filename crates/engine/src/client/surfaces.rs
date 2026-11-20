@@ -5,5 +5,7 @@ use super::*;
 
 pub(crate) struct Surfaces {
     pub(super) scenes: FxHashMap<u32, remote_scene::RemoteScene>,
+    pub(crate) frame: u64,
+    pub(super) renderer: surface_render::SurfaceRenderer,
     pub(super) views: FxHashMap<u64, weft_abi::SurfaceView>,
 }

@@ -2247,6 +2247,22 @@ impl<'a> BlockBuilder<'a> {
         self.set_text(&c::AMBIENT_PARTICLE, &kinds)
     }
 
+    /// Supply the camera for each frame a surface held by this block is displayed, as
+    /// `EntityBuilder::surface_camera` does for an entity. The holder is the block's instance.
+    /// The engine asks every block's camera about a holder: return None for one that is not yours.
+    pub fn surface_camera(
+        self,
+        f: impl Fn(&crate::ClientView, u64, &abi::SurfaceView, &abi::ViewPose) -> Option<abi::SurfaceOutput> + Send + Sync + 'static,
+    ) -> Self {
+        let cb = callback(move |a: &mut abi::SurfaceCameraArgs| {
+            if let Some(output) = f(&crate::ClientView::from_raw(a.client), a.holder, &a.surface, &a.viewer) {
+                a.output = output;
+                a.has_output = 1;
+            }
+        });
+        self.set(&bc::SURFACE_CAMERA, cb)
+    }
+
     pub fn on_use(self, f: impl Fn(&mut Use) -> bool + Send + Sync + 'static) -> Self {
         let cb = callback(move |a: &mut abi::UseArgs| {
             let handled = f(Use::wrap(a));

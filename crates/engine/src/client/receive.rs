@@ -56,6 +56,12 @@ impl Client {
             }
             return;
         }
+        if let ToClient::LodColumns { dim, all, cols } = msg {
+            if dim == self.here.world.dim {
+                self.lod.set_columns(dim, all, &cols);
+            }
+            return;
+        }
         let Some(msg) = self.take_own(msg) else { return };
         let at = self.timeline();
         let Some(msg) = remote_scene::route(
@@ -215,7 +221,6 @@ impl Client {
                 self.using = ticks.map(|(t, _)| (0.0, t as f32));
                 self.using_off = ticks.is_some_and(|(_, off)| off);
             }
-            ToClient::LodColumns { dim, all, cols } if dim == self.here.world.dim => self.lod.set_columns(dim, all, &cols),
             ToClient::StopSprint => self.sprint_stopped = true,
             ToClient::Camera { mode, locked, transition, easing } => self.camera_from_server(mode, locked, transition, easing),
             ToClient::Knock { push } => {
@@ -454,6 +459,7 @@ impl Client {
             self.forget_surroundings();
             self.clear_drawn();
             self.here.leave_for(dim, self.seed, fwd);
+            self.surfaces.views.clear();
         }
     }
 

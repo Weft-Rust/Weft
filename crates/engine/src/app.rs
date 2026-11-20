@@ -2387,6 +2387,7 @@ fn reload_assets(r: &mut Running, opts: &Options) {
         g.client
             .entity_render
             .reload(&mut g.client.view.actors, &mut *r.gpu, &r.assets);
+        g.client.reload_surface_assets(&mut *r.gpu, &r.assets);
         // Slots may show pictures that are gone now.
         r.quads_dirty = true;
         g.client.particles.reload(&mut *r.gpu, &r.assets);
@@ -2915,9 +2916,7 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         r.quads_dirty = true;
     }
     if let Some(g) = &mut r.game {
-        g.client
-            .entity_render
-            .preload(&mut g.client.view.actors, &mut *r.gpu, &r.assets, &g.client.here.entities, &g.client.me);
+        g.client.preload_actors(&mut *r.gpu, &r.assets);
         if g.client
             .entity_render
             .draw_icons(&mut g.client.view.actors, &mut *r.gpu, &mut r.list, info)
