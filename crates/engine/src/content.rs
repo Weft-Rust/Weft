@@ -944,6 +944,7 @@ pub struct ModMeta {
 /// Ids of components the engine reads, resolved once.
 #[derive(Default)]
 pub struct Ids {
+    pub surface_view: Option<u32>,
     pub max_stack: Option<u32>,
     pub durability: Option<u32>,
     pub attack_damage: Option<u32>,
@@ -2843,6 +2844,7 @@ fn fill_components(
 fn component_ids(components: &Components) -> Ids {
     let id = |n: &str| components.id(n);
     Ids {
+        surface_view: id(abi::SurfaceView::COMPONENT),
         max_stack: id(abi::comp::MAX_STACK),
         durability: id(abi::comp::DURABILITY),
         attack_damage: id(abi::comp::ATTACK_DAMAGE),

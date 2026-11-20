@@ -69,6 +69,8 @@ unsafe impl Value for abi::Worn {}
 unsafe impl Value for abi::Energy {}
 unsafe impl Value for abi::BrainMemory {}
 unsafe impl Value for abi::HeldChange {}
+// SAFETY: SurfaceView is repr(C), has no padding, and contains only numbers.
+unsafe impl Value for abi::SurfaceView {}
 
 /// A stable text view (`str` schema). Values serialize as UTF-8, never as pointers.
 #[repr(transparent)]

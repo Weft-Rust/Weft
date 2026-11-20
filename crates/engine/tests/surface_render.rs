@@ -1,0 +1,159 @@
+use glam::{DVec3, Vec3, Vec4};
+use weft_abi::{SurfaceView, ViewPose};
+use weft_engine::client::world_render::{Camera, clip_aperture, select_apertures};
+use weft_render::Shader;
+
+#[test]
+fn tilted_and_vertical_cameras_keep_their_own_up_and_fov() {
+    for (forward, up) in [(DVec3::Y, DVec3::X), (-DVec3::Y, DVec3::NEG_Z), (DVec3::new(0.1, 0.2, -0.9).normalize(), DVec3::new(1., 1., 0.))]
+    {
+        let pose = ViewPose { eye: [100., 11., -42.], forward: forward.to_array(), up: up.to_array(), fov_y: 41. };
+        let cam = Camera::from_surface(&pose).unwrap();
+        let up = (up - forward * forward.dot(up)).normalize();
+        assert!((cam.view().transform_vector3(forward.as_vec3()) - Vec3::NEG_Z).length() < 1e-5);
+        assert!((cam.view().transform_vector3(up.as_vec3()) - Vec3::Y).length() < 1e-5);
+        assert_eq!(cam.fov, 41.);
+        let matrix = cam.clipped_view_projection(1.3, Vec4::ZERO).unwrap();
+        assert!(matrix.abs_diff_eq(cam.proj(1.3) * cam.view(), 1e-5));
+    }
+}
+
+#[test]
+fn oblique_plane_clips_the_requested_side_and_preserves_image_xy() {
+    let cam = Camera::from_surface(&ViewPose::default()).unwrap();
+    let aspect = 1.6;
+    let plane = Vec4::new(0.2, 0., -1., -4.);
+    for p in [plane, -plane] {
+        let projection = cam.clipped_view_projection(aspect, p).unwrap();
+        for point in [Vec3::new(0., 0., -3.), Vec3::new(0.5, -0.5, -4.), Vec3::new(-1., 1., -6.)] {
+            let original = cam.proj(aspect) * cam.view() * point.extend(1.);
+            let clip = projection * point.extend(1.);
+            assert_eq!(p.dot(point.extend(1.)) >= 0., clip.z >= 0. && clip.z <= clip.w);
+            assert_eq!(original.x, clip.x);
+            assert_eq!(original.y, clip.y);
+            assert_eq!(original.w, clip.w);
+        }
+    }
+}
+
+#[test]
+fn surface_compositor_compiles_with_engine_bindings() {
+    let code = include_str!("../assets/shaders/surface_view.wgsl");
+    let shader = Shader::from_wgsl("surface view", code).unwrap();
+    assert_eq!(shader.buffers, [(0, weft_render::BufferKind::StorageRead)]);
+    // The geometry regression below requires the true fragment depth; interpolating
+    // saturated vertex depths cannot implement it when a triangle straddles near.
+    let fs = shader
+        .module
+        .entry_points
+        .iter()
+        .find(|entry| entry.name == "fs")
+        .unwrap();
+    let output = fs.function.result.as_ref().unwrap().ty;
+    let naga::TypeInner::Struct { members, .. } = &shader.module.types[output].inner else { panic!("missing depth output") };
+    assert!(
+        members
+            .iter()
+            .any(|m| m.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::FragDepth)))
+    );
+}
+
+#[test]
+fn a_plane_facing_away_from_every_view_ray_is_skipped() {
+    let cam = Camera { pos: DVec3::ZERO, yaw: 0., pitch: 0., fov: 70., bob: (Vec3::ZERO, 0., 0.) };
+    assert!(
+        cam.clipped_view_projection(1.6, Vec4::new(0., 0., 1., -4.))
+            .is_none()
+    );
+}
+
+#[test]
+fn tilted_aperture_remains_visible_across_the_near_plane_from_either_side() {
+    // Some corners lie behind the eye, although the eye has not crossed the plane.
+    // Move both directions, viewing the same physical aperture with opposite windings.
+    for side in [-1., 1.] {
+        let right = Vec3::new(side, 0., 0.8);
+        let up = Vec3::Y;
+        let center = Vec3::new(0., 0., -0.04);
+        assert_eq!(right.cross(up).dot(-center).signum(), side);
+        let camera = Camera::from_surface(&ViewPose::default()).unwrap();
+        let projection = camera.proj(1.);
+        let corners = [-right - up, right - up, -right + up, right + up].map(|r| projection * (center + r).extend(1.));
+        assert!(corners.iter().any(|v| v.w < 0.));
+        assert!(corners.iter().any(|v| v.w > v.z));
+        let polygon = clip_aperture(corners);
+        assert!((3..=9).contains(&polygon.len()));
+        let mut near = false;
+        let mut far = false;
+        for vertex in &polygon {
+            let clip = Vec4::from(vertex.point);
+            assert!(clip.w > 0.);
+            assert!(clip.x.abs() <= clip.w + 1e-5 && clip.y.abs() <= clip.w + 1e-5);
+            let [u, v] = vertex.uv;
+            let world = center + right * (u * 2. - 1.) + up * (1. - v * 2.);
+            assert!(clip.abs_diff_eq(projection * world.extend(1.), 1e-5));
+            near |= clip.z > clip.w;
+            far |= clip.z < clip.w;
+        }
+        assert!(near && far);
+        // The triangle crosses near inside its area. At each fragment its true depth
+        // is near / ray distance; interpolating saturated corner depths underestimates it.
+        let closest = polygon
+            .iter()
+            .max_by(|a, b| (1. / a.point[3]).total_cmp(&(1. / b.point[3])))
+            .unwrap();
+        let furthest = polygon
+            .iter()
+            .min_by(|a, b| (1. / a.point[3]).total_cmp(&(1. / b.point[3])))
+            .unwrap();
+        let depths = [closest, furthest].map(|p| p.point[2] / p.point[3]);
+        let midpoint = ((depths[0] + depths[1]) * 0.5).min(1.);
+        let clamped_corners = (depths[0].min(1.) + depths[1].min(1.)) * 0.5;
+        assert!(midpoint > clamped_corners + 0.01);
+    }
+}
+
+#[test]
+fn visible_apertures_are_ranked_by_screen_area_after_culling() {
+    let camera = Camera::from_surface(&ViewPose::default()).unwrap();
+    let geometry = [
+        (1, [0., 0., -1.]), // visible, but mod disables the surface
+        (2, [0., 0., -2.]),
+        (3, [0., 0., -3.]),
+        (4, [0., 0., -4.]),
+        (5, [0., 0., 1.]),
+        (6, [0., 0., -50.]),
+        (7, [3., 0., -1.]),
+    ]
+    .into_iter()
+    .rev()
+    .map(|(holder, center)| {
+        (holder, SurfaceView { center, half_right: [if holder == 4 { 2.0 } else { 0.25 }, 0., 0.], half_up: [0., 0.25, 0.] })
+    });
+    let mut calls = Vec::new();
+    let (candidates, visible) = select_apertures(&camera, 1., geometry, |holder, _, _| {
+        calls.push(holder);
+        (holder != 1).then_some(holder)
+    });
+    assert_eq!(candidates, 4);
+    calls.sort_unstable();
+    assert_eq!(calls, [1, 2, 3, 4]);
+    assert_eq!(visible, [4, 2, 3]);
+}
+
+#[test]
+fn coincident_exit_plane_preserves_depth_order_at_both_orientations() {
+    for direction in [-1., 1.] {
+        let camera = Camera::from_surface(&ViewPose { forward: [0., 0., direction], ..Default::default() }).unwrap();
+        for offset in [-1e-6, 0., 1e-6] {
+            let projection = camera
+                .clipped_view_projection(1., Vec4::new(0., 0., direction as f32, offset))
+                .unwrap();
+            let depth = |distance: f32| {
+                let p = projection * Vec4::new(0., 0., direction as f32 * distance, 1.);
+                p.z / p.w
+            };
+            assert!(depth(0.5) > depth(20.) && depth(20.) > 0.);
+        }
+    }
+}

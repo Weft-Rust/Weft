@@ -4,6 +4,9 @@
 //! by its pose (an offset per structure, `origin.w` in the shader): a block placed on one
 //! remeshes only its cube.
 
+mod projection;
+pub use projection::{ApertureVertex, clip_aperture, select_apertures};
+
 use glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -180,8 +183,19 @@ impl Camera {
         Mat4::from_translation(offset) * Mat4::from_rotation_z(roll) * Mat4::from_rotation_x(pitch)
     }
 
+    /// Optical pose including view-space sway. The coordinate origin for geometry stays at `pos`.
+    pub fn view_pose(&self) -> weft_abi::ViewPose {
+        let pose = self.view().inverse();
+        weft_abi::ViewPose {
+            eye: (self.pos + pose.transform_point3(Vec3::ZERO).as_dvec3()).to_array(),
+            forward: pose.transform_vector3(Vec3::NEG_Z).as_dvec3().to_array(),
+            up: pose.transform_vector3(Vec3::Y).as_dvec3().to_array(),
+            fov_y: self.fov,
+        }
+    }
+
     pub fn view(&self) -> Mat4 {
-        self.bobbing() * glam::camera::rh::view::look_to_mat4(Vec3::ZERO, self.forward(), Vec3::Y)
+        self.bobbing() * Mat4::from_rotation_x(-self.pitch) * Mat4::from_rotation_y(-self.yaw)
     }
 
     pub fn proj(&self, aspect: f32) -> Mat4 {

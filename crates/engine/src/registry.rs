@@ -110,6 +110,7 @@ pub struct EntityKind {
     pub on_interact: Vec<(ModId, Callback)>,
     /// Every frame on the client for each one, in order (`comp::entity::FRAMES`).
     pub frames: Vec<(ModId, Callback)>,
+    pub surface_camera: Option<(ModId, Callback)>,
     /// Components attached at spawn.
     pub components: Vec<u32>,
     /// Starting values of attached components for this kind, where they differ from the
@@ -779,6 +780,7 @@ fn engine_components() -> Vec<RawEntry> {
     // Variable length (no bytes): attribute modifiers, timers, a placed block's own name (a
     // renamed chest).
     for (name, schema, flags, default) in [
+        (abi::SurfaceView::COMPONENT, <abi::SurfaceView as abi::Schema>::SCHEMA, cf::SAVE | shown, vec![0; size_of::<abi::SurfaceView>()]),
         (abi::comp::ENERGY, energy.0, energy.1, energy.2),
         (MODIFIERS, "bytes", cf::SAVE, Vec::new()),
         (TIMERS, "bytes", cf::SAVE, Vec::new()),
@@ -1806,6 +1808,7 @@ fn bake_entity(e: &Entry) -> EntityKind {
             .collect(),
         on_interact: e.callback(k::ON_INTERACT).into_iter().collect(),
         frames: e.callbacks(k::FRAMES),
+        surface_camera: e.callback(k::SURFACE_CAMERA),
         components: Vec::new(),
         values: Vec::new(),
         slots: 0,

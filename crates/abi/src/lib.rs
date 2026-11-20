@@ -11,13 +11,16 @@ extern crate alloc;
 pub mod data;
 pub mod editor;
 pub mod environment;
+mod surface;
+pub use surface::{SurfaceCameraArgs, SurfaceOutput, SurfaceView, ViewPose};
 
 use core::ffi::c_void;
 use core::sync::atomic::AtomicU32;
 
 /// FNV-1a of this file: any change to it (layouts included) makes mods built before it refuse
 /// to load instead of reading the wrong memory.
-pub const ABI_VERSION: u64 = fnv(concat!(include_str!("lib.rs"), include_str!("data.rs"), include_str!("editor.rs")).as_bytes());
+pub const ABI_VERSION: u64 =
+    fnv(concat!(include_str!("lib.rs"), include_str!("data.rs"), include_str!("editor.rs"), include_str!("surface.rs")).as_bytes());
 /// Symbol every mod library exports: `extern "C" fn() -> *const ModDecl`.
 pub const ENTRY_SYMBOL: &[u8] = b"weft_mod\0";
 
@@ -1483,6 +1486,7 @@ pub mod comp {
         pub const STEER: &str = "entity.steer";
         pub const DISMOUNT: &str = "entity.dismount";
         pub const FRAMES: &str = "entity.frames";
+        pub const SURFACE_CAMERA: &str = "entity.surface_camera";
         pub const SLOT_GROUPS: &str = "entity.slot_groups";
         pub const INVENTORY_MENU: &str = "entity.inventory_menu";
         pub const NO_GRAVITY: &str = "entity.no_gravity";

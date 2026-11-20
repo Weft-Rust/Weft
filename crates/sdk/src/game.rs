@@ -1063,6 +1063,20 @@ pub struct EntityBuilder<'a> {
 crate::entry::entry_builder!(Entity => EntityBuilder, entity, finish;);
 
 impl EntityBuilder<'_> {
+    /// Supply the camera for each frame this kind's surface is displayed. Return
+    /// None to hide it. The read-only client can inspect synced mod components.
+    pub fn surface_camera(
+        self,
+        f: impl Fn(&crate::ClientView, u64, &abi::SurfaceView, &abi::ViewPose) -> Option<abi::SurfaceOutput> + Send + Sync + 'static,
+    ) -> Self {
+        let cb = callback(move |a: &mut abi::SurfaceCameraArgs| {
+            if let Some(output) = f(&crate::ClientView::from_raw(a.client), a.holder, &a.surface, &a.viewer) {
+                a.output = output;
+                a.has_output = 1;
+            }
+        });
+        self.set(&comps::entity::SURFACE_CAMERA, cb)
+    }
     /// An attribute modifier its entities have, `.when(..)` while conditions hold (`Modifier`).
     pub fn modifier(self, m: crate::Modifier) -> Self {
         self.push(&crate::component::MODIFIERS, m.0)

@@ -86,6 +86,7 @@ Each guide starts with the common case and goes on to the rare ones. The referen
 | Keybinds, packets, settings,<br>code that runs every frame | [client](client.md) | [reference](reference/client.md) |
 | Screens and the HUD | [UI](ui.md) | [reference](reference/ui.md) |
 | Camera modes | [camera](details/camera.md) | |
+| Views through a surface (portals, mirrors) | [planar surface views](details/surface-views.md) | |
 | Models and animations | [models](models.md) | |
 | Particles and sounds | [particles and sounds](details/particles-sounds.md) | [reference](reference/effects.md) |
 | Fog, sky lighting, post effects, acoustics | [environment](environment.md), [sky](sky.md) | |

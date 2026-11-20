@@ -634,6 +634,7 @@ pub mod entity {
     pub static ON_INTERACT: Component<abi::Callback, Entity> = Component::named(e::ON_INTERACT);
     pub static STEER: Component<abi::Callback, Entity> = Component::named(e::STEER);
     pub static DISMOUNT: Component<abi::Callback, Entity> = Component::named(e::DISMOUNT);
+    pub static SURFACE_CAMERA: Component<abi::Callback, Entity> = Component::named(e::SURFACE_CAMERA);
     pub static FRAMES: Component<Vec<abi::Callback>, Entity> = Component::named(e::FRAMES);
     pub static SLOT_GROUPS: Component<Vec<abi::SlotGroupDef>, Entity> = Component::named(e::SLOT_GROUPS);
     pub static INVENTORY_MENU: Component<Text, Entity> = Component::named(e::INVENTORY_MENU);
