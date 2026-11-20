@@ -36,6 +36,8 @@ impl Stages {
     /// What shows through the surfaces the camera sees: each a world recorded in its turn, into
     /// the solid part of this one or into a picture put there (`Client::draw_surfaces`).
     pub const VIEWS: Self = Self(1 << 10);
+    /// The halves of a body an opening cuts, drawn where each of them is.
+    pub const BODY_SECTIONS: Self = Self(1 << 11);
 
     /// All of them: the camera the player looks through.
     pub const MAIN: Self = Self(
@@ -49,7 +51,8 @@ impl Stages {
             | Self::PARTICLES.0
             | Self::PRECIPITATION.0
             | Self::OVERLAY.0
-            | Self::VIEWS.0,
+            | Self::VIEWS.0
+            | Self::BODY_SECTIONS.0,
     );
 
     /// These and `more`.

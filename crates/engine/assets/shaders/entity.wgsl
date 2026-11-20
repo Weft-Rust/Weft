@@ -10,6 +10,9 @@ struct VOut {
     @location(6) @interpolate(flat) glow: u32,
     // Unlit, unshaded color (linear) glowing texels take.
     @location(7) @interpolate(flat) tint: vec3<f32>,
+    @location(8) section_distance:f32,
+    @location(9) world: vec3<f32>,
+    @location(10) @interpolate(flat) clip_range: vec4<u32>,
 }
 
 @vertex
@@ -26,6 +29,8 @@ fn item_box(vi: u32, ii: u32) -> Box {
     b.rows[0] = inst.rows[0].x * r0 + inst.rows[0].y * r1 + inst.rows[0].z * r2 + vec4(0.0, 0.0, 0.0, inst.rows[0].w);
     b.rows[1] = inst.rows[1].x * r0 + inst.rows[1].y * r1 + inst.rows[1].z * r2 + vec4(0.0, 0.0, 0.0, inst.rows[1].w);
     b.rows[2] = inst.rows[2].x * r0 + inst.rows[2].y * r1 + inst.rows[2].z * r2 + vec4(0.0, 0.0, 0.0, inst.rows[2].w);
+    b.section=inst.section;
+    b.clip_range = inst.clip_range;
     b.color.a = inst.color.a;
     b.ids2.y = inst.ids2.y;
     return b;
@@ -41,7 +46,8 @@ fn box_vertex(b: Box, v: u32, shadow: bool) -> VOut {
     if b.ids.y == BOX_MODE_GIZMO_TRIANGLE {
         let world = b.rows[min(v, 2u)].xyz;
         return VOut(scene.view_proj * vec4(world, 1.0), vec2(0.0),
-            vec4(b.color.rgb, 1.0), b.ids.z, BOX_MODE_FILLED, 0.0, 0xffffffffu, b.color.rgb);
+            vec4(b.color.rgb, 1.0), b.ids.z, BOX_MODE_FILLED, 0.0, 0xffffffffu, b.color.rgb,
+            dot(b.section, vec4(world, 1.0)), world, b.clip_range);
     }
     let face = v / 6u;
     let c = TRI[v % 6u];
@@ -56,6 +62,9 @@ fn box_vertex(b: Box, v: u32, shadow: bool) -> VOut {
     var out: VOut;
     out.clip = select(scene.view_proj * vec4(world, 1.0), scene.sun_view * vec4(world, 1.0), shadow);
     out.dist = length(world);
+    out.world = world;
+    out.clip_range = b.clip_range;
+    out.section_distance=dot(b.section,vec4(world,1.0));
     let uv = UVS[c];
     out.mode = b.ids.y;
     out.glow = 0xffffffffu;
@@ -166,6 +175,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     } else if in.mode == BOX_MODE_SIGN_IMAGE {
         albedo = textureSampleLevel(textures[in.layer], nearest_clamp, in.uv, 0.0);
     }
+    if !section_visible(in.world, in.clip_range, in.section_distance) { discard; }
     if in.mode == BOX_MODE_FLAMES {
         // Flames give their own light.
         if albedo.a < 0.5 {

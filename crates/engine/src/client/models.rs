@@ -339,6 +339,7 @@ pub const MAX_LAYERS: usize = 8;
 /// plays on it is, and its layers.
 #[derive(Clone, Copy)]
 pub struct Posed {
+    pub replica: bool,
     pub id: u64,
     pub kind: u32,
     /// Far away it isn't posed every frame: `Direct` for the usual, `Fresh` posed and kept, `Kept`
@@ -379,6 +380,20 @@ struct QueuedModel {
     kind: u32,
     layer: Instance,
     sun_only: bool,
+}
+
+/// A subset of one prepared world batch, retaining the source renderer's geometry and materials.
+pub(super) struct BodyLayer {
+    pub vertices: u32,
+    pub instance: Instance,
+    pub eye_roles: Option<u32>,
+}
+
+#[derive(Default)]
+pub(super) struct ModelGeometry {
+    pub tables: Option<(BufferId, BufferId)>,
+    pub bones: Vec<Mat4>,
+    pub layers: Vec<BodyLayer>,
 }
 
 /// What `Models` keeps for one camera between its frames: bones are posed around the camera, what
@@ -1692,6 +1707,52 @@ impl Models {
         }
     }
 
+    /// Snapshot only the eye owner's world batch. All material and geometry indices refer to
+    /// this renderer, even when the scene consuming the snapshot lives in another dimension.
+    pub(super) fn capture_body(
+        &mut self,
+        view: &ModelView,
+        first: usize,
+        attachments: usize,
+        observer_attachments: usize,
+        roles: &[u32],
+        body: &mut ModelGeometry,
+    ) {
+        let mut body_roles = roles.iter();
+        body.tables = Some((self.cuboids, self.corners));
+        let mut previous = None;
+        for queued in self.queued.iter().filter(|queued| !queued.sun_only) {
+            let (kind, mut layer) = (queued.kind, queued.layer);
+            let start = layer.bones as usize;
+            if start != first && start < attachments {
+                continue;
+            }
+            let m = &self.kinds[kind as usize];
+            layer.bones = match previous {
+                Some((s, dst)) if s == start => dst,
+                _ => {
+                    let dst = body.bones.len() as u32;
+                    body.bones
+                        .extend((start..start + m.parts.len()).map(|i| view.bone(i)));
+                    previous = Some((start, dst));
+                    dst
+                }
+            };
+            let (_, (_, corners)) = m.ranges(layer.worn != 0);
+            let vertices = layer.cuboid_count * 36 + corners;
+            let eye_roles = (start < observer_attachments).then_some(layer.roles);
+            if start == first {
+                if let Some(&roles) = body_roles.next() {
+                    layer.roles = roles;
+                }
+            }
+            body.layers
+                .push(BodyLayer { vertices, instance: layer, eye_roles });
+        }
+        self.queued
+            .retain(|queued| (queued.layer.bones as usize) < observer_attachments);
+    }
+
     /// Poses many models at once, in parallel, straight into the bone table: per entity its kind,
     /// root, look, clips and layers. Nothing is allocated per entity (a thousand mobs are a
     /// thousand of each every frame).
@@ -1788,6 +1849,7 @@ impl Models {
         batch: Batch,
         pipe: PipelineId,
         view: BufferId,
+        section_rows: BufferId,
         sun: Option<(BufferId, Option<(PipelineId, &mut CommandList)>)>,
     ) {
         if self.queued.is_empty() {
@@ -1826,9 +1888,9 @@ impl Models {
         };
         let depth = sun.as_ref().map_or(view, |(depth, _)| *depth);
         let world_end = self.queued.partition_point(|q| !q.sun_only);
-        self.emit(list, pipe, view, ib, bb, depth, &self.queued[..world_end]);
+        self.emit(list, pipe, view, section_rows, ib, bb, depth, &self.queued[..world_end]);
         if let Some((_, Some((pipe, shadow)))) = sun {
-            self.emit(shadow, pipe, view, ib, bb, view, &self.queued);
+            self.emit(shadow, pipe, view, section_rows, ib, bb, view, &self.queued);
         }
     }
 
@@ -1837,6 +1899,7 @@ impl Models {
         list: &mut CommandList,
         pipe: PipelineId,
         view: BufferId,
+        section_rows: BufferId,
         ib: BufferId,
         bb: BufferId,
         depth: BufferId,
@@ -1848,6 +1911,7 @@ impl Models {
         list.pipeline(pipe);
         list.bind(crate::gpu_layout::bind::model::INSTANCES, ib);
         list.bind(crate::gpu_layout::bind::model::SCENE, view);
+        list.bind(crate::gpu_layout::bind::model::SECTION_ROWS, section_rows);
         list.bind(crate::gpu_layout::bind::model::CUBOIDS, self.cuboids);
         list.bind(crate::gpu_layout::bind::model::CORNERS, self.corners);
         list.bind(crate::gpu_layout::bind::model::BONES, bb);

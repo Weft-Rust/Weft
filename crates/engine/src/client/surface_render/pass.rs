@@ -53,6 +53,7 @@ pub(super) struct Pass {
     pub(super) frames: Vec<Option<SurfaceFrame>>,
     pub(super) terrain: SurfaceTerrain,
     pub(super) actors: crate::client::entity_render::ActorView,
+    pub(super) body: Vec<crate::client::entity_render::body_section::BodyBuffers>,
     pub(super) source: Option<(u32, u64)>,
 }
 
@@ -68,6 +69,9 @@ impl Pass {
             resources.destroy(gpu);
         }
         self.terrain.destroy(gpu);
+        for buffers in &mut self.body {
+            buffers.destroy(gpu);
+        }
     }
 
     pub(super) fn frame(&mut self, gpu: &mut dyn Backend, frame: &FrameInfo) -> &mut SurfaceFrame {

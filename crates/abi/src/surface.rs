@@ -93,6 +93,7 @@ impl SurfaceLink {
         self.through & through == through
     }
 }
+
 /// A bounded scene subscription requested near the owning entity, independent of rendering.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]

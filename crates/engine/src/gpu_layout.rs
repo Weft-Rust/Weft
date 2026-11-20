@@ -725,6 +725,9 @@ gpu_struct! {
     /// A box of an entity or a held item (`entity.wgsl`): its unit cube's placement and how it
     /// is textured (`box_mode`).
     pub struct GpuBox as "Box" {
+        /// Camera-relative model section; zero keeps every fragment.
+        pub section:[f32;4],
+        pub clip_range: [u32; 4],
         /// Unit cube -> camera-relative world, rows of a 3x4 matrix.
         pub rows: [[f32; 4]; 3],
         /// Box size in texels (w, h, d) for the classic unwrap; `QUAD`: x its shade.
@@ -744,6 +747,8 @@ gpu_struct! {
 gpu_struct! {
     /// One model drawn (`model.wgsl`).
     pub struct Instance as "Instance" {
+        pub section:[f32;4],
+        pub clip_range: [u32; 4],
         /// First bone matrix, first box and box count, first mesh corner of its kind (filled in
         /// when queued).
         pub bones: u32,
@@ -1085,6 +1090,7 @@ bindings! {
         SCENE "scene": "Scene",
         GLOW_MAP "glow_map": "array<u32>",
         ITEM_BOXES "item_boxes": "array<Box>",
+        SECTION_ROWS "section_rows": "array<vec4<f32>>",
     }
     model "model.wgsl" {
         INSTANCES "instances": "array<Instance>",
@@ -1093,6 +1099,7 @@ bindings! {
         CORNERS "corners": "array<Corner>",
         BONES "bones": "array<Bone>",
         SUN_DEPTH "sun_depth": "array<f32>",
+        SECTION_ROWS "section_rows": "array<vec4<f32>>",
     }
     particle "particle.wgsl" {
         PARTICLES "particles": "array<Particle>",
@@ -1208,6 +1215,9 @@ pub fn prelude(shader: &str, common: &str) -> String {
             "read"
         };
         s.push_str(&format!("@group(1) @binding({i}) var<storage, {access}> {name}: {ty};\n"));
+    }
+    if matches!(shader, "model.wgsl" | "entity.wgsl") {
+        s.push_str(include_str!("../assets/shaders/model_section.wgsl"));
     }
     if shader == "world.wgsl" {
         s.push_str(SOLID_AT);

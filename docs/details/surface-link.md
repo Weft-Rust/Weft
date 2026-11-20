@@ -15,7 +15,7 @@ its link changes.
 
 | Flag | What goes through |
 |---|---|
-| `through::BODIES` | Models that cross the surface are drawn on both sides, cut at its plane. |
+| `through::BODIES` | Models that cross the surface are drawn on both sides, cut at its plane. See [model projection](model-projection.md). |
 | `through::INTERACTION` | Players use, mine and strike through it. |
 | `through::LIGHT` | Light crosses, and the cells the surface cuts hold the light of both rooms. |
 

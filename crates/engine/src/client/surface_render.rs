@@ -10,6 +10,7 @@ use join::*;
 use pass::*;
 
 use super::surface_plan::{Scissor, VisibleSurface, view_size};
+use glam::DVec3;
 use weft_render::*;
 
 use super::Client;
@@ -31,6 +32,7 @@ pub(super) struct SurfaceRenderer {
     passes: Vec<Pass>,
     /// Scenes whose actors are loaded, as of which generation and tick.
     prepared: rustc_hash::FxHashMap<u32, (u64, u64)>,
+    pub(super) primary_body: Vec<super::entity_render::body_section::BodyBuffers>,
     pub(super) assets: Assets,
 }
 
@@ -69,7 +71,15 @@ impl SurfaceRenderer {
         } else {
             None
         };
-        Ok(Self { pipeline, seal, masks, passes: Vec::new(), prepared: Default::default(), assets: assets.clone() })
+        Ok(Self {
+            pipeline,
+            seal,
+            masks,
+            passes: Vec::new(),
+            prepared: Default::default(),
+            primary_body: Vec::new(),
+            assets: assets.clone(),
+        })
     }
 
     pub(super) fn destroy(&mut self, gpu: &mut dyn Backend) {
@@ -79,6 +89,9 @@ impl SurfaceRenderer {
             for p in [m.enter, m.clear, m.leave] {
                 gpu.destroy_pipeline(p);
             }
+        }
+        for buffers in &mut self.primary_body {
+            buffers.destroy(gpu);
         }
         for pass in self.passes.drain(..) {
             pass.destroy(gpu);
@@ -153,6 +166,7 @@ impl Client {
         textures: &super::GameTextures,
         main_view: &mut ViewState,
         mut roots: Vec<VisibleSurface>,
+        sections: &super::actor_sections::Sections,
     ) {
         self.surfaces.renderer.begin(gpu, self.surfaces.frame);
         self.surfaces
@@ -211,6 +225,7 @@ impl Client {
                 frame,
                 textures,
                 main_view,
+                sections,
                 record::WorldView {
                     slot,
                     index,

@@ -22,3 +22,5 @@ that does not say).
 See [Scene interest](scene-interest.md) for subscribing to a remote scene and displaying it on a monitor.
 
 See [Terrain in surface views](surface-terrain.md) for distant tiles and full-resolution chunks.
+
+See [Model projection](model-projection.md) for bodies, equipment and held items crossing an opening.

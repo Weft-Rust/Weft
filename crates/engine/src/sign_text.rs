@@ -492,6 +492,8 @@ pub fn boxes(client: &Client, ui: &mut UiRenderer, gpu: &mut dyn Backend, assets
                 color: [color(24), color(16), color(8), 0.0],
                 ids: [0, mode, q.tex, 0],
                 ids2: [0, light, 0, 0],
+                section: [0.0; 4],
+                clip_range: [0; 4],
             });
         }
     }

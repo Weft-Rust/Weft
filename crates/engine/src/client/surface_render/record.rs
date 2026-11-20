@@ -5,7 +5,10 @@ use super::*;
 /// What a view through a surface records, of the stages `Client::record_world` names for the
 /// main camera. What a view lacks is a stage left out here, not a call that happens to be
 /// missing.
-pub(super) const SURFACE: Stages = Stages::TERRAIN.with(Stages::SKY).with(Stages::ACTORS);
+pub(super) const SURFACE: Stages = Stages::TERRAIN
+    .with(Stages::SKY)
+    .with(Stages::ACTORS)
+    .with(Stages::BODY_SECTIONS);
 /// What only `Client::record_world` records, for the main camera: each keeps state for one camera.
 const MAIN_ONLY: Stages = Stages::STRUCTURES
     .with(Stages::SUN_CAST)
@@ -39,6 +42,7 @@ impl Client {
         frame: &FrameInfo,
         textures: &crate::client::GameTextures,
         main: &mut ViewState,
+        sections: &crate::client::actor_sections::Sections,
         recorded: WorldView<'_>,
     ) -> Option<([f32; 4], CommandList, CommandList)> {
         let WorldView { slot, index, surface: view, size, scissor, scene_buf, foreign, deadline, stages } = recorded;
@@ -69,6 +73,32 @@ impl Client {
             .surface_values(world, time, weather, &view.camera, self.view_radius);
         let lens = view.lens();
         let mut scene = Self::scene_for(&lens, frame.height, world.dim, time, &environment, &sky, self.brightness);
+
+        let primary = self.render_camera();
+        let optical_eye = DVec3::from_array(primary.view_pose().eye);
+        let first_person = self.camera_has(crate::tag_bits::camera::HAND);
+        let mut body_halves = Vec::new();
+        let mut use_body = |half: crate::client::actor_sections::Half| {
+            let matches_eye = first_person
+                && half
+                    .map_point(self.me.pos, optical_eye)
+                    .distance_squared(view.camera.pos)
+                    < 1e-8;
+            if main.actors.has_crossing_body() {
+                body_halves.push((half, matches_eye));
+                true
+            } else {
+                matches_eye
+            }
+        };
+        let me = me.filter(|_| {
+            !sections
+                .source(world.dim, self.player_id)
+                .is_some_and(&mut use_body)
+        });
+        let mut guests =
+            sections.guests(world.dim, self.here.world.dim, self.player_id, &self.me, &self.here.entities, &self.surfaces.scenes);
+        guests.retain(|&(id, _, half)| id != self.player_id || !use_body(half));
         let pass = &mut self.surfaces.renderer.passes[slot];
         let mut opaque = CommandList::default();
         opaque.push(scissor);
@@ -126,7 +156,10 @@ impl Client {
         let mut none = rustc_hash::FxHashMap::default();
         let blocks = if foreign.is_some() { &mut none } else { &mut self.here.showing_blocks };
         if stages.has(Stages::ACTORS)
-            && (!entities.is_empty() || !blocks.is_empty() || me.is_some_and(|e| e.pos.distance_squared(view.camera.pos) < 160.0 * 160.0))
+            && (!entities.is_empty()
+                || !blocks.is_empty()
+                || !guests.is_empty()
+                || me.is_some_and(|e| e.pos.distance_squared(view.camera.pos) < 160.0 * 160.0))
         {
             pass.actors.next_frame();
             self.entity_render.draw(
@@ -135,6 +168,7 @@ impl Client {
                 &mut opaque,
                 &offscreen,
                 &lens,
+                crate::client::actor_sections::ViewActors { sections, dimension: world.dim, guests: &guests },
                 ticks,
                 entities,
                 blocks,
@@ -156,6 +190,24 @@ impl Client {
                 &mut translucent,
                 None,
                 false,
+            );
+        }
+        if stages.has(Stages::BODY_SECTIONS) {
+            // The body is the one the main camera's draw posed: this view's own draws none.
+            self.entity_render.draw_section_images(
+                &main.actors,
+                gpu,
+                &mut opaque,
+                &mut pass.body,
+                frame.slot,
+                scene_buf,
+                textures.glow_buffer(),
+                sections,
+                &body_halves,
+                self.me.pos,
+                primary.pos,
+                view.camera.pos,
+                &|p| world.light_shown(p),
             );
         }
         let sky_frame = FrameInfo { slot: (index + 1) * gpu.frames_in_flight() + frame.slot, ..offscreen };

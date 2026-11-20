@@ -3,6 +3,7 @@
 //! (textured boxes built on the CPU each frame, a few hundred at most).
 
 use super::looks::ItemDraw;
+pub(super) mod body_section;
 use super::models::{MAX_LAYERS, PoseLod, Posed};
 use crate::gpu_layout::box_mode;
 use glam::{DVec3, IVec3, Mat4, Quat, Vec3, Vec4};
@@ -139,6 +140,8 @@ pub struct ActorView {
     /// What the head's move in an action does to the camera: offset in view space, roll, pitch.
     pub camera_kick: (Vec3, f32, f32),
     buffers: Vec<(BufferId, u32)>,
+    /// The apertures that cut this frame's models and boxes (`body_section`).
+    section_buffers: Vec<(BufferId, u32)>,
     /// What plays on who coming in and going out, by entity and model: clips are the model's.
     fades: FxHashMap<(u64, u32, bool), Vec<Fade>>,
     /// When the last frame was, and from where.
@@ -146,6 +149,9 @@ pub struct ActorView {
     last_cam: DVec3,
     /// Frames drawn, for pose LOD.
     frame_count: u32,
+    /// The local player's body as this camera's draw posed it, when an opening cuts it: drawn
+    /// again from there on the far side (`EntityRenderer::draw_section_images`).
+    crossing_body: body_section::BodyGeometry,
     /// The bones posed around this camera (`Models`).
     pub models: ModelView,
 }
@@ -155,10 +161,12 @@ impl Default for ActorView {
         ActorView {
             camera_kick: (Vec3::ZERO, 0.0, 0.0),
             buffers: Vec::new(),
+            section_buffers: Vec::new(),
             fades: FxHashMap::default(),
             last_draw: std::time::Instant::now(),
             last_cam: DVec3::ZERO,
             frame_count: 0,
+            crossing_body: Default::default(),
             models: ModelView::default(),
         }
     }
@@ -183,8 +191,12 @@ impl ActorView {
         self.frame_count = self.frame_count.wrapping_add(1);
     }
 
+    pub(super) fn has_crossing_body(&self) -> bool {
+        self.crossing_body.models.tables.is_some()
+    }
+
     pub fn destroy(&mut self, gpu: &mut dyn Backend) {
-        for (b, _) in self.buffers.drain(..) {
+        for (b, _) in self.buffers.drain(..).chain(self.section_buffers.drain(..)) {
             gpu.destroy_buffer(b);
         }
         self.models.destroy(gpu);
@@ -856,7 +868,6 @@ impl EntityRenderer {
         }
         self.models.sync(gpu);
     }
-
     /// The instance of a model that isn't an entity kind's, painted with its own texture.
     fn model_layer(&self, kind: u32, light: u32, effect: (u32, f32)) -> Option<Instance> {
         let m = self.models.kinds.get(kind as usize)?;
@@ -1111,11 +1122,11 @@ impl EntityRenderer {
             old => {
                 self.retired.extend(old.map(|b| b.0));
                 let cap = (n as u32).max(1024).next_power_of_two();
-                (gpu.create_buffer(cap as u64 * 128, usage::STORAGE, "item models"), cap, 0)
+                (gpu.create_buffer(cap as u64 * size_of::<GpuBox>() as u64, usage::STORAGE, "item models"), cap, 0)
             }
         };
         if done < n {
-            gpu.write_buffer(buf, done as u64 * 128, bytemuck::cast_slice(&self.item_boxes[done..]));
+            gpu.write_buffer(buf, done as u64 * size_of::<GpuBox>() as u64, bytemuck::cast_slice(&self.item_boxes[done..]));
         }
         self.item_buf = Some((buf, cap, n));
     }
@@ -1243,6 +1254,33 @@ impl EntityRenderer {
         let m = self.models.kinds.get(self.model_kind(id, e) as usize)?;
         let last = *m.action(e.held.item, name).last()?;
         Some(m.anims.get(last as usize)?.anim.length)
+    }
+
+    /// Broad-phase extents about the collision box centre. Include the visible rig
+    /// and held geometry; the aperture shader makes the final per-fragment decision.
+    pub(super) fn section_extents(&self, id: u64, e: &ClientEntity) -> DVec3 {
+        let dims = e.dims();
+        let mut half = DVec3::new(dims.half_width, dims.height * 0.5, dims.half_width);
+        if let Some(model) = self.models.kinds.get(self.model_kind(id, e) as usize) {
+            let (lo, hi) = model.bounds;
+            let extent = lo.abs().max(hi.abs()).as_dvec3() / 16.;
+            let (sin, cos) = f64::from(e.body_yaw).sin_cos();
+            let y = (f64::from(lo.y) / 16. - half.y)
+                .abs()
+                .max((f64::from(hi.y) / 16. - half.y).abs());
+            half = half.max(DVec3::new(cos.abs() * extent.x + sin.abs() * extent.z, y, sin.abs() * extent.x + cos.abs() * extent.z));
+        }
+        let held_reach = [e.held, e.off_held]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(|stack| {
+                self.models
+                    .model_seen(stack)
+                    .and_then(|i| self.models.kinds.get(i as usize))
+                    .map_or(1., |m| f64::from(m.reach).max(1.))
+            })
+            .fold(0., f64::max);
+        half + DVec3::splat(held_reach)
     }
 
     fn model_kind(&self, id: u64, e: &ClientEntity) -> u32 {
@@ -1374,7 +1412,7 @@ impl EntityRenderer {
         list.push(Cmd::BeginPass { color: Some((Target::Texture(color), keep)), depth: Some((depth, Some(0.0))) });
         let vb = self.icon_views[frame.slot];
         self.models
-            .draw(&mut view.models, gpu, list, frame, super::models::Batch::Icon, self.preview_pipe, vb, None);
+            .draw(&mut view.models, gpu, list, frame, super::models::Batch::Icon, self.preview_pipe, vb, vb, None);
         list.push(Cmd::EndPass);
         true
     }
@@ -1474,6 +1512,7 @@ impl EntityRenderer {
         if !faces.is_empty() {
             list.pipeline(if translucent { self.translucent_preview_pipe } else { self.box_preview_pipe });
             list.bind(crate::gpu_layout::bind::entity::BOXES, buffer);
+            list.bind(crate::gpu_layout::bind::entity::SECTION_ROWS, scene_buffer);
             list.bind(crate::gpu_layout::bind::entity::SCENE, scene_buffer);
             list.bind(crate::gpu_layout::bind::entity::GLOW_MAP, textures.glow_buffer());
             list.draw(faces.len() as u32 * 36, 1);
@@ -1557,7 +1596,7 @@ impl EntityRenderer {
         gpu.mapped(vb)[..size_of::<Scene>()].copy_from_slice(bytemuck::bytes_of(&v));
         list.push(Cmd::BeginPass { color: Some((Target::Texture(col), Some([0.0; 4]))), depth: Some((dep, Some(0.0))) });
         self.models
-            .draw(&mut view.models, gpu, list, frame, super::models::Batch::Preview, self.preview_pipe, vb, None);
+            .draw(&mut view.models, gpu, list, frame, super::models::Batch::Preview, self.preview_pipe, vb, vb, None);
         list.push(Cmd::EndPass);
         Some(index)
     }
@@ -1570,6 +1609,7 @@ impl EntityRenderer {
         list: &mut CommandList,
         frame: &FrameInfo,
         lens: &super::record::Lens,
+        actors: super::actor_sections::ViewActors<'_>,
         now: u64,
         entities: &FxHashMap<u64, ClientEntity>,
         blocks: &FxHashMap<u64, ClientBlock>,
@@ -1622,10 +1662,16 @@ impl EntityRenderer {
             view.camera_kick = (Vec3::ZERO, 0.0, 0.0);
         }
         let mut carried: Vec<Carry> = Vec::new();
+        let super::actor_sections::ViewActors { sections, dimension, guests } = actors;
         let planes = super::world_render::frustum_planes(lens.culling);
         let frame_count = view.frame_count;
         // The first person: its place in `posed`, its layers before the arms were left out of
         // them and which arms the clips bring up.
+        let mut section_rows = Vec::new();
+        let mut crossing_body = None;
+        let mut world_offset = Vec3::ZERO;
+        let mut observer_roles = Vec::new();
+        let mut observer_items = Vec::new();
         let mut own_hand: Option<(usize, [Instance; super::models::MAX_LAYERS], usize, u32)> = None;
         let mut own_shadow = None;
         let hidden = |e: &ClientEntity| {
@@ -1638,12 +1684,22 @@ impl EntityRenderer {
             })
         };
         let own_body = me.filter(|_| !only_shadow_view && hand.as_ref().is_none_or(|h| h.body));
-        for (id, e) in entities
+        for (id, e, section, replica) in entities
             .iter()
             .map(|(i, e)| (*i, e))
             .chain(me.map(|m| (self.local, m)))
+            .map(|(id, e)| (id, e, sections.source(dimension, id), false))
+            .chain(
+                guests
+                    .iter()
+                    .map(|&(id, e, half)| (id, e, Some(half), true)),
+            )
         {
-            let base = rel(e.pos);
+            let position = section.map_or(e.pos, |s| s.position);
+            let base = rel(position);
+            let plane = section.map_or([0.; 4], |s| s.plane(cam.pos));
+            let clip_range = section.map_or([0; 4], |s| sections.mask(s, cam.pos, &mut section_rows));
+            let rotation = section.map_or(Quat::IDENTITY, |s| s.rotation.as_quat());
             let far2 = base.length_squared();
             if far2 > 160.0 * 160.0 {
                 continue;
@@ -1677,8 +1733,8 @@ impl EntityRenderer {
                     continue;
                 }
             }
-            let lit = shade(e.pos + DVec3::Y * 0.5);
-            let here = biome(e.pos.floor().as_ivec3());
+            let lit = shade(position + DVec3::Y * 0.5);
+            let here = biome(position.floor().as_ivec3());
             // The effect a mod put on it, else the red of a recent hit; boxes only show the red.
             let hurt = (e.hurt / 0.5).clamp(0.0, 1.0);
             let shader_effect = e.shader_effect(now, |id| self.effect_slots.get(id as usize).is_some_and(|&s| s != 0));
@@ -1689,7 +1745,22 @@ impl EntityRenderer {
             };
             if !e.item.is_empty() {
                 let holder = posed.len();
-                self.pose_ground_item(id, e, base, lit, here, effect, hurt, textures, &mut posed, &mut instances);
+                self.pose_ground_item(
+                    id,
+                    e,
+                    base,
+                    rotation,
+                    plane,
+                    clip_range,
+                    replica,
+                    lit,
+                    here,
+                    effect,
+                    hurt,
+                    textures,
+                    &mut posed,
+                    &mut instances,
+                );
                 if posed.len() > holder && e.item.data != 0 {
                     carried.push(Carry { holder, what: Carrying::Embedded { stack: e.item }, lit, biome: here, age: e.age, id });
                 }
@@ -1697,7 +1768,7 @@ impl EntityRenderer {
             }
             let look = e.look();
             let kind = self.model_kind(id, e);
-            let own_view = id == self.local && (hand.is_some() || only_shadow_view);
+            let own_view = !replica && id == self.local && (hand.is_some() || only_shadow_view);
             // With its body showing the player sees its real arms, moving as anyone else sees them.
             // Without it there is nothing for them to be attached to: they are held in the view.
             let body = own_view && hand.as_ref().is_some_and(|h| h.body);
@@ -1706,6 +1777,10 @@ impl EntityRenderer {
             // Arms held in the view are bare, as vanilla's: armor is for a body.
             let worn: &[ItemStack] = if in_view { &[] } else { &e.worn };
             let (mut layers, mut layer_count) = self.layers(look, id, worn, lit, effect);
+            for layer in &mut layers[..layer_count] {
+                layer.section = plane;
+                layer.clip_range = clip_range;
+            }
             if layer_count == 0 {
                 continue;
             }
@@ -1719,6 +1794,10 @@ impl EntityRenderer {
                 let from = boxes.len();
                 fire_boxes(&mut boxes, textures, base, hw as f32 * 2.0, h as f32, cam.yaw, e.age);
                 light_boxes(&mut boxes, from, FULL_LIGHT);
+                for b in &mut boxes[from..] {
+                    b.section = plane;
+                    b.clip_range = clip_range;
+                }
             }
             // Lying down in its low box: head first where it looks when swimming (vanilla's
             // setupRotations), flat when crawling, turned around the middle of the body.
@@ -1733,13 +1812,15 @@ impl EntityRenderer {
                 Some(a) => model::tilted_body(a),
                 None => Mat4::IDENTITY,
             };
-            let mut root =
-                Mat4::from_translation(base) * Mat4::from_rotation_y(body_yaw) * swim * Mat4::from_scale(Vec3::splat(1.0 / 16.0));
+            let mut root = Mat4::from_rotation_translation(rotation, base)
+                * Mat4::from_rotation_y(body_yaw)
+                * swim
+                * Mat4::from_scale(Vec3::splat(1.0 / 16.0));
             // Its head up to look ahead when lying down.
             let (pitch, head_yaw) = model::head_look(sleeping || flies, lying.is_some(), e.pitch, e.yaw - e.body_yaw);
             // Far away a pose lasts a few frames, each entity at its own turn. Who is dying or was
             // just hit still shows it.
-            let every = if id == self.local || e.dying.is_some() || shader_effect.is_some() || e.hurt > 0.0 {
+            let every = if replica || id == self.local || e.dying.is_some() || shader_effect.is_some() || e.hurt > 0.0 {
                 1
             } else if far2 < 32.0 * 32.0 {
                 1
@@ -1762,6 +1843,10 @@ impl EntityRenderer {
             } else {
                 self.clips_of(view, id, e, kind, look, lying, in_view, hand.as_ref().filter(|_| in_view).map(|h| h.lowered))
             };
+            if body && section.is_some() {
+                crossing_body = Some(posed.len());
+                observer_roles.extend(layers[..layer_count].iter().map(|l| l.roles));
+            }
             if own_view {
                 if casts_sun && !e.hidden_mode {
                     let (shadow_layers, shadow_count) =
@@ -1782,6 +1867,7 @@ impl EntityRenderer {
                             clips: (from, self.models.clips.len() as u32),
                             layers: shadow_layers,
                             layer_count: shadow_count,
+                            replica: false,
                         },
                     ));
                 }
@@ -1791,6 +1877,7 @@ impl EntityRenderer {
                     .models
                     .eye_point(kind, root, &clips.all()[..standing], eye)
                 {
+                    world_offset = at;
                     root = Mat4::from_translation(-at) * root;
                 }
                 aim_root = self
@@ -1819,7 +1906,18 @@ impl EntityRenderer {
             }
             let from = self.models.clips.len() as u32;
             self.models.clips.extend_from_slice(clips.all());
-            posed.push(Posed { id, kind, lod, root, pitch, head_yaw, clips: (from, self.models.clips.len() as u32), layers, layer_count });
+            posed.push(Posed {
+                replica,
+                id,
+                kind,
+                lod,
+                root,
+                pitch,
+                head_yaw,
+                clips: (from, self.models.clips.len() as u32),
+                layers,
+                layer_count,
+            });
             let carry = |what| Carry { holder: posed.len() - 1, what, lit, biome: here, age: e.age, id };
             if !sleeping {
                 for (stack, off) in [(e.held, false), (e.off_held, true)] {
@@ -1838,8 +1936,13 @@ impl EntityRenderer {
                     .map_or(&[][..], |m| m.parts.as_slice());
                 self.models.carried_by(kind, &e.worn, |model, bone| {
                     let on_head = matches!(parts[bone].role, role::HEAD | role::ON_HEAD);
-                    if !(own_view && on_head) {
-                        carried.push(carry(Carrying::On { model, bone }));
+                    let item = carry(Carrying::On { model, bone });
+                    if own_view && on_head {
+                        if crossing_body == Some(posed.len() - 1) {
+                            observer_items.push(item);
+                        }
+                    } else {
+                        carried.push(item);
                     }
                 });
             }
@@ -1874,6 +1977,10 @@ impl EntityRenderer {
             holder
         });
         let mut shadow_items = Vec::new();
+        view.crossing_body.clear();
+        // Keep this body's attachments together so its already-posed world geometry can be
+        // replayed through a surface, including custom avatars, live bones and equipped items.
+        let body_items = crossing_body.map(|i| carried.extract_if(.., |c| c.holder == i).collect());
         let (hand_items, own_items) = self.place_carried(
             &mut view.models,
             &posed,
@@ -1887,6 +1994,49 @@ impl EntityRenderer {
             dt,
             moved,
         );
+        if let (Some(i), Some(items)) = (crossing_body, body_items) {
+            view.crossing_body.world_offset = world_offset;
+            let first_attachment = view.models.bones_so_far();
+            let first_box = instances.len();
+            self.place_carried(
+                &mut view.models,
+                &posed,
+                &firsts,
+                items,
+                None,
+                None,
+                textures,
+                &mut instances,
+                &mut shadow_items,
+                dt,
+                moved,
+            );
+            let observer_attachments = view.models.bones_so_far();
+            self.place_carried(
+                &mut view.models,
+                &posed,
+                &firsts,
+                observer_items,
+                None,
+                None,
+                textures,
+                &mut instances,
+                &mut shadow_items,
+                dt,
+                moved,
+            );
+            self.models.capture_body(
+                &view.models,
+                firsts[i],
+                first_attachment,
+                observer_attachments,
+                &observer_roles,
+                &mut view.crossing_body.models,
+            );
+            view.crossing_body
+                .items
+                .extend_from_slice(&instances[first_box..]);
+        }
         view.models.end_located(cam.pos);
         if view.models.frame_number() % 256 == 0 {
             let alive = |id: &u64| *id == self.local || entities.contains_key(id);
@@ -1896,6 +2046,11 @@ impl EntityRenderer {
                 .retain_kept(|id| id == local || entities.contains_key(&id));
         }
         self.posed = posed;
+        let section_buffer = if section_rows.is_empty() {
+            vb // The shader reads no rows for unsectioned instances.
+        } else {
+            body_section::upload(gpu, &mut view.section_buffers, frame.slot, section_rows.into_iter(), "model section apertures")
+        };
         self.models.draw(
             &mut view.models,
             gpu,
@@ -1904,6 +2059,7 @@ impl EntityRenderer {
             super::models::Batch::World,
             self.model_pipe,
             vb,
+            section_buffer,
             sun.as_mut()
                 .map(|(_, depth, list)| (*depth, sun_model.map(|pipe| (pipe, &mut **list)))),
         );
@@ -1938,14 +2094,22 @@ impl EntityRenderer {
             self.upload_items(gpu);
         }
 
-        let buf =
-            crate::gpu_layout::frame_buffer(gpu, &mut view.buffers, frame.slot, boxes.len() as u32, 128, usage::STORAGE, "entity boxes");
-        gpu.mapped(buf)[..boxes.len() * 128].copy_from_slice(bytemuck::cast_slice(&boxes));
+        let buf = crate::gpu_layout::frame_buffer(
+            gpu,
+            &mut view.buffers,
+            frame.slot,
+            boxes.len() as u32,
+            size_of::<GpuBox>() as u64,
+            usage::STORAGE,
+            "entity boxes",
+        );
+        gpu.mapped(buf)[..boxes.len() * size_of::<GpuBox>()].copy_from_slice(bytemuck::cast_slice(&boxes));
         let glow = textures.glow_buffer();
 
         if overlay_start > 0 {
             list.pipeline(self.pipeline);
             list.bind(crate::gpu_layout::bind::entity::BOXES, buf);
+            list.bind(crate::gpu_layout::bind::entity::SECTION_ROWS, section_buffer);
             list.bind(crate::gpu_layout::bind::entity::SCENE, vb);
             list.bind(crate::gpu_layout::bind::entity::GLOW_MAP, glow);
             list.draw(overlay_start as u32 * 36, 1);
@@ -1954,6 +2118,7 @@ impl EntityRenderer {
         if let (Some(ib), false) = (item_buf, instances.is_empty()) {
             list.pipeline(self.item_pipe);
             list.bind(crate::gpu_layout::bind::entity::BOXES, buf);
+            list.bind(crate::gpu_layout::bind::entity::SECTION_ROWS, section_buffer);
             list.bind(crate::gpu_layout::bind::entity::SCENE, vb);
             list.bind(crate::gpu_layout::bind::entity::GLOW_MAP, glow);
             list.bind(crate::gpu_layout::bind::entity::ITEM_BOXES, ib);
@@ -1975,6 +2140,7 @@ impl EntityRenderer {
         if overlay_end > overlay_start {
             list.pipeline(self.overlay);
             list.bind(crate::gpu_layout::bind::entity::BOXES, buf);
+            list.bind(crate::gpu_layout::bind::entity::SECTION_ROWS, section_buffer);
             list.bind(crate::gpu_layout::bind::entity::SCENE, vb);
             list.bind(crate::gpu_layout::bind::entity::GLOW_MAP, glow);
             list.push(Cmd::Draw {
@@ -2014,6 +2180,10 @@ impl EntityRenderer {
         id: u64,
         e: &ClientEntity,
         base: Vec3,
+        rotation: Quat,
+        plane: [f32; 4],
+        clip_range: [u32; 4],
+        replica: bool,
         lit: u32,
         biome: Option<u16>,
         effect: (u32, f32),
@@ -2037,14 +2207,16 @@ impl EntityRenderer {
             m.play(&mut clips, m.act(Act::Idle), &how);
             m.play(&mut clips, m.act(Act::Ground), &how);
             let (lo, hi) = m.bounds;
-            let root = ground_spin(base, e.age)
+            let root = Mat4::from_rotation_translation(rotation, base)
+                * ground_spin(Vec3::ZERO, e.age)
                 * Mat4::from_scale(Vec3::splat(0.5 / 16.0))
                 * Mat4::from_translation(Vec3::new(-(lo.x + hi.x) / 2.0, -lo.y, -(lo.z + hi.z) / 2.0));
             let from = self.models.clips.len() as u32;
             self.models.clips.extend_from_slice(clips.all());
             let mut layers = [Instance::default(); MAX_LAYERS];
-            layers[0] = layer;
+            layers[0] = Instance { clip_range, section: plane, ..layer };
             posed.push(Posed {
+                replica,
                 id,
                 kind,
                 lod: PoseLod::Direct,
@@ -2056,7 +2228,20 @@ impl EntityRenderer {
                 layer_count: 1,
             });
         } else if let Some(ItemModel { boxes: m, solid }) = self.item_model(textures, &e.item, biome) {
-            instances.push((run_key(m), item_instance(ground_transform(base, e.age, solid), m.0, hurt, lit, e.hidden_mode)));
+            instances.push((
+                run_key(m),
+                GpuBox {
+                    clip_range,
+                    section: plane,
+                    ..item_instance(
+                        Mat4::from_rotation_translation(rotation, base) * ground_transform(Vec3::ZERO, e.age, solid),
+                        m.0,
+                        hurt,
+                        lit,
+                        e.hidden_mode,
+                    )
+                },
+            ));
         }
     }
 
@@ -2103,6 +2288,8 @@ impl EntityRenderer {
         self.models.begin_batch();
         let kind = self.posed[i].kind;
         let arms = own[..count].iter().copied().map(|mut l| {
+            l.section = [0.; 4];
+            l.clip_range = [0; 4];
             l.roles &= arms_up;
             l
         });
@@ -2111,10 +2298,11 @@ impl EntityRenderer {
             self.models.queue(kind, first, [l]);
         }
         self.models
-            .draw(view, gpu, list, frame, super::models::Batch::Hand, self.model_hand_pipe, hb, None);
+            .draw(view, gpu, list, frame, super::models::Batch::Hand, self.model_hand_pipe, hb, hb, None);
         if let Some(ib) = item_buf.filter(|_| !hand_items.is_empty()) {
             list.pipeline(self.hand_item_pipe);
             list.bind(crate::gpu_layout::bind::entity::BOXES, buf);
+            list.bind(crate::gpu_layout::bind::entity::SECTION_ROWS, hb);
             list.bind(crate::gpu_layout::bind::entity::SCENE, hb);
             list.bind(crate::gpu_layout::bind::entity::GLOW_MAP, glow);
             list.bind(crate::gpu_layout::bind::entity::ITEM_BOXES, ib);
@@ -2345,6 +2533,9 @@ impl EntityRenderer {
         }
         // What moves by itself, once clips and the rest are done.
         for (p, &at) in posed.iter().zip(&firsts) {
+            if p.replica {
+                continue;
+            }
             view.located_at(p.id, p.kind, at);
             self.models.move_live(view, p.id, p.kind, 0, at, dt, moved);
         }
@@ -2388,11 +2579,13 @@ impl EntityRenderer {
                 .map(|m| m.parts.as_slice())
                 .unwrap_or_default();
             let own = own_holder == Some(holder);
+            let clip_range = if own { [0; 4] } else { posed[holder].layers[0].clip_range };
+            let plane = if own { [0.; 4] } else { posed[holder].layers[0].section };
             let (model, root, off, slot) = match what {
                 Carrying::Embedded { stack } => {
                     for (model, first, layer) in self.embedded_models(view, stack, posed[holder].kind, at, lit) {
                         self.models
-                            .queue_in(model, first, [mask(layer)], shadow_only);
+                            .queue_in(model, first, [Instance { clip_range, section: plane, ..mask(layer) }], shadow_only);
                     }
                     continue;
                 }
@@ -2421,7 +2614,7 @@ impl EntityRenderer {
                             } else if shadow_only {
                                 shadow_items.push((run_key(m), inst));
                             } else {
-                                instances.push((run_key(m), inst));
+                                instances.push((run_key(m), GpuBox { clip_range, section: plane, ..inst }));
                             }
                         }
                         continue;
@@ -2436,7 +2629,7 @@ impl EntityRenderer {
                 .models
                 .clips_along(kind, posed[holder].kind, &self.models.clips[from as usize..to as usize], age, off);
             let bones = self.models.pose_clips(view, kind, root, clips.all());
-            if !shadow_only {
+            if !shadow_only && !posed[holder].replica {
                 view.located_at(id, kind, bones as usize);
                 self.models
                     .move_live(view, id, kind, slot, bones as usize, dt, moved);
@@ -2445,7 +2638,8 @@ impl EntityRenderer {
                 if own {
                     own_items.push((kind, bones, l));
                 } else {
-                    self.models.queue_in(kind, bones, [mask(l)], shadow_only);
+                    self.models
+                        .queue_in(kind, bones, [Instance { clip_range, section: plane, ..mask(l) }], shadow_only);
                 }
             }
             if let Carrying::Held { stack, .. } = what {
@@ -2454,7 +2648,7 @@ impl EntityRenderer {
                         own_items.push((model, first, layer));
                     } else {
                         self.models
-                            .queue_in(model, first, [mask(layer)], shadow_only);
+                            .queue_in(model, first, [Instance { clip_range, section: plane, ..mask(layer) }], shadow_only);
                     }
                 }
             }
@@ -2638,6 +2832,8 @@ fn crack_boxes(out: &mut Vec<GpuBox>, breaking: &[Crack], textures: &GameTexture
             let m = root * Mat4::from_translation(a) * Mat4::from_scale(b - a);
             out.push(GpuBox {
                 rows: rows(m),
+                clip_range: [0; 4],
+                section: [0.; 4],
                 dims: mn.extend(1.0).to_array(),
                 uvo: mx.extend(0.0).to_array(),
                 color: [1.0, 1.0, 1.0, 0.0],
@@ -2710,6 +2906,8 @@ fn boxes_shape(
                 let place = Mat4::from_cols((p1 - p0).extend(0.0), (p3 - p0).extend(0.0), Vec4::ZERO, (p0 + n * lift).extend(1.0));
                 out.push(GpuBox {
                     rows: rows(m * place),
+                    clip_range: [0; 4],
+                    section: [0.; 4],
                     dims: [shade, 0.0, 0.0, 0.0],
                     uvo: uv.map(|v| v / 16.0),
                     color: color.to_array(),

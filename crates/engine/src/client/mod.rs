@@ -1,4 +1,5 @@
 mod acoustics;
+mod actor_sections;
 pub mod camera;
 pub mod chunk_coverage;
 mod client_dim;
@@ -1050,6 +1051,7 @@ impl Client {
                 frame: 0,
                 renderer: surface_render::SurfaceRenderer::new(gpu, assets)?,
                 lods: Default::default(),
+                sections: Default::default(),
                 views: FxHashMap::default(),
             },
             last_transfer_serial: None,
@@ -3639,6 +3641,21 @@ impl Client {
         hand_late.clear();
         let body_tick = self.anim_tick();
         let now = self.ticks();
+        let sections = self.actor_sections();
+        let mut guests =
+            sections.guests(self.here.world.dim, self.here.world.dim, self.player_id, &self.me, &self.here.entities, &self.surfaces.scenes);
+        let mut local_images = Vec::new();
+        if me.is_some() && hand.as_ref().is_some_and(|h| h.body) {
+            let eye = DVec3::from_array(cam.view_pose().eye);
+            guests.retain(|&(id, _, half)| {
+                if id != self.player_id {
+                    return true;
+                }
+                let same_eye = half.map_point(self.me.pos, eye).distance_squared(eye) < 1e-8;
+                local_images.push((half, same_eye));
+                false
+            });
+        }
         if stages.has(Stages::ACTORS) {
             self.entity_render.draw(
                 &mut state.actors,
@@ -3646,6 +3663,7 @@ impl Client {
                 list,
                 frame,
                 lens,
+                actor_sections::ViewActors { sections: &sections, dimension: self.here.world.dim, guests: &guests },
                 now,
                 &self.here.entities,
                 &self.here.showing_blocks,
@@ -3676,9 +3694,27 @@ impl Client {
                 .unwrap()
                 .record(gpu, early, &mut self.sun_draws, view, 0, near_reuse);
         }
-        if stages.has(Stages::VIEWS) {
-            self.draw_surfaces(gpu, early, list, frame, textures, state, views);
+        if stages.has(Stages::BODY_SECTIONS) {
+            self.entity_render.draw_section_images(
+                &state.actors,
+                gpu,
+                list,
+                &mut self.surfaces.renderer.primary_body,
+                frame.slot,
+                scene_buf,
+                textures.glow_buffer(),
+                &sections,
+                &local_images,
+                self.me.pos,
+                cam.pos,
+                cam.pos,
+                &light,
+            );
         }
+        if stages.has(Stages::VIEWS) {
+            self.draw_surfaces(gpu, early, list, frame, textures, state, views, &sections);
+        }
+        self.surfaces.sections = sections;
         if stages.has(Stages::PARTICLES) {
             self.particles.draw(list, &mut late, scene_buf);
         }
