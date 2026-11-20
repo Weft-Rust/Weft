@@ -14,6 +14,7 @@ png.workspace = true
 rustc-hash.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
+weft_abi.workspace = true
 bytemuck.workspace = true
 winit.workspace = true
 

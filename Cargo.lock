@@ -5454,6 +5454,7 @@ dependencies = [
  "log",
  "png",
  "rustc-hash 2.1.3",
+ "weft_abi",
  "weft_engine",
  "weft_render",
  "weft_vulkan",

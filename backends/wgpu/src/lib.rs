@@ -15,7 +15,7 @@ use weft_render::*;
 const FRAMES: usize = 2;
 /// Timestamp queries per frame: start, after uploads, marks, end.
 const MAX_MARKS: u32 = 16;
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
 /// Bind groups not used for this many frames are dropped (a buffer bound at offsets that move).
 const KEEP_GROUPS: u64 = 120;
 
@@ -241,7 +241,11 @@ impl WgpuBackend {
             ));
         }
         let timing = F::TIMESTAMP_QUERY | F::TIMESTAMP_QUERY_INSIDE_ENCODERS | F::TIMESTAMP_QUERY_INSIDE_PASSES;
-        let wanted = F::PARTIALLY_BOUND_BINDING_ARRAY | F::MULTI_DRAW_INDIRECT_COUNT | F::VERTEX_WRITABLE_STORAGE | timing;
+        let wanted = F::DEPTH32FLOAT_STENCIL8
+            | F::PARTIALLY_BOUND_BINDING_ARRAY
+            | F::MULTI_DRAW_INDIRECT_COUNT
+            | F::VERTEX_WRITABLE_STORAGE
+            | timing;
         let features = needed | (has & wanted);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("weft"),
@@ -434,7 +438,13 @@ impl WgpuBackend {
             Format::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
             Format::R8Unorm => wgpu::TextureFormat::R8Unorm,
             Format::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
-            Format::Depth32 => DEPTH,
+            Format::Depth32 => {
+                if self.supports_stencil() {
+                    wgpu::TextureFormat::Depth32FloatStencil8
+                } else {
+                    wgpu::TextureFormat::Depth32Float
+                }
+            }
             Format::Surface => self.view_format,
         }
     }
@@ -897,7 +907,15 @@ impl Backend for WgpuBackend {
         }
     }
 
+    fn supports_stencil(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8)
+    }
     fn create_pipeline(&mut self, desc: &PipelineDesc) -> Result<PipelineId, Error> {
+        self.create_stencil_pipeline(desc, StencilOp::Keep)
+    }
+    fn create_stencil_pipeline(&mut self, desc: &PipelineDesc, op: StencilOp) -> Result<PipelineId, Error> {
         let module = self.shader_module(desc.shader);
         let stages: Vec<&str> = std::iter::once(desc.vertex).chain(desc.fragment).collect();
         let (layout, group) = self.layout_for(desc.shader, &stages, desc.label);
@@ -912,9 +930,11 @@ impl Backend for WgpuBackend {
             Blend::Premultiplied => Some(blend((B::One, B::OneMinusSrcAlpha), (B::One, B::OneMinusSrcAlpha))),
             Blend::Additive => Some(blend((B::SrcAlpha, B::One), (B::Zero, B::One))),
         };
-        let targets = [desc
-            .color
-            .map(|f| wgpu::ColorTargetState { format: self.format(f), blend, write_mask: wgpu::ColorWrites::ALL })];
+        let targets = [desc.color.map(|f| wgpu::ColorTargetState {
+            format: self.format(f),
+            blend,
+            write_mask: if op == StencilOp::Keep { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() },
+        })];
         let compare = |c: Compare| match c {
             Compare::Always => wgpu::CompareFunction::Always,
             Compare::Greater => wgpu::CompareFunction::Greater,
@@ -943,10 +963,28 @@ impl Backend for WgpuBackend {
                         ..Default::default()
                     },
                     depth_stencil: desc.depth.map(|d| wgpu::DepthStencilState {
-                        format: DEPTH,
+                        format: self.format(Format::Depth32),
                         depth_write_enabled: Some(d.write),
                         depth_compare: Some(compare(d.compare)),
-                        stencil: Default::default(),
+                        stencil: if self.supports_stencil() {
+                            let face = wgpu::StencilFaceState {
+                                compare: wgpu::CompareFunction::Equal,
+                                pass_op: match op {
+                                    StencilOp::Keep => wgpu::StencilOperation::Keep,
+                                    StencilOp::Enter => wgpu::StencilOperation::IncrementClamp,
+                                    StencilOp::Leave => wgpu::StencilOperation::DecrementClamp,
+                                },
+                                ..Default::default()
+                            };
+                            wgpu::StencilState {
+                                front: face,
+                                back: face,
+                                read_mask: 255,
+                                write_mask: if op == StencilOp::Keep { 0 } else { 255 },
+                            }
+                        } else {
+                            Default::default()
+                        },
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
@@ -1087,7 +1125,13 @@ impl Backend for WgpuBackend {
                                 .map(|(view, load)| wgpu::RenderPassDepthStencilAttachment {
                                     view,
                                     depth_ops: Some(wgpu::Operations { load: *load, store: wgpu::StoreOp::Store }),
-                                    stencil_ops: None,
+                                    stencil_ops: self.supports_stencil().then_some(wgpu::Operations {
+                                        load: match load {
+                                            wgpu::LoadOp::Clear(_) => wgpu::LoadOp::Clear(0),
+                                            _ => wgpu::LoadOp::Load,
+                                        },
+                                        store: wgpu::StoreOp::Store,
+                                    }),
                                 }),
                             timestamp_writes: None,
                             occlusion_query_set: None,
@@ -1098,6 +1142,11 @@ impl Backend for WgpuBackend {
                     bound.stale = [true; 4];
                 }
                 Cmd::EndPass => pass = Pass::None,
+                Cmd::StencilReference(n) => {
+                    if let Pass::Render { pass, .. } = &mut pass {
+                        pass.set_stencil_reference(n);
+                    }
+                }
                 Cmd::SetPipeline(p) => {
                     bound.pipeline = Some(p.0);
                     bound.stale = [true, true, true, bound.stale[3]];
@@ -1197,12 +1246,15 @@ impl Backend for WgpuBackend {
                     pass = Pass::None;
                     self.written(buffer.0, &mut read_back);
                     let t = self.textures.get(depth.0);
+                    let depth_view = t
+                        .raw
+                        .create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
                     let layout = self.internal.depth.get_bind_group_layout(0);
                     let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
                         layout: &layout,
                         entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.view) },
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_view) },
                             wgpu::BindGroupEntry {
                                 binding: 1,
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {

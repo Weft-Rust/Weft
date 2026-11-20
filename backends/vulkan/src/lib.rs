@@ -16,7 +16,7 @@ const FRAMES: usize = 2;
 const SAMPLER_SET: u32 = 2;
 /// Timestamp queries per frame: start, after uploads, marks, end.
 const MAX_MARKS: u32 = 16;
-const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+const STENCIL_FORMAT: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
 
 struct Buffer {
     raw: vk::Buffer,
@@ -98,6 +98,7 @@ struct Swapchain {
 }
 
 pub struct VulkanBackend {
+    stencil: bool,
     _entry: ash::Entry,
     instance: ash::Instance,
     debug: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
@@ -334,6 +335,10 @@ impl VulkanBackend {
             }
             let (pdev, queue_family, _) = best.ok_or_else(|| Error("no Vulkan 1.1 GPU with presentation".into()))?;
             let props = instance.get_physical_device_properties(pdev);
+            let instance_stencil = instance
+                .get_physical_device_format_properties(pdev, STENCIL_FORMAT)
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC);
             let device_name = props
                 .device_name_as_c_str()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -652,6 +657,7 @@ impl VulkanBackend {
                 blank_view: vk::ImageView::null(),
                 capture_requested: false,
                 capture: None,
+                stencil: instance_stencil,
                 device_name,
                 queries,
                 ts_period: props.limits.timestamp_period,
@@ -850,7 +856,13 @@ impl VulkanBackend {
             Format::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
             Format::R8Unorm => vk::Format::R8_UNORM,
             Format::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
-            Format::Depth32 => DEPTH_FORMAT,
+            Format::Depth32 => {
+                if self.stencil {
+                    STENCIL_FORMAT
+                } else {
+                    vk::Format::D32_SFLOAT
+                }
+            }
             Format::Surface => self
                 .swapchain
                 .as_ref()
@@ -1014,12 +1026,12 @@ impl VulkanBackend {
         if let Some(load) = key.1 {
             attachments.push(
                 vk::AttachmentDescription::default()
-                    .format(DEPTH_FORMAT)
+                    .format(self.vk_format(Format::Depth32))
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .load_op(load)
                     .store_op(vk::AttachmentStoreOp::STORE)
-                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .stencil_load_op(load)
+                    .stencil_store_op(vk::AttachmentStoreOp::STORE)
                     .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                     .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             );
@@ -1318,7 +1330,7 @@ impl VulkanBackend {
                         }
                         let depth = t.index == u32::MAX;
                         let (range, new) = if depth {
-                            (depth_range(), vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                            (depth_range(self.stencil), vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                         } else {
                             (color_range(t.desc.mips), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                         };
@@ -1343,9 +1355,9 @@ fn color_range(mips: u32) -> vk::ImageSubresourceRange {
     }
 }
 
-fn depth_range() -> vk::ImageSubresourceRange {
+fn depth_range(stencil: bool) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
-        aspect_mask: vk::ImageAspectFlags::DEPTH,
+        aspect_mask: if stencil { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH },
         base_mip_level: 0,
         level_count: 1,
         base_array_layer: 0,
@@ -1689,7 +1701,7 @@ impl Backend for VulkanBackend {
             self.device
                 .bind_image_memory(image, alloc.memory(), alloc.offset())
                 .expect("bind image memory");
-            let range = if depth { depth_range() } else { color_range(desc.mips) };
+            let range = if depth { depth_range(self.stencil) } else { color_range(desc.mips) };
             let view = self
                 .device
                 .create_image_view(
@@ -1753,7 +1765,14 @@ impl Backend for VulkanBackend {
         }
     }
 
+    fn supports_stencil(&self) -> bool {
+        self.stencil
+    }
+
     fn create_pipeline(&mut self, desc: &PipelineDesc) -> Result<PipelineId, Error> {
+        self.create_stencil_pipeline(desc, StencilOp::Keep)
+    }
+    fn create_stencil_pipeline(&mut self, desc: &PipelineDesc, op: StencilOp) -> Result<PipelineId, Error> {
         let vs = self.spirv(desc.shader, naga::ShaderStage::Vertex, desc.vertex)?;
         let fs = match desc.fragment {
             Some(f) => Some(self.spirv(desc.shader, naga::ShaderStage::Fragment, f)?),
@@ -1790,15 +1809,31 @@ impl Backend for VulkanBackend {
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let face = vk::StencilOpState::default()
+            .compare_op(vk::CompareOp::EQUAL)
+            .compare_mask(255)
+            .write_mask(if op == StencilOp::Keep { 0 } else { 255 })
+            .pass_op(match op {
+                StencilOp::Keep => vk::StencilOp::KEEP,
+                StencilOp::Enter => vk::StencilOp::INCREMENT_AND_CLAMP,
+                StencilOp::Leave => vk::StencilOp::DECREMENT_AND_CLAMP,
+            });
         let depth = match desc.depth {
             Some(d) => vk::PipelineDepthStencilStateCreateInfo::default()
+                .stencil_test_enable(self.stencil)
+                .front(face)
+                .back(face)
                 .depth_test_enable(true)
                 .depth_write_enable(d.write)
                 .depth_compare_op(compare_op(d.compare)),
             None => vk::PipelineDepthStencilStateCreateInfo::default(),
         };
         let blend_attachment = {
-            let a = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA);
+            let a = vk::PipelineColorBlendAttachmentState::default().color_write_mask(if op == StencilOp::Keep {
+                vk::ColorComponentFlags::RGBA
+            } else {
+                vk::ColorComponentFlags::empty()
+            });
             match desc.blend {
                 Blend::None => a,
                 Blend::Alpha => a
@@ -1829,7 +1864,7 @@ impl Backend for VulkanBackend {
         };
         let attachments = [blend_attachment];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(if desc.color.is_some() { &attachments } else { &[] });
-        let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_REFERENCE];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
         // Any pass of the same formats will do for drawing with it.
         let load = vk::AttachmentLoadOp::LOAD;
@@ -2120,6 +2155,8 @@ impl Backend for VulkanBackend {
                                 .clear_values(&clears),
                             vk::SubpassContents::INLINE,
                         );
+                        self.device
+                            .cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
                         self.device.cmd_set_viewport(
                             cmd,
                             0,
@@ -2149,6 +2186,9 @@ impl Backend for VulkanBackend {
                             self.textures.get_mut(t).layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                         }
                     }
+                    Cmd::StencilReference(n) => self
+                        .device
+                        .cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, n),
                     Cmd::SetPipeline(p) => {
                         let pl = self.pipelines.get(p.0);
                         self.device.cmd_bind_pipeline(cmd, pl.bind_point, pl.raw);
@@ -2226,7 +2266,7 @@ impl Backend for VulkanBackend {
                         self.barrier_image(
                             cmd,
                             image,
-                            depth_range(),
+                            depth_range(self.stencil),
                             vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         );
@@ -2244,7 +2284,7 @@ impl Backend for VulkanBackend {
                         self.barrier_image(
                             cmd,
                             image,
-                            depth_range(),
+                            depth_range(self.stencil),
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                             vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                         );
