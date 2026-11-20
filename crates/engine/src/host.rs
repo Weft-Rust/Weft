@@ -125,6 +125,7 @@ pub static HOST: Host = Host {
     gizmo,
     gizmo_text,
     reg_client_frame,
+    reg_client_after_move,
     reg_camera_frame,
     client_pose_bone: crate::app::api::client_pose_bone,
     client_bone_position: crate::app::api::client_bone_position,
@@ -152,6 +153,7 @@ pub static HOST: Host = Host {
     client_key_state: crate::app::api::client_pressed,
     keys_state: crate::input::keys_state,
     client_control: crate::app::api::client_set_player,
+    client_predict_transfer: crate::app::api::client_predict_transfer,
     client_op: crate::app::api::client_command,
     client_text: crate::app::api::client_text,
     client_sound_stream_open: crate::app::api::client_sound_stream_open,
@@ -2641,6 +2643,12 @@ unsafe extern "C" fn reg_client_frame(r: *mut abi::Registrar, cb: Callback) {
         let r = reg(r);
         r.game.client_frames.push((r.owner, cb));
     }
+}
+
+unsafe extern "C" fn reg_client_after_move(r: *mut abi::Registrar, cb: Callback) {
+    // SAFETY: Registration callbacks receive the live registrar for this mod.
+    let r = unsafe { reg(r) };
+    r.game.client_after_moves.push((r.owner, cb));
 }
 
 unsafe extern "C" fn reg_camera_frame(r: *mut abi::Registrar, cb: Callback) {

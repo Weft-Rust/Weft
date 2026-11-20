@@ -697,6 +697,9 @@ messages! {
         global WriteSign { window: u32, lines: Vec<String> },
         /// All earlier moves on this ordered connection belonged to the source world.
         global TransferAck { serial: u64 },
+        /// The client crossed ahead of the server on the move just sent and waits for a transfer
+        /// with this token: one that does not come is answered with `TransferDenied`.
+        world TransferExpected { token: u64 },
     }
 }
 

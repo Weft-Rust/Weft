@@ -46,6 +46,8 @@ struct TextSink {
 pub struct ClientView {
     pub client: *const Client,
     pub run: *mut std::ffi::c_void,
+    /// Writable only during a standalone movement callback, between physics and the network send.
+    pub(crate) standalone: *mut Client,
     pub(super) scene_dimension: Option<u32>,
     pub read_music: std::cell::Cell<bool>,
 }
@@ -55,6 +57,7 @@ impl ClientView {
         ClientView {
             client: client.map_or(std::ptr::null(), |c| c as *const Client),
             run: std::ptr::null_mut(),
+            standalone: std::ptr::null_mut(),
             scene_dimension: None,
             read_music: std::cell::Cell::new(false),
         }
@@ -63,6 +66,16 @@ impl ClientView {
     pub(crate) fn remote_scene<'a>(&self, cl: &'a Client) -> Option<&'a super::remote_scene::RemoteScene> {
         self.scene_dimension
             .and_then(|d| cl.surfaces.scenes.get(&d))
+    }
+
+    pub(super) fn movement(client: &mut Client) -> Self {
+        let ptr = std::ptr::from_mut(client);
+        Self { client: ptr.cast_const(), standalone: ptr, ..Self::new(None) }
+    }
+
+    pub(crate) fn invoke_frame(&mut self, owner: abi::ModId, callback: abi::Callback) {
+        let mut args = abi::ClientFrameArgs { client: self.raw() };
+        crate::host::invoke(owner, callback, &mut args);
     }
 
     /// For a binding run with `ctx`.

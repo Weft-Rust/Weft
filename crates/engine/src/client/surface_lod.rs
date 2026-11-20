@@ -53,6 +53,9 @@ impl SurfaceLods {
 
     pub(super) fn reset(&mut self) {
         self.retired.extend(self.views.drain(..).map(|v| v.gpu));
+        if let Some(old) = self.previous.take() {
+            self.retired.push(old.gpu);
+        }
     }
 
     pub(super) fn begin_frame(
@@ -222,6 +225,16 @@ impl SurfaceLods {
         Some(&view.gpu)
     }
 
+    pub(super) fn rollback(&mut self, primary: &mut Lod, primary_gpu: &mut LodGpu, generation: u64) {
+        if let Some(mut old) = self.previous.take() {
+            old.swap(primary, primary_gpu);
+            old.generation = generation;
+            // Back in use now: a prediction outlasts the frames an unused view is kept for.
+            old.last_frame = self.frame;
+            self.views.push(old);
+        }
+    }
+
     fn reserve_view(&mut self) {
         if self.views.len() >= super::surface_plan::MAX_PASSES * 2
             && let Some((index, _)) = self
@@ -378,6 +391,12 @@ impl Client {
         }
         for view in self.surfaces.lods.views.iter_mut().filter(|v| v.dim == dim) {
             view.lod.invalidate_columns(&changed);
+        }
+        if let Some(old) = &mut self.surfaces.lods.previous
+            && old.lod.dimension() == dim
+        {
+            // The parked solver still represents the source (possibly the same dimension).
+            old.lod.invalidate_columns(&changed);
         }
     }
 }

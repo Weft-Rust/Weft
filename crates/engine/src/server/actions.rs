@@ -267,6 +267,9 @@ impl Server {
                     r.entities.set_slot(entity, off, main);
                 }
             }
+            ToServer::TransferExpected { token } => {
+                self.players[pi].expected_transfer = Some((token, self.tick));
+            }
             ToServer::TransferAck { serial } => {
                 let p = &mut self.players[pi];
                 if p.pending_transfer == Some(serial) {

@@ -75,6 +75,11 @@ fn two_transfers_queued_in_one_tick_deliver_both_results() {
         placed: None,
     };
     assert!(!server.allowed(0, &use_block), "a click in the departing world must not act at the same coordinates in the destination");
+    // Every command at the world shown is refused until the client says it knows of the move,
+    // the wait for a crossing among them; what the player holds down is its own wherever it is.
+    assert!(!server.allowed(0, &ToServer::TransferExpected { token: 12 }));
+    assert!(server.allowed(0, &ToServer::Keys { down: Vec::new(), up: vec![0] }));
+    assert!(server.allowed(0, &ToServer::Chat(String::new())));
     let ack = std::iter::from_fn(|| client.recv())
         .find_map(|packet| match packet {
             ToClient::Transferred { serial, .. } => Some(serial),

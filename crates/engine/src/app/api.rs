@@ -254,6 +254,9 @@ pub unsafe extern "C" fn client_state(c: *mut abi::ClientCtx, out: *mut abi::Cli
             }
         }
         if let Some(cl) = client(c) {
+            if view(c).is_some_and(|v| !v.standalone.is_null()) {
+                s.frame = cl.surfaces.frame;
+            }
             s.flags |= cf::IN_WORLD;
             let p = &cl.player;
             let bit = |on: bool, f: u32| if on { f } else { 0 };
@@ -371,6 +374,19 @@ pub unsafe extern "C" fn client_set_player(c: *mut abi::ClientCtx, control: *con
             g.client.send(crate::net::ToServer::Select(ctl.selected));
         }
     }
+}
+
+pub unsafe extern "C" fn client_predict_transfer(c: *mut abi::ClientCtx, transfer: *const abi::EntityTransfer) -> u32 {
+    // SAFETY: The mod passes its live writable client context and a transfer borrowed for this call.
+    let Some(transfer) = (unsafe { transfer.as_ref() }) else { return 0 };
+    if let Some(r) = unsafe { run(c) } {
+        return r
+            .game
+            .as_mut()
+            .is_some_and(|g| g.client.predict_transfer(transfer)) as u32;
+    }
+    // SAFETY: only Client::update supplies a standalone pointer, from its unique borrow.
+    unsafe { view(c).and_then(|v| v.standalone.as_mut()) }.is_some_and(|cl| cl.predict_transfer(transfer)) as u32
 }
 
 pub unsafe extern "C" fn client_command(c: *mut abi::ClientCtx, op: u32, text: Str, num: f64) -> u64 {

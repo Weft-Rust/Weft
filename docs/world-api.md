@@ -8,7 +8,7 @@ Inside any callback you get a `World` (`w`). What it can do is grouped by what i
 |---|---|
 | [Blocks](details/world-blocks.md) | reading and changing blocks, `fill` with shapes |
 | [Entities](details/world-entities.md) | spawning, finding, walking, `entity_modify` |
-| [Entity transfer](details/entity-transfer.md) | destination pose and velocity, transfer results |
+| [Entity transfer](details/entity-transfer.md) | destination pose and velocity, transfer results, local prediction |
 | [Scene interest](details/scene-interest.md) | delivering a bounded region of a dimension to nearby clients |
 | [Where a surface leads](details/surface-link.md) | the one link of a surface to another place, and what it lets through |
 | [Attributes](details/attributes.md) | speed, reach, fall damage and the rest, modifiers that come with things |

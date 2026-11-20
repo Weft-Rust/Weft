@@ -1625,11 +1625,9 @@ impl Running {
     }
 
     /// Runs the mods' client hooks of one kind with a view that may drive the client.
-    fn client_frames(&mut self) {
-        for &(owner, cb) in &content().game.client_frames {
-            let mut v = self.frame_view();
-            let mut a = abi::ClientFrameArgs { client: v.raw() };
-            crate::host::invoke(owner, cb, &mut a);
+    fn client_frames(&mut self, hooks: &[(abi::ModId, abi::Callback)]) {
+        for &(owner, cb) in hooks {
+            self.frame_view().invoke_frame(owner, cb);
         }
     }
 
@@ -2160,6 +2158,10 @@ fn frame(r: &mut Running, opts: &Options, now: Instant) -> bool {
     soft_keyboard(r);
     r.finish_world_open();
     update_game(r, dt, now);
+    r.client_frames(&content().game.client_after_moves);
+    if let Some(game) = &mut r.game {
+        game.client.send_move(dt);
+    }
     r.entity_ticks(dt as f32);
     r.client_packets();
     if let Some(g) = &mut r.game {
@@ -2257,7 +2259,7 @@ fn start_frame(r: &mut Running, opts: &Options, dt: f64) {
     r.release_mod_keys();
     r.mod_gizmos.clear();
     r.mod_screen_text.clear();
-    r.client_frames();
+    r.client_frames(&content().game.client_frames);
 }
 
 /// Keys the top screen wants first (chat: completion, history; controls: the key to bind).
@@ -2441,10 +2443,11 @@ fn update_game(r: &mut Running, dt: f64, frame_start: Instant) {
         g.client.render.occlusion.on = crate::settings::occlusion_culling();
         let t = Instant::now();
         if world_input && g.client.joined {
-            g.client.update(&mut *r.gpu, &r.textures, &mut r.input, dt);
+            g.client
+                .update_before_send(&mut *r.gpu, &r.textures, &mut r.input, dt);
         } else {
             g.client
-                .update(&mut *r.gpu, &r.textures, &mut Input::default(), dt);
+                .update_before_send(&mut *r.gpu, &r.textures, &mut Input::default(), dt);
         }
         r.prof[0] = t.elapsed().as_secs_f32() * 1000.0;
         r.prof[1] = Instant::now().duration_since(frame_start).as_secs_f32() * 1000.0;

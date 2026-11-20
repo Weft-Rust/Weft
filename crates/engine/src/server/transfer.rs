@@ -103,8 +103,14 @@ impl Server {
         p.last_place = (None, pos);
         p.teleported = Some(pos);
         if let Some((m, token)) = transfer {
+            if p.expected_transfer
+                .is_some_and(|(expected, _)| expected == token)
+            {
+                p.expected_transfer = None;
+            }
             p.transfer_serial = p.transfer_serial.wrapping_add(1);
             p.pending_transfer = Some(p.transfer_serial);
+            p.transfer_told = self.tick;
             p.conn.send(ToClient::Transferred {
                 serial: p.transfer_serial,
                 token,
@@ -132,6 +138,31 @@ impl Server {
         if to == c.void_dim && from != to {
             p.conn
                 .send(ToClient::Show(crate::net::Shown::chat(void_note(c))));
+        }
+    }
+
+    /// A client that crossed ahead waits for its transfer. The mod that would make it works in
+    /// the tick after the move; when none has come by then, nothing took the crossing for one (the
+    /// way was closed meanwhile, the move was not taken), and the client is told to go back.
+    pub(super) fn answer_expected_transfers(&mut self) {
+        const TICKS: u64 = 3;
+        /// How long a client may leave a transfer unanswered. Until it answers nothing it does
+        /// is taken, so one that never will is in the world to no purpose.
+        const UNANSWERED: u64 = 200;
+        let now = self.tick;
+        for p in &mut self.players {
+            if p.pending_transfer.is_some() && now.wrapping_sub(p.transfer_told) >= UNANSWERED && !p.conn.is_closed() {
+                p.conn
+                    .send(ToClient::Disconnect("no answer to a transfer between places".into()));
+                p.conn.close();
+                continue;
+            }
+            if let Some((token, since)) = p.expected_transfer
+                && now.wrapping_sub(since) >= TICKS
+            {
+                p.expected_transfer = None;
+                p.conn.send(ToClient::TransferDenied { token });
+            }
         }
     }
 

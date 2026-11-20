@@ -502,7 +502,9 @@ mod tests {
             assert_eq!(tag.scope(), scope, "{tag:?}");
         }
         // Decided by reading what the server does with them (`Server::allowed`).
-        for (tag, scope) in [(ServerTag::Keys, Scope::Global)] {
+        for (tag, scope) in
+            [(ServerTag::Keys, Scope::Global), (ServerTag::TransferExpected, Scope::World), (ServerTag::TransferAck, Scope::Global)]
+        {
             assert_eq!(tag.scope(), scope, "{tag:?}");
         }
         assert_eq!(ToServer::Interact(3).scope(), Scope::World);

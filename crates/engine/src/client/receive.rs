@@ -11,11 +11,17 @@ impl Client {
         while let Some(msg) = self.conn.recv() {
             self.receive_message(msg, &mut fwd);
         }
-        for scene in self.surfaces.scenes.values_mut() {
-            scene.take_terrain();
+        self.expire_prediction(&mut fwd);
+        let paused_source = self.prediction_source();
+        for (&dim, scene) in &mut self.surfaces.scenes {
+            if Some(dim) != paused_source {
+                scene.take_terrain();
+            }
         }
         self.flush_terrain(&mut fwd);
-        self.take_terrain();
+        if !self.foreign_prediction() {
+            self.take_terrain();
+        }
         if self.conn.is_closed() && self.disconnected.is_none() {
             self.disconnected = Some("connection lost".into());
         }
@@ -58,7 +64,6 @@ impl Client {
             self.here.terrain_view = (center, self.view_radius);
             fwd.push(terrain::In::Focus { center, radius: self.view_radius });
             fwd.push(terrain::In::Areas { centers: centers(self.here.world.dim), radius });
-
             for (&id, scene) in &self.surfaces.scenes {
                 scene.observe(centers(id), radius);
             }
@@ -132,6 +137,8 @@ impl Client {
             }
             ToClient::Saved { dim, cubes } if dim == self.here.world.dim => fwd.push(terrain::In::Saved(cubes)),
             ToClient::Edits { dim, specs, all } if dim == self.here.world.dim => {
+                // During a prediction the worker here is the destination's: it takes them, or
+                // cubes it makes after a rollback would never have had them.
                 let edits = self.here.world.set_area_edits(all, specs);
                 fwd.push(terrain::In::Edits { edits, all });
             }

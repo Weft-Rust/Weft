@@ -90,6 +90,16 @@ pub fn mod_id() -> &'static str {
     MOD_ID.get().copied().unwrap_or("?")
 }
 
+/// Derive the same prediction token on the server and client from the calling
+/// mod's name and a per-player sequence. Zero is reserved for unpredicted transfers.
+pub fn transfer_token(sequence: u64) -> u64 {
+    let mut token = abi::fnv(mod_id().as_bytes());
+    for b in sequence.to_le_bytes() {
+        token = (token ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    token.max(1)
+}
+
 fn mod_handle() -> ModId {
     ModId(ME.load(Ordering::Relaxed))
 }

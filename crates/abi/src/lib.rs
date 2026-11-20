@@ -4664,6 +4664,7 @@ pub struct Host {
     // ------------------------------------------------ client side and mod channels
     /// `ClientFrameArgs`, every frame on the client before input is handled; may drive the client.
     pub reg_client_frame: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
+    pub reg_client_after_move: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
     pub reg_camera_frame: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
     /// Moves a bone of what `entity` is or has on, for the next frame: radians about x, y, z, pixels, scale.
     pub client_pose_bone:
@@ -4724,6 +4725,7 @@ pub struct Host {
     pub keys_state: unsafe extern "C" fn(keys: *const KeysCtx, action: Str, out: *mut KeyState),
     /// Client frame hooks only: moves/turns the local player directly.
     pub client_control: unsafe extern "C" fn(client: *mut ClientCtx, control: *const PlayerControl),
+    pub client_predict_transfer: unsafe extern "C" fn(client: *mut ClientCtx, transfer: *const EntityTransfer) -> u32,
     /// Client frame hooks only: see `client_op`.
     pub client_op: unsafe extern "C" fn(client: *mut ClientCtx, op: u32, text: Str, num: f64) -> u64,
     /// Texts the client knows, see `client_text`. Valid until the next call.

@@ -324,6 +324,14 @@ impl Client {
         unsafe { (host().client_control)(self.raw, c) }
     }
 
+    /// Cross in this frame, anticipating a matching authoritative transfer. Velocity is blocks per second.
+    /// Returns false when the destination is not loaded for local physics, or another crossing is
+    /// pending: then the player is put back where this step began, to cross on a later frame.
+    pub fn predict_transfer(&self, transfer: &abi::EntityTransfer) -> bool {
+        // SAFETY: The callback owns a live client context; the descriptor outlives this call.
+        unsafe { (host().client_predict_transfer)(self.raw, transfer) != 0 }
+    }
+
     /// Turns the local player, in degrees like the F3 screen.
     pub fn set_look(&self, yaw_deg: f32, pitch_deg: f32) {
         self.control(&abi::PlayerControl {
@@ -736,6 +744,13 @@ impl Registry {
     pub fn client_frame(&mut self, f: impl Fn(&Client) + Send + Sync + 'static) {
         let cb = callback(move |a: &mut abi::ClientFrameArgs| f(&Client::from_raw(a.client)));
         unsafe { (host().reg_client_frame)(self.raw, cb) }
+    }
+
+    /// After local movement and before the frame is drawn, including the frame in which a crossing occurs.
+    pub fn client_after_move(&mut self, f: impl Fn(&Client) + Send + Sync + 'static) {
+        let cb = callback(move |a: &mut abi::ClientFrameArgs| f(&Client::from_raw(a.client)));
+        // SAFETY: Registration installs the owned callback in the current mod's registrar.
+        unsafe { (host().reg_client_after_move)(self.raw, cb) }
     }
 
     /// Every frame on the client for each entity of `kind`, the local player too: its effects

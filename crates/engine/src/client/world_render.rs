@@ -420,6 +420,12 @@ impl TerrainView {
         self.occlusion.capture_buffer(gpu, size)
     }
 
+    /// Depth from before a camera cut cannot occlude either cubes or LOD tiles.
+    pub(super) fn forget_depth(&mut self) {
+        self.occlusion.now = None;
+        self.occlusion.last = None;
+    }
+
     /// Frees its buffers. The distant terrain is the renderer's to take back
     /// (`WorldRenderer::release_view`).
     fn destroy(&mut self, gpu: &mut dyn Backend) {

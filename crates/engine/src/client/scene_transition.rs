@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 #[must_use = "the activated scene must be committed or rolled back"]
 pub(super) struct SceneTransition {
     pub(super) source: u32,
+    destination: u32,
 }
 
 impl SceneTransition {
@@ -15,7 +16,20 @@ impl SceneTransition {
         let source = client.here.world.dim;
         client.promote_surface_lod(destination, position, yaw, pitch);
         client.exchange_scene(destination, false);
-        Self { source }
+        Self { source, destination }
+    }
+
+    pub(super) fn rollback(self, client: &mut Client) {
+        client.exchange_scene(self.source, true);
+        let generation = client
+            .surfaces
+            .scenes
+            .get(&self.destination)
+            .map_or(0, |s| s.generation);
+        client
+            .surfaces
+            .lods
+            .rollback(&mut client.lod, &mut client.view.terrain.lod, generation);
     }
 
     pub(super) fn commit(self, client: &mut Client, fwd: &mut Vec<terrain::In>) {

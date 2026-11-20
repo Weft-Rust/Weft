@@ -152,6 +152,9 @@ pub struct Player {
     sent: FxHashSet<IVec3>,
     /// Cubes told about in `ToClient::Saved`, and the ones of them still to send, nearest last.
     announced: FxHashSet<IVec3>,
+    /// A transfer the client went ahead with (its token) and the tick it said so: answered by
+    /// the transfer, or refused when none came (`Server::answer_expected_transfers`).
+    expected_transfer: Option<(u64, u64)>,
     to_send_far: Vec<IVec3>,
     /// The entities its client has, each with the dimension it was told in: the player's own or
     /// one it sees through a surface. Ids are the server's, one count for all dimensions.
@@ -199,6 +202,8 @@ pub struct Player {
     teleported: Option<DVec3>,
     /// Ignore movement from the old world until the ordered transfer acknowledgement.
     pending_transfer: Option<u64>,
+    /// The tick the transfer still waited on was told to the client.
+    transfer_told: u64,
     transfer_serial: u64,
     /// Gizmo groups the client shows.
     gizmos: Vec<String>,
@@ -604,6 +609,7 @@ impl Server {
                 entity: 0,
                 sent: FxHashSet::default(),
                 announced: FxHashSet::default(),
+                expected_transfer: None,
                 to_send_far: Vec::new(),
                 known: FxHashMap::default(),
                 known_blocks: FxHashMap::default(),
@@ -629,6 +635,7 @@ impl Server {
                 vis: None,
                 teleported: None,
                 pending_transfer: None,
+                transfer_told: 0,
                 transfer_serial: 0,
                 gizmos: Vec::new(),
                 view_radius: self.cfg.view_radius,
@@ -733,6 +740,7 @@ impl Server {
         }
 
         self.dim_events(c);
+        self.answer_expected_transfers();
         for pi in 0..self.players.len() {
             let Server { players, dims, .. } = self;
             let p = &mut players[pi];

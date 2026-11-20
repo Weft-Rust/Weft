@@ -146,9 +146,17 @@ impl WorldRenderer {
         gpu: &mut dyn Backend,
         textures: &GameTextures,
         scenes: &mut FxHashMap<u32, crate::client::remote_scene::RemoteScene>,
+        paused_source: Option<u32>,
     ) {
         let mut previous = std::mem::take(&mut self.remote_meshes);
         for (&dim, scene) in scenes {
+            if paused_source == Some(dim) {
+                // A speculative handoff owns this exact snapshot until the server replies.
+                if let Some(cache) = previous.remove(&dim) {
+                    self.remote_meshes.insert(dim, cache);
+                }
+                continue;
+            }
             let mut cache = previous.remove(&dim).unwrap_or_default();
             if cache.generation != scene.generation {
                 for (_, mesh) in cache.meshes.drain() {

@@ -86,4 +86,39 @@ fn transfer_applies_motion_once_and_discards_source_moves_until_the_matching_ack
     movement(&mut client, pos + DVec3::X);
     server.tick();
     assert_eq!(server.dims[dest as usize].entity(id).unwrap().pos, pos + DVec3::X);
+
+    // A client that crossed ahead says which transfer it waits for. One that comes answers it.
+    let denied = |client: &mut ClientConn| {
+        std::iter::from_fn(|| client.recv()).find_map(|msg| match msg {
+            ToClient::TransferDenied { token } => Some(token),
+            _ => None,
+        })
+    };
+    client.send(ToServer::TransferExpected { token: 11 });
+    let back = EntityTransfer { dimension: from, token: 11, ..transfer };
+    server.dims[dest as usize]
+        .entity_region(id)
+        .unwrap()
+        .events
+        .push(DimEvent::Transfer { from: dest, origin: pos + DVec3::X, id, transfer: back });
+    for _ in 0..5 {
+        server.tick();
+    }
+    assert_eq!(denied(&mut client), None, "the transfer came");
+    // A wait sent before the client knew of that transfer was for a crossing in the world left:
+    // the transfer itself ends it there, and it is not answered.
+    client.send(ToServer::TransferExpected { token: 12 });
+    for _ in 0..5 {
+        server.tick();
+    }
+    assert_eq!(denied(&mut client), None, "a wait from the world left was answered");
+    client.send(ToServer::TransferAck { serial: serial.wrapping_add(1) });
+    // One that does not come is refused within a few ticks, not left to run out on the client.
+    client.send(ToServer::TransferExpected { token: 12 });
+    server.tick();
+    assert_eq!(denied(&mut client), None, "the mod that makes it has a tick to do so");
+    for _ in 0..3 {
+        server.tick();
+    }
+    assert_eq!(denied(&mut client), Some(12));
 }

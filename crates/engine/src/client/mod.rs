@@ -682,6 +682,7 @@ pub struct Client {
     /// The dimension the player is in: what goes when another takes its place.
     pub here: ClientDim,
     pub(crate) surfaces: surfaces::Surfaces,
+    prediction: Option<Box<transfer::Pending>>,
     last_transfer_serial: Option<u64>,
     pub(crate) local_music: crate::audio::LocalMusic,
     pub render: WorldRenderer,
@@ -1055,6 +1056,7 @@ impl Client {
                 sections: Default::default(),
                 views: FxHashMap::default(),
             },
+            prediction: None,
             last_transfer_serial: None,
             local_music: crate::audio::LocalMusic::default(),
             render,
@@ -1294,6 +1296,14 @@ impl Client {
     }
 
     pub fn update(&mut self, gpu: &mut dyn Backend, textures: &GameTextures, input: &mut Input, dt: f64) {
+        self.update_before_send(gpu, textures, input, dt);
+        for &(owner, callback) in &content().game.client_after_moves {
+            modui::ClientView::movement(self).invoke_frame(owner, callback);
+        }
+        self.send_move(dt);
+    }
+
+    pub(crate) fn update_before_send(&mut self, gpu: &mut dyn Backend, textures: &GameTextures, input: &mut Input, dt: f64) {
         self.surfaces.frame = self.surfaces.frame.wrapping_add(1);
         // The server ended the sprint (no food, say): a toggle or a double tap has to be pressed again.
         if std::mem::take(&mut self.sprint_stopped) {
@@ -1338,7 +1348,9 @@ impl Client {
         (self.me.pos, self.me.target) = (pos, pos);
         self.update_camera(input, dt as f32);
         let look = self.aim(input);
-        self.act(input, dt, look);
+        if self.prediction.is_none() {
+            self.act(input, dt, look);
+        }
         self.animate_entities(dt);
         if moved_for != 0.0 {
             self.motion_effects(moved_for);
@@ -1356,10 +1368,10 @@ impl Client {
             .map(|s| if s.is_empty() { 0 } else { s.item | (s.count.min(255) << 24) })
             .collect();
 
-        self.send_move(dt);
         self.upload_meshes(gpu, textures);
+        let paused_source = self.prediction_source();
         self.render
-            .upload_remote_terrain(gpu, textures, &mut self.surfaces.scenes);
+            .upload_remote_terrain(gpu, textures, &mut self.surfaces.scenes, paused_source);
     }
 
     fn take_messages(&mut self, dt: f64) {
@@ -2141,6 +2153,9 @@ impl Client {
     }
 
     pub(crate) fn send_move(&mut self, dt: f64) {
+        if self.prediction.is_some() {
+            return;
+        }
         self.tick_accum += dt;
         if self.tick_accum >= STEP {
             // Keeps the fraction, so moves go out 20 times a second at any frame rate.
@@ -2294,7 +2309,7 @@ impl Client {
         {
             self.render.upload_tints(gpu, col, &tints);
         }
-        if self.has_world() && self.here.terrain_view != (center, self.view_radius) {
+        if self.has_world() && self.prediction.is_none() && self.here.terrain_view != (center, self.view_radius) {
             self.here.terrain_view = (center, self.view_radius);
             let _ = self
                 .here
