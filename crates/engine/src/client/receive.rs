@@ -572,32 +572,30 @@ impl Client {
     fn take_terrain(&mut self) {
         let start = Instant::now();
         while start.elapsed() < self.budget {
-            let batch = match self.here.terrain_left.take() {
+            let batch = match self.here.terrain.left.take() {
                 Some(b) => b,
                 None => match self.here.terrain.rx.try_recv() {
                     Ok(b) => b,
                     Err(_) => break,
                 },
             };
-            if batch.resets != self.here.terrain_resets {
+            if batch.resets != self.here.terrain.resets {
                 continue;
             }
-            let (resets, whole) = (batch.resets, batch.whole);
-            let mut landings = batch.landings;
-            self.here.world.begin_batch(whole);
-            let mut items = batch.out.into_iter();
-            while let Some(o) = items.next() {
-                self.here.world.apply_update(o);
-                if !whole && start.elapsed() >= self.budget {
-                    let out: Vec<terrain::Out> = items.collect();
-                    if !out.is_empty() {
-                        self.here.terrain_left = Some(terrain::Batch { resets, whole, out, landings: std::mem::take(&mut landings) });
-                    }
+            let mut batch = batch;
+            self.here.world.begin_batch(batch.whole);
+            while let Some(update) = batch.out.pop_front() {
+                self.here.world.apply_update(update);
+                if !batch.whole && start.elapsed() >= self.budget {
                     break;
                 }
             }
             self.here.world.end_batch();
-            for frame in landings {
+            if !batch.out.is_empty() {
+                self.here.terrain.left = Some(batch);
+                break;
+            }
+            for frame in batch.landings {
                 if let Some(landing) = self.here.landings.get_mut(&frame) {
                     landing.ready = true;
                 }

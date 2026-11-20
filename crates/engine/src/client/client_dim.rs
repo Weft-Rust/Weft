@@ -27,11 +27,7 @@ pub struct ClientDim {
     pub(super) weather_override: Option<u16>,
     /// Makes the world in view from the seed (`terrain`); the server's cubes go through it.
     pub terrain: terrain::TerrainHandle,
-    /// Resets sent to the terrain thread: batches of an older one are dropped.
-    pub(super) terrain_resets: u64,
     pub(super) terrain_view: (IVec3, i32),
-    /// The rest of a batch from the terrain thread cut at the frame's budget.
-    pub(super) terrain_left: Option<terrain::Batch>,
     /// Finished meshes not uploaded yet (the frame's budget ran out).
     pub(super) meshes: std::collections::VecDeque<world::MeshResult>,
     pub(super) lightning: lightning::LightningEffects,
@@ -52,9 +48,7 @@ impl ClientDim {
             visual_clock: visual_clock::VisualClock::default(),
             weather_override: None,
             terrain,
-            terrain_resets: 0,
             terrain_view: (IVec3::MAX, 0),
-            terrain_left: None,
             meshes: std::collections::VecDeque::new(),
             lightning: lightning::LightningEffects::default(),
         }
@@ -69,7 +63,7 @@ impl ClientDim {
         self.weather_override = None;
         self.lightning.clear();
         self.world.dim = dim;
-        self.terrain_resets += 1;
+        self.terrain.resets += 1;
         self.terrain_view = (IVec3::MAX, 0);
         fwd.push(terrain::In::Reset { dim, seed });
     }
@@ -88,10 +82,7 @@ impl ClientDim {
             weather_override: _,
             lightning: _,
             terrain: _,
-            terrain_resets: _,
             terrain_view: _,
-            // Batches of the old terrain are dropped when taken, by `terrain_resets`.
-            terrain_left: _,
             // The next upload takes off the GPU what the entities gone had there.
             drawn_frames: _,
             // The server's next clock sets these.

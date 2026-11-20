@@ -36,8 +36,10 @@ impl View {
 
     #[inline]
     pub fn column(&self, p: IVec3) -> bool {
-        let d = p - self.center;
-        d.x * d.x + d.z * d.z <= self.radius * self.radius
+        let dx = i64::from(p.x) - i64::from(self.center.x);
+        let dz = i64::from(p.z) - i64::from(self.center.z);
+        let radius = i64::from(self.radius);
+        dx.abs() <= radius && dz.abs() <= radius && dx * dx + dz * dz <= radius * radius
     }
 
     #[inline]

@@ -2393,7 +2393,7 @@ impl Client {
                 .here
                 .terrain
                 .tx
-                .send(terrain::In::View { center, radius: self.view_radius });
+                .send(terrain::In::Focus { center, radius: self.view_radius });
         }
         self.update_glow(crate::content::content());
         // Start the terrain jobs before updating the visibility data on the render thread.
