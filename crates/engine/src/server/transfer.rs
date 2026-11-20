@@ -75,15 +75,30 @@ impl Server {
         if p.dim != to {
             p.dim = to;
             p.glow_sent = false;
-            p.sent.clear();
+            if transfer.is_some() {
+                // The client has both dimensions and shows the other one from here on: it keeps
+                // the cubes of both and what it was told is in them, and so does this. Which
+                // area is the player's own changes, and the next sync tells what that changes.
+                let incoming = p.remote_sent.remove(&to).unwrap_or_default();
+                p.remote_sent
+                    .insert(from, std::mem::replace(&mut p.sent, incoming));
+            } else {
+                // The client drops everything for a teleport to another dimension.
+                p.sent.clear();
+                p.remote_sent.clear();
+                p.known.clear();
+                p.known_blocks.clear();
+                p.sent_cracks.clear();
+            }
+            p.scene_centers.clear();
             p.announced.clear();
             p.to_send_far.clear();
             p.gen_done = None;
             p.unsent.clear();
             p.sync_range = None;
+            p.surface_views.clear();
+            p.surface_terrain.reset();
             p.vis = None;
-            p.known.clear();
-            p.known_blocks.clear();
         }
         p.last_place = (None, pos);
         p.teleported = Some(pos);

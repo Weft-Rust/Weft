@@ -1,0 +1,9 @@
+//! What the client keeps for the surfaces it shows: the scenes behind them, their views, what is
+//! aimed at through them and the light they carry.
+
+use super::*;
+
+pub(crate) struct Surfaces {
+    pub(super) scenes: FxHashMap<u32, remote_scene::RemoteScene>,
+    pub(super) views: FxHashMap<u64, weft_abi::SurfaceView>,
+}

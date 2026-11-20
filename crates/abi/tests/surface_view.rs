@@ -1,4 +1,4 @@
-use weft_abi::{SurfaceOutput, SurfaceView, ViewPose, data::bytes_of};
+use weft_abi::{SceneInterest, SurfaceOutput, SurfaceView, ViewPose, data::bytes_of};
 
 #[test]
 fn tilted_geometry_has_no_dependency_on_a_scene_subscription() {
@@ -9,6 +9,26 @@ fn tilted_geometry_has_no_dependency_on_a_scene_subscription() {
     for invalid in [SurfaceView::default(), SurfaceView { half_up: view.half_right, ..view }, SurfaceView { center: [f64::NAN; 3], ..view }]
     {
         assert_eq!(SurfaceView::from_bytes(&bytes_of(&invalid)), None);
+    }
+}
+
+#[test]
+fn subscription_can_request_a_different_target_than_the_output() {
+    let interest = SceneInterest { target: [-90000., 60., 60.], dimension: weft_abi::fnv(b"example:moon"), ..Default::default() };
+    assert_eq!(interest.reach, SceneInterest::REACH, "an interest that does not say opens from the default distance");
+    assert_eq!(SceneInterest::from_bytes(&bytes_of(&interest)), Some(interest));
+    let near = SceneInterest { reach: 12., ..interest };
+    assert_eq!(SceneInterest::from_bytes(&bytes_of(&near)), Some(near));
+    let local = SurfaceOutput { dimension: weft_abi::fnv(b"example:earth"), ..Default::default() };
+    assert!(local.valid());
+    for invalid in [
+        SceneInterest::default(),
+        SceneInterest { target: [f64::NAN; 3], ..interest },
+        SceneInterest { reach: 0., ..interest },
+        SceneInterest { reach: -4., ..interest },
+        SceneInterest { reach: f64::INFINITY, ..interest },
+    ] {
+        assert_eq!(SceneInterest::from_bytes(&bytes_of(&invalid)), None);
     }
 }
 

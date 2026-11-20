@@ -1,19 +1,8 @@
 //! What the server said and what the terrain thread finished, taken once a frame.
 
+use super::dim_stream::{Beside, Timeline};
 use super::*;
 use crate::net::codec::Wire;
-
-fn entity_rotation(rotation: Option<[f32; 4]>) -> glam::DQuat {
-    rotation.map_or(glam::DQuat::IDENTITY, |q| glam::Quat::from_array(q).as_dquat().normalize())
-}
-
-pub(super) struct Landing {
-    destination: u64,
-    cubes: Vec<IVec3>,
-    ready: bool,
-    despawned: bool,
-    started: Instant,
-}
 
 impl Client {
     pub(super) fn receive(&mut self) {
@@ -21,6 +10,9 @@ impl Client {
         let mut fwd = Vec::new();
         while let Some(msg) = self.conn.recv() {
             self.receive_message(msg, &mut fwd);
+        }
+        for scene in self.surfaces.scenes.values_mut() {
+            scene.take_terrain();
         }
         if !fwd.is_empty() {
             let _ = self.here.terrain.tx.send(terrain::In::Many(fwd));
@@ -34,8 +26,50 @@ impl Client {
         }
     }
 
-    fn receive_message(&mut self, msg: ToClient, fwd: &mut Vec<terrain::In>) {
+    pub(super) fn receive_message(&mut self, msg: ToClient, fwd: &mut Vec<terrain::In>) {
         let Some(msg) = self.transfer_message(msg, fwd) else { return };
+        if let ToClient::SurfaceTerrain { views, radius } = msg {
+            let radius = radius.min(self.view_radius.clamp(0, 64) as u32) as i32;
+            let centers = |dim| {
+                views
+                    .iter()
+                    .take(crate::net::MAX_SCENE_VIEWS)
+                    .filter_map(move |&(id, center)| {
+                        (id == dim
+                            && center
+                                .to_array()
+                                .iter()
+                                .all(|v| v.unsigned_abs() < (i32::MAX / 16 - 128) as u32))
+                        .then_some(center)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // A confirmed transfer may replay this message before the next camera update.
+            // Install its new primary footprint while the previous observers still own their cubes.
+            let center = crate::world::cube_of(self.player.pos.floor().as_ivec3());
+            self.here.terrain_view = (center, self.view_radius);
+            fwd.push(terrain::In::Focus { center, radius: self.view_radius });
+            fwd.push(terrain::In::Areas { centers: centers(self.here.world.dim), radius });
+
+            for (&id, scene) in &self.surfaces.scenes {
+                scene.observe(centers(id), radius);
+            }
+            return;
+        }
+        let Some(msg) = self.take_own(msg) else { return };
+        let at = self.timeline();
+        let Some(msg) = remote_scene::route(
+            &mut self.surfaces.scenes,
+            self.here.world.dim,
+            msg,
+            self.seed,
+            &self.here.terrain,
+            &mut self.entity_render.changed_items,
+            &at,
+        ) else {
+            return;
+        };
+        let Some(msg) = self.tell_here(msg, &at, fwd) else { return };
         match msg {
             ToClient::BodyGrab(body) => {
                 self.grabbed_body = body;
@@ -73,47 +107,26 @@ impl Client {
                 self.tick_accum = 0.0;
                 self.joined = true;
             }
-            ToClient::Cube { dim, frame, pos, cube, edit } if dim == self.here.world.dim => {
-                if frame == 0 {
-                    fwd.push(terrain::In::Cube { pos, cube, edit });
-                } else if let Some(space) = self.space_mut(frame) {
-                    space.apply_update(terrain::Out::Cube { pos, cube, around: Default::default() });
-                }
+            // Of a body, `tell_here` took them.
+            ToClient::Cube { dim, frame: 0, pos, cube, edit } if dim == self.here.world.dim => {
+                fwd.push(terrain::In::Cube { pos, cube, edit });
             }
             ToClient::Unload { dim, pos } if dim == self.here.world.dim => {
                 self.wires.cube_gone(0, pos);
                 fwd.push(terrain::In::Unload(pos));
             }
-            ToClient::Blocks { dim, frame, changes, extras } if dim == self.here.world.dim => {
-                if frame == 0 {
-                    fwd.push(terrain::In::Blocks(changes, extras));
-                } else if let Some(space) = self.space_mut(frame) {
-                    space.apply_update(terrain::Out::Blocks(changes, extras));
-                }
-            }
-            ToClient::SpaceLanded { dim, frame, destination, cubes } if dim == self.here.world.dim => {
-                if self.space(frame).is_some() && !self.here.landings.contains_key(&frame) {
-                    let ready = destination != 0 || cubes.is_empty();
-                    self.here
-                        .landings
-                        .insert(frame, Landing { destination, cubes, ready, despawned: false, started: Instant::now() });
-                    if !ready {
-                        fwd.push(terrain::In::SpaceLanded(frame));
-                    }
-                }
+            ToClient::Blocks { dim, frame: 0, changes, extras } if dim == self.here.world.dim => {
+                fwd.push(terrain::In::Blocks(changes, extras));
             }
             ToClient::Saved { dim, cubes } if dim == self.here.world.dim => fwd.push(terrain::In::Saved(cubes)),
             ToClient::Edits { dim, specs, all } if dim == self.here.world.dim => {
-                let c = content();
-                let edits = specs
-                    .iter()
-                    .filter_map(|s| crate::server::area::AreaFill::parse(c, s))
-                    .collect::<Vec<_>>();
+                let edits = self.here.world.set_area_edits(all, specs);
                 self.lod.set_edits(dim, all, &edits);
                 fwd.push(terrain::In::Edits { edits, all });
             }
             ToClient::Signals { dim, frame, changes } if dim == self.here.world.dim => self.wires.power_changed(frame, &changes),
             ToClient::BodyGlow { dim, cells } if dim == self.here.world.dim => self.here.world.body_glow_changed(cells),
+            // Of a dimension seen through a surface, `route` took the rest.
             ToClient::Clock { dim, time, ticks, weather, rate } => {
                 let rate = rate.max(1) as f64;
                 if dim == self.here.world.dim {
@@ -128,99 +141,11 @@ impl Client {
                 self.tick_rate = rate;
             }
             ToClient::Teleport { dim, pos, frame } => self.teleported(dim, pos, frame, fwd),
-            ToClient::Spawn(list) => self.spawn_entities(list),
-            ToClient::Moves { tick, moves } => self.receive_moves(tick, moves),
-            ToClient::BodyLight { frame, lights } => {
-                if let Some(e) = self.here.entities.get_mut(&frame) {
-                    e.world_light = lights.into_iter().collect();
-                }
-            }
-            ToClient::BodyAir { frame, boxes } => {
-                if let Some(e) = self.here.entities.get_mut(&frame) {
-                    e.dry_boxes = boxes;
-                }
-            }
             ToClient::Swing { used_item, off_hand } => {
                 self.swing_arm();
                 self.hand_swing_off = off_hand;
                 if used_item && !off_hand && !self.held().is_empty() {
                     self.hand_height = 0.0;
-                }
-            }
-            ToClient::Taken(list) => {
-                for (item, by) in list {
-                    if let Some(e) = self.here.entities.get_mut(&item) {
-                        e.pulled = Some((e.pos, by, 0.0));
-                    }
-                }
-            }
-            ToClient::BlockViews { dim, changed, removed } if dim == self.here.world.dim => {
-                for id in removed {
-                    self.here.showing_blocks.remove(&id);
-                    self.environment.remote.remove(&id);
-                    self.here
-                        .entity_components
-                        .retain(|(owner, _), _| *owner != id);
-                }
-                for view in changed {
-                    self.here
-                        .showing_blocks
-                        .entry(view.id)
-                        .and_modify(|block| block.view = view)
-                        .or_insert_with(|| super::ClientBlock { view, shown: Vec::new(), animation_target: 0.0, animation_pose: None });
-                }
-            }
-            ToClient::Despawn(ids) => {
-                if self
-                    .grabbed_body
-                    .is_some_and(|body| ids.iter().any(|(id, _)| *id == body))
-                {
-                    self.grabbed_body = None;
-                    self.grab_turn = glam::Vec2::ZERO;
-                }
-                let arriving = self.arriving_tick();
-                self.here
-                    .entity_components
-                    .retain(|(e, _), _| !ids.iter().any(|g| g.0 == *e));
-                for &(id, killed) in &ids {
-                    self.environment.remote.remove(&id);
-                    self.environment.static_entities.remove(&id);
-                    if let Some(landing) = self.here.landings.get_mut(&id) {
-                        landing.despawned = true;
-                        continue;
-                    }
-                    // What is stuck in one that died goes down with it.
-                    let host = self
-                        .here
-                        .entities
-                        .get(&id)
-                        .and_then(|e| e.stuck)
-                        .map(|s| s.host);
-                    let host_dies = host.is_some_and(|h| {
-                        ids.contains(&(h, true))
-                            || self
-                                .here
-                                .entities
-                                .get(&h)
-                                .is_some_and(|h| h.dying.is_some())
-                            || (h == self.player_id && self.me.dying.is_some())
-                    });
-                    // Killed mobs stay a moment for the death animation, taken items until
-                    // they reach the taker.
-                    match self.here.entities.get_mut(&id) {
-                        Some(e) if e.pulled.is_some() => {}
-                        Some(e) if host_dies => {
-                            if let Some(s) = &mut e.stuck {
-                                s.leaving = true;
-                            }
-                        }
-                        Some(e) if (killed || e.health <= 0.0) && e.item.is_empty() && e.dying.is_none() => {
-                            (e.dying, e.died_at) = (Some(0.0), arriving);
-                        }
-                        _ => {
-                            self.here.entities.remove(&id);
-                        }
-                    }
                 }
             }
             ToClient::Players(entries) => {
@@ -237,7 +162,7 @@ impl Client {
             }
             ToClient::Components(list) => {
                 for (k, v) in list {
-                    self.engine_field(self.player_id, k, &v);
+                    self.engine_field(k, &v);
                     self.components.insert(k, v);
                 }
             }
@@ -290,20 +215,8 @@ impl Client {
                 self.using = ticks.map(|(t, _)| (0.0, t as f32));
                 self.using_off = ticks.is_some_and(|(_, off)| off);
             }
-
-            ToClient::EntitySwing { id, off } => {
-                let arriving = self.arriving_tick();
-                if let Some(e) = self.here.entities.get_mut(&id) {
-                    // Past halfway it starts over, as vanilla's.
-                    if e.arm_swing.is_none_or(|p| p >= 0.5) {
-                        e.swing_at = Some(arriving);
-                    }
-                    e.swing_off = off;
-                }
-            }
-            ToClient::Cracks(list) => self.here.others_mining = list,
+            ToClient::LodColumns { dim, all, cols } if dim == self.here.world.dim => self.lod.set_columns(dim, all, &cols),
             ToClient::StopSprint => self.sprint_stopped = true,
-            ToClient::LodColumns { dim, all, cols } => self.lod.set_columns(dim, all, &cols),
             ToClient::Camera { mode, locked, transition, easing } => self.camera_from_server(mode, locked, transition, easing),
             ToClient::Knock { push } => {
                 let push = Vec3::from_array(push).as_dvec3();
@@ -338,12 +251,6 @@ impl Client {
             }
             ToClient::Gizmos(shapes) => self.gizmos.receive(shapes),
             ToClient::Packet { channel, data } => self.packets.push((channel, data)),
-            ToClient::SharedComponents(list) => {
-                for (id, comp, bytes) in list {
-                    self.engine_field(id, comp, &bytes);
-                    self.here.entity_components.insert((id, comp), bytes);
-                }
-            }
             // The same values in one process; a remote server's win while joined.
             ToClient::Configs(list) => {
                 for (id, v) in list {
@@ -359,17 +266,6 @@ impl Client {
                 .avatar_pending
                 .push((entity, std::sync::Arc::new(avatar))),
             ToClient::PlayerGone { entity } => self.entity_render.gone_pending.push(entity),
-            ToClient::PlayAction(list) => {
-                let arriving = self.arriving_tick();
-                for (id, name, looping) in list {
-                    if id == self.player_id {
-                        self.me.action = (!name.is_empty()).then(|| (name, self.me.age, looping));
-                    } else if let Some(e) = self.here.entities.get_mut(&id) {
-                        let start = ((arriving - e.born).max(0.0) / crate::world::TPS as f64) as f32;
-                        e.action = (!name.is_empty()).then(|| (name, start, looping));
-                    }
-                }
-            }
             ToClient::Sounds(list) => {
                 self.sounds.extend(
                     list.into_iter()
@@ -392,13 +288,145 @@ impl Client {
         }
     }
 
-    /// Lets go of what the player had of the place around: the body grabbed, the sounds about to
-    /// play and how the place sounds. With the dimension itself (`ClientDim::reset_terrain`).
-    fn forget_surroundings(&mut self) {
+    /// When what the server tells now is shown (`Timeline`).
+    fn timeline(&self) -> Timeline {
+        // The mount this client steers goes where it moves it.
+        let driving = self.me.vehicle.and_then(|(id, seat)| {
+            let mount = self.here.entities.get(&id)?;
+            content().game.entities[mount.kind as usize]
+                .seats
+                .get(seat as usize)?
+                .steers
+                .then_some(id)
+        });
+        Timeline {
+            arriving: self.arriving_tick(),
+            drawn: self.anim_tick(),
+            // Physics looks a step of its own back, many ticks at a high `/tick rate`.
+            keep: ((self.tick_rate * STEP).ceil() as usize * 2 + 4).max(8),
+            driving,
+            dying: self.me.dying.map(|_| self.player_id),
+        }
+    }
+
+    /// Takes out of a message about the entities of a dimension what is about the local player,
+    /// whichever dimension it names: the player is where the client shows it.
+    fn take_own(&mut self, msg: ToClient) -> Option<ToClient> {
+        let me = self.player_id;
+        match msg {
+            ToClient::PlayAction { dim, mut list } => {
+                for (_, name, looping) in list.extract_if(.., |(id, ..)| *id == me) {
+                    self.me.action = (!name.is_empty()).then(|| (name, self.me.age, looping));
+                }
+                (!list.is_empty()).then_some(ToClient::PlayAction { dim, list })
+            }
+            // Of a menu on the player itself.
+            ToClient::SharedComponents { dim, mut list } => {
+                for (id, comp, bytes) in list.extract_if(.., |(id, ..)| *id == me) {
+                    self.engine_field(comp, &bytes);
+                    self.here.entity_components.insert((id, comp), bytes);
+                }
+                (!list.is_empty()).then_some(ToClient::SharedComponents { dim, list })
+            }
+            ToClient::Despawn { dim, gone } => {
+                if self
+                    .grabbed_body
+                    .is_some_and(|body| gone.iter().any(|(id, _)| *id == body))
+                {
+                    self.grabbed_body = None;
+                    self.grab_turn = glam::Vec2::ZERO;
+                }
+                Some(ToClient::Despawn { dim, gone })
+            }
+            msg => Some(msg),
+        }
+    }
+
+    /// What the server tells of the entities of the dimension shown: the dimension takes it as
+    /// one seen through a surface does (`ClientDim::tell`), and what only the dimension shown
+    /// has is kept in step here: the timeline of the server's ticks, the environment its
+    /// entities bring, the meshes of a body that comes anew.
+    fn tell_here(&mut self, msg: ToClient, at: &Timeline, fwd: &mut Vec<terrain::In>) -> Option<ToClient> {
+        if dim_stream::told_of(&msg) != Some(self.here.world.dim) {
+            return Some(msg);
+        }
+        let environment = content().components.id(weft_abi::environment::COMPONENT);
+        match &msg {
+            ToClient::Spawn { list, .. } => {
+                for e in list {
+                    if environment.is_some_and(|id| {
+                        content()
+                            .components
+                            .bytes(crate::components::ENTITY, e.kind, id)
+                            .is_some()
+                    }) {
+                        self.environment.static_entities.insert(e.id);
+                    }
+                    if e.has_space {
+                        self.render.remove_frame(e.id);
+                    }
+                }
+            }
+            ToClient::Moves { tick, .. } => {
+                // A long stall (or the first move) starts the timeline over.
+                let sample = self.body_clock - STEP + self.accum - *tick as f64 / self.tick_rate;
+                match self.tick_offset {
+                    Some(o) if (sample - o).abs() < 0.25 => self.offset_target += (sample - self.offset_target) * 0.1,
+                    _ => (self.tick_offset, self.offset_target) = (Some(sample), sample),
+                }
+            }
+            ToClient::Despawn { gone, .. } => {
+                for (id, _) in gone {
+                    self.environment.remote.remove(id);
+                    self.environment.static_entities.remove(id);
+                }
+            }
+            ToClient::BlockViews { removed, .. } => {
+                for id in removed {
+                    self.environment.remote.remove(id);
+                }
+            }
+            ToClient::SharedComponents { list, .. } => {
+                for (id, comp, bytes) in list {
+                    if Some(*comp) == environment {
+                        self.environment_shared(*id, bytes);
+                    }
+                }
+            }
+            _ => {}
+        }
+        // The first move was timed by the timeline it started.
+        let at = if matches!(msg, ToClient::Moves { .. }) { self.timeline() } else { *at };
+        let mut beside = Beside { views: &mut self.surfaces.views, items: &mut self.entity_render.changed_items, ask: fwd };
+        self.here.tell(msg, &mut beside, &at)
+    }
+
+    /// The environment an entity or a block of the dimension shown brings with it.
+    pub(super) fn environment_shared(&mut self, id: u64, bytes: &[u8]) {
+        let layers: Vec<weft_abi::environment::EnvironmentLayer> = weft_abi::data::from_bytes(bytes).unwrap_or_default();
+        if layers.is_empty() {
+            self.environment.remote.remove(&id);
+        } else {
+            self.environment.remote.insert(id, layers);
+        }
+    }
+
+    /// Lets go of what the player had of the place it was in and has in no other: the body
+    /// grabbed, the sounds about to play and how the place sounds. Whenever another dimension is
+    /// shown, also one that was ready as a scene (`exchange_scene`).
+    pub(super) fn forget_place(&mut self) {
         self.grabbed_body = None;
         self.grab_turn = Vec2::ZERO;
         self.sounds.clear();
         self.soundscape = acoustics::Soundscape::default();
+    }
+
+    /// Lets go of what the player had of the place around: what `forget_place` does, the distant
+    /// terrain of the camera and of the views through surfaces, and the scenes seen from there.
+    /// With the dimension itself (`ClientDim::reset_terrain`).
+    fn forget_surroundings(&mut self) {
+        self.forget_place();
+        self.surfaces.scenes.clear();
     }
 
     /// Empties the particles, the wire and the wakes drawn. There is one renderer of each, for
@@ -410,6 +438,7 @@ impl Client {
     }
 
     fn teleported(&mut self, dim: u32, pos: DVec3, frame: Option<(u64, DVec3)>, fwd: &mut Vec<terrain::In>) {
+        if dim != self.here.world.dim {}
         self.enter_teleport_dimension(dim, fwd);
         let (pos, frame) = self.arrival_at_frame(pos, frame);
         self.player.pos = pos;
@@ -438,131 +467,6 @@ impl Client {
                     .map(|body| (body.known(at).to_world(rel), Some((id, rel))))
             })
             .unwrap_or((pos, None))
-    }
-
-    fn spawn_entities(&mut self, list: Vec<crate::net::EntityView>) {
-        for e in list {
-            if content()
-                .components
-                .id(weft_abi::environment::COMPONENT)
-                .is_some_and(|id| {
-                    content()
-                        .components
-                        .bytes(crate::components::ENTITY, e.kind, id)
-                        .is_some()
-                })
-            {
-                self.environment.static_entities.insert(e.id);
-            }
-            self.entity_render.changed_items.insert(e.id);
-            let mut shown = ClientEntity::new(e.kind, e.pos, e.yaw, e.pitch);
-            shown.hidden_mode = e.hidden_mode;
-            if e.has_space {
-                self.here.landings.remove(&e.id);
-                self.render.remove_frame(e.id);
-                shown.structure = Some(Box::new(ClientWorld::structure(self.here.world.dim)));
-            }
-            shown.target_rotation = entity_rotation(e.rotation);
-            (shown.born, shown.body_yaw, shown.body_target) = (e.born as f64, e.body_yaw, e.body_yaw);
-            (shown.walk, shown.walk_target, shown.swing, shown.swing_target) = (e.strode, e.strode, e.stride, e.stride);
-            self.here.entities.insert(e.id, shown);
-        }
-    }
-
-    fn receive_moves(&mut self, tick: u64, list: Vec<crate::net::Move>) {
-        // A long stall (or the first move) starts the timeline over.
-        let sample = self.body_clock - STEP + self.accum - tick as f64 / self.tick_rate;
-        match self.tick_offset {
-            Some(o) if (sample - o).abs() < 0.25 => self.offset_target += (sample - self.offset_target) * 0.1,
-            _ => (self.tick_offset, self.offset_target) = (Some(sample), sample),
-        }
-        let solid = |k: u32| content().game.entities[k as usize].is(crate::tag_bits::entity::SOLID);
-        // Physics looks a step of its own back, many ticks at a high `/tick rate`.
-        let keep = ((self.tick_rate * STEP).ceil() as usize * 2 + 4).max(8);
-        // The mount this client steers goes where it moves it.
-        let driving = self.me.vehicle.and_then(|(id, seat)| {
-            let mount = self.here.entities.get(&id)?;
-            content().game.entities[mount.kind as usize]
-                .seats
-                .get(seat as usize)?
-                .steers
-                .then_some(id)
-        });
-        use crate::net::move_flags;
-        for crate::net::Move { id, pos, yaw, pitch, body_yaw, strode, stride, pose, flags, frame, rotation, relocation } in
-            list.iter().copied()
-        {
-            if let Some(e) = self.here.entities.get_mut(&id) {
-                e.hidden_mode = flags & move_flags::HIDDEN_MODE != 0;
-                (e.body_target, e.walk_target, e.swing_target) = (body_yaw, strode, stride);
-                let crouching = pose == Pose::CROUCH;
-                if crouching != e.crouch_at.2 {
-                    e.crouch_at = (tick as f64, e.crouched, crouching);
-                }
-                if Some(id) == driving {
-                    continue;
-                }
-                (e.pose, e.sprinting) = (pose, flags & move_flags::SPRINTING != 0);
-                let rot = entity_rotation(rotation);
-                // Put elsewhere, not gone there: it is shown there at once, with no way between
-                // (through an opening that way would be back across the room).
-                if e.relocation
-                    .replace(relocation)
-                    .is_some_and(|was| was != relocation)
-                {
-                    (e.pos, e.target, e.yaw, e.pitch) = (pos, pos, yaw, pitch);
-                    (e.body_yaw, e.target_rotation) = (body_yaw, rot);
-                    e.track.clear();
-                    e.rel_target = None;
-                }
-                let was = e.target;
-                let was_rotation = std::mem::replace(&mut e.target_rotation, rot);
-                e.target = pos;
-                e.target_yaw = yaw;
-                e.target_pitch = pitch;
-                e.frame = frame;
-                if solid(e.kind) {
-                    // A paused server keeps sending the same tick: one sample per
-                    // tick, or two at the same time make an endless speed.
-                    let t = tick as f64;
-                    // It starts from where it appeared, or its first move is a jump.
-                    if e.track.is_empty() {
-                        e.track.push_back((t - 1.0, was, was_rotation));
-                    }
-                    match e.track.back_mut() {
-                        Some(last) if last.0 == t => *last = (t, pos, rot),
-                        Some(last) if last.0 > t => {
-                            e.track.clear();
-                            e.track.push_back((t, pos, rot));
-                        }
-                        _ => e.track.push_back((t, pos, rot)),
-                    }
-                    while e.track.len() > keep {
-                        e.track.pop_front();
-                    }
-                }
-            }
-        }
-        // Riders relative to their body, both where the server had them this tick.
-        let drawn_at = self.anim_tick();
-        for &crate::net::Move { id, pos, frame, .. } in &list {
-            let body = self
-                .here
-                .entities
-                .get(&frame)
-                .filter(|_| frame != 0)
-                .map(|b| (crate::physics::Transform::rotated(b.target, b.target_rotation), b.place_at(drawn_at)));
-            let Some(e) = self.here.entities.get_mut(&id) else { continue };
-            match body {
-                Some((target, shown)) => {
-                    if e.rel_target.is_none() {
-                        e.rel = shown.to_local(e.pos);
-                    }
-                    e.rel_target = Some(target.to_local(pos));
-                }
-                None => e.rel_target = None,
-            }
-        }
     }
 
     /// What the terrain thread finished, a batch at a time (shown together), for a few
@@ -595,41 +499,7 @@ impl Client {
                 self.here.terrain.left = Some(batch);
                 break;
             }
-            for frame in batch.landings {
-                if let Some(landing) = self.here.landings.get_mut(&frame) {
-                    landing.ready = true;
-                }
-            }
-        }
-    }
-
-    pub(super) fn finish_landings(&mut self) {
-        let shown: Vec<_> = self
-            .here
-            .landings
-            .iter()
-            .filter_map(|(&frame, landing)| {
-                let waiting = !landing.ready
-                    || landing.cubes.iter().any(|&pos| {
-                        self.space(landing.destination)
-                            .is_some_and(|space| space.mesh_pending(pos))
-                            || landing.destination == 0
-                                && self
-                                    .here
-                                    .meshes
-                                    .iter()
-                                    .any(|mesh| mesh.pos == pos && self.here.world.current(mesh))
-                    });
-                (!waiting || landing.started.elapsed() >= world::HOLD_MAX).then_some(frame)
-            })
-            .collect();
-        for frame in shown {
-            let landing = self.here.landings.remove(&frame).unwrap();
-            if landing.despawned {
-                self.here.entities.remove(&frame);
-            } else if let Some(entity) = self.here.entities.get_mut(&frame) {
-                entity.structure = None;
-            }
+            self.here.landings_made(batch.landings);
         }
     }
 }

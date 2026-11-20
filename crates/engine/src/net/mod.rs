@@ -47,6 +47,9 @@ pub fn host(server: &crate::server::ServerHandle, settings: &crate::settings::Se
     p2p::host(server.connect.clone(), settings);
 }
 
+/// Maximum number of additional scene centers in a terrain subscription.
+pub(crate) const MAX_SCENE_VIEWS: usize = 4;
+
 /// A struct that travels in messages, written field by field.
 macro_rules! wire_struct {
     (schema; $(#[$m:meta])* pub struct $name:ident { $(pub $f:ident: $t:ty),* $(,)? }) => {
@@ -504,9 +507,9 @@ messages! {
         /// to work out light as the server would: (cell, its light), none taking it away.
         dim BodyGlow { dim: u32, cells: Vec<(IVec3, [u8; 3])> },
         /// The world's light on body `frame`, by its cubes.
-        world BodyLight { frame: u64, lights: Vec<(IVec3, u32)> },
+        dim BodyLight { dim: u32, frame: u64, lights: Vec<(IVec3, u32)> },
         /// Dry sections of a body's hull, as local half-open box bounds.
-        world BodyAir { frame: u64, boxes: Vec<(IVec3, IVec3)> },
+        dim BodyAir { dim: u32, frame: u64, boxes: Vec<(IVec3, IVec3)> },
         /// Power of pieces of wire: (cell, face, level), of the world or of body `frame`.
         dim Signals { dim: u32, frame: u64, changes: Vec<(crate::wire::Site, u8, u8)> },
         /// The dimension's time of day, the ticks it ran (what entity effects end by, unlike the time
@@ -517,16 +520,19 @@ messages! {
         /// `frame`: the solid body it was put on and the position relative to that body (clients
         /// draw bodies ahead of the server, so only the relative position is right for them).
         session Teleport { dim: u32, pos: DVec3, frame: Option<(u64, DVec3)> },
-        world Spawn(Vec<EntityView>),
+        /// Entities that came into one of the player's areas in dimension `dim`: around the player
+        /// where it is, around the exits of the surfaces near it there and in the dimensions
+        /// seen through them. What follows about an entity names the dimension it was told in.
+        dim Spawn { dim: u32, list: Vec<EntityView> },
         /// Moves of one server tick (its number: clients time the moves by it, not by when they
-        /// arrive).
-        world Moves { tick: u64, moves: Vec<Move> },
+        /// arrive). Of the player's own dimension every tick, of another when something moved.
+        dim Moves { dim: u32, tick: u64, moves: Vec<Move> },
         /// Entities out of sight, and whether they were killed (they play the death animation).
-        world Despawn(Vec<(u64, bool)>),
+        dim Despawn { dim: u32, gone: Vec<(u64, bool)> },
         dim BlockViews { dim: u32, changed: Vec<BlockView>, removed: Vec<u64> },
         dim SpaceLanded { dim: u32, frame: u64, destination: u64, cubes: Vec<IVec3> },
         /// Items picked up: (item entity, who took it). They fly to the taker before going.
-        world Taken(Vec<(u64, u64)>),
+        dim Taken { dim: u32, taken: Vec<(u64, u64)> },
         /// A use (right click) did something: the arm swings, and dips if the held item was used.
         global Swing { used_item: bool, off_hand: bool },
         /// Everyone online, sent when someone joins or leaves.
@@ -556,9 +562,9 @@ messages! {
 
         /// Someone else's arm swings: a hit, a use, mining.
         /// Who, and whether with the other hand.
-        world EntitySwing { id: u64, off: bool },
-        /// Who is mining what, besides this player.
-        world Cracks(Vec<Crack>),
+        dim EntitySwing { dim: u32, id: u64, off: bool },
+        /// Who is mining what in dimension `dim`, besides this player.
+        dim Cracks { dim: u32, cracks: Vec<Crack> },
         /// A sprinting hit landed, which ends the sprint.
         body StopSprint,
         /// Camera mode `mode` (`u32::MAX`: the player's own again), `locked` till told; the
@@ -579,15 +585,16 @@ messages! {
         world Gizmos(Vec<GizmoShape>),
         /// Mod channel message (`Host::reg_packet`).
         global Packet { channel: u32, data: Vec<u8> },
-        /// Components of other entities: (entity, component id, bytes).
-        world SharedComponents(Vec<(u64, u32, Vec<u8>)>),
+        /// Components of other entities and of blocks in dimension `dim`: (owner, component id,
+        /// bytes).
+        dim SharedComponents { dim: u32, list: Vec<(u64, u32, Vec<u8>)> },
         world Particles(Vec<weft_abi::ParticleBurst>),
         /// The server's values of `SYNCED` settings: (config id, value).
         global Configs(Vec<(u32, f64)>),
         /// Sound events: (event, position, volume, pitch or 0).
         world Sounds(Vec<(u32, Option<DVec3>, f32, f32)>),
         /// Keyframe animations started on entities: (entity, name, looping); empty name = none.
-        world PlayAction(Vec<(u64, String, bool)>),
+        dim PlayAction { dim: u32, list: Vec<(u64, String, bool)> },
         /// A player's own skin (PNG), for their entity.
         global Skin { entity: u64, skin: Skin },
         /// A player's own model, for their entity.
@@ -598,8 +605,15 @@ messages! {
         world HelmProfile { mount: u64, controller: u64, data: Vec<u8> },
         world BodyGrab(Option<u64>),
         dim Lightning(Lightning),
+        /// Dimension `dim` is seen through surfaces, around these cubes: sent when that begins and
+        /// when the cubes change. No centers end it, and the client lets go of all it had of the
+        /// dimension. What is in it comes as of the dimension shown: its cubes, its clock, its
+        /// entities and blocks, each message naming the dimension.
+        dim SurfaceScene { dim: u32, centers: Vec<IVec3> },
         session Transferred { serial:u64, token: u64, dim: u32, pos: DVec3, yaw: f32, pitch: f32, velocity: DVec3, frame: Option<(u64, DVec3)> },
         session TransferDenied { token: u64 },
+        /// Additional block-distance views generated on the client, without simulating these chunks.
+        dim SurfaceTerrain { views: Vec<(u32, IVec3)>, radius: u32 },
     }
 }
 

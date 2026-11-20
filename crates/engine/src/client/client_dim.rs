@@ -8,16 +8,22 @@ use super::*;
 /// What is the player's or the camera's (the connection, the body, the inventory, input, the
 /// body grabbed, the weather where the camera is, what is heard there) and the renderers belong
 /// to `Client`, though some of it is dropped too when the dimension changes
-/// (`Client::forget_surroundings`). `leave_for` names every field, so a new one is decided there.
+/// (`Client::forget_surroundings`). The one shown is `Client::here`; one seen through a surface
+/// is held the same way in its `RemoteScene`. The server tells of the entities and blocks of both
+/// in the same messages, taken by the same code (`ClientDim::tell`). `leave_for` names every
+/// field, so a new one is decided there.
 pub struct ClientDim {
     pub world: ClientWorld,
     pub entities: FxHashMap<u64, ClientEntity>,
     /// Components of other entities the server shares.
     pub entity_components: FxHashMap<(u64, u32), Vec<u8>>,
+    /// Counts the changes of what its entities are drawn with, the models and items to have
+    /// loaded before a view of it is drawn.
+    pub(super) looks: u64,
     pub(crate) showing_blocks: FxHashMap<u64, ClientBlock>,
     /// Structures whose cubes are uploaded for drawing.
     pub(super) drawn_frames: FxHashSet<u64>,
-    pub(super) landings: FxHashMap<u64, receive::Landing>,
+    pub(super) landings: FxHashMap<u64, dim_stream::Landing>,
     /// Who else is mining what, and how far along.
     pub(super) others_mining: Vec<crate::net::Crack>,
     /// Ticks counted since the server last said the time.
@@ -25,7 +31,8 @@ pub struct ClientDim {
     pub(super) visual_clock: visual_clock::VisualClock,
     /// A weather the server sets in place of what the dimension has by itself.
     pub(super) weather_override: Option<u16>,
-    /// Makes the world in view from the seed (`terrain`); the server's cubes go through it.
+    /// Makes the world in view from the seed (`terrain`); the server's cubes go through it and
+    /// stay with it, whether the dimension is shown or not.
     pub terrain: terrain::TerrainHandle,
     pub(super) terrain_view: (IVec3, i32),
     /// Finished meshes not uploaded yet (the frame's budget ran out).
@@ -34,12 +41,14 @@ pub struct ClientDim {
 }
 
 impl ClientDim {
-    /// Nothing shown yet: the server says which dimension when the player joins.
-    pub(super) fn new(terrain: terrain::TerrainHandle) -> Self {
+    /// Nothing of it here yet. The one shown starts as dimension 0: the server says which it is
+    /// when the player joins.
+    pub(super) fn new(dim: u32, terrain: terrain::TerrainHandle) -> Self {
         ClientDim {
-            world: ClientWorld::new(0),
+            world: ClientWorld::new(dim),
             entities: FxHashMap::default(),
             entity_components: FxHashMap::default(),
+            looks: 0,
             showing_blocks: FxHashMap::default(),
             drawn_frames: FxHashSet::default(),
             landings: FxHashMap::default(),
@@ -52,6 +61,15 @@ impl ClientDim {
             meshes: std::collections::VecDeque::new(),
             lightning: lightning::LightningEffects::default(),
         }
+    }
+
+    /// Dimension `dim` seen from another, empty, with a terrain thread of its own beside the
+    /// one of `generator`: what the server sends of it is kept there from the first cube.
+    pub(super) fn open(dim: u32, seed: u64, generator: &terrain::TerrainHandle) -> Self {
+        let mut this = Self::new(dim, generator.spawn_dimension());
+        this.terrain.resets += 1;
+        let _ = this.terrain.tx.send(terrain::In::Reset { dim, seed });
+        this
     }
 
     /// Starts the terrain of `dim` from nothing. The terrain thread is told so rather than made
@@ -85,6 +103,8 @@ impl ClientDim {
             terrain_view: _,
             // The next upload takes off the GPU what the entities gone had there.
             drawn_frames: _,
+            // Only counts on.
+            looks: _,
             // The server's next clock sets these.
             since_time: _,
             visual_clock: _,
@@ -94,5 +114,54 @@ impl ClientDim {
         entities.clear();
         showing_blocks.clear();
         entity_components.clear();
+    }
+
+    /// confirmed brings it back as it was left; otherwise what is told of the dimension shown
+    /// alone starts from nothing.
+    /// The server's word on what to generate of a dimension not shown: around these cubes, and
+    /// nothing around a camera.
+    pub(super) fn observe(&self, centers: Vec<IVec3>, radius: i32) {
+        use terrain::In;
+        let _ = self
+            .terrain
+            .tx
+            .send(In::Many(vec![In::Focus { center: IVec3::ZERO, radius: 0 }, In::Areas { centers, radius }]));
+    }
+
+    /// Area edits of a dimension not shown: kept with its world and made by its terrain thread.
+    pub(super) fn edit_areas(&mut self, all: bool, specs: Vec<String>) {
+        let edits = self.world.set_area_edits(all, specs);
+        let _ = self.terrain.tx.send(terrain::In::Edits { edits, all });
+    }
+
+    /// What the terrain thread finished for a dimension not shown, a few cubes a frame.
+    pub(super) fn take_scene_terrain(&mut self) {
+        let mut remaining = 48;
+        while remaining > 0 {
+            let Some(mut batch) = self
+                .terrain
+                .left
+                .take()
+                .or_else(|| self.terrain.rx.try_recv().ok())
+            else {
+                break;
+            };
+            if batch.resets != self.terrain.resets {
+                continue;
+            }
+            let n = if batch.whole { batch.out.len() } else { remaining.min(batch.out.len()) };
+            self.world.begin_batch(batch.whole);
+            for update in batch.out.drain(..n) {
+                self.world.apply_update(update);
+            }
+            remaining = remaining.saturating_sub(n);
+            if !batch.out.is_empty() {
+                self.terrain.left = Some(batch);
+            } else {
+                self.landings_made(batch.landings);
+            }
+            self.world.end_batch();
+        }
+        self.world.finish_remote_updates();
     }
 }

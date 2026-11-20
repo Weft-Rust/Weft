@@ -945,6 +945,7 @@ pub struct ModMeta {
 #[derive(Default)]
 pub struct Ids {
     pub surface_view: Option<u32>,
+    pub scene_interest: Option<u32>,
     pub max_stack: Option<u32>,
     pub durability: Option<u32>,
     pub attack_damage: Option<u32>,
@@ -1064,6 +1065,8 @@ pub struct Content {
     /// Name and default color of each tint kind, kind 1 first.
     pub tint_kinds: Vec<(String, u32)>,
     pub dims: Vec<DimensionDef>,
+    /// The hash of each dimension's name, what mods name a dimension by (`dim_by_key`).
+    dim_keys: Vec<u64>,
     /// A bit per state some block spreads onto (`StateInfo::spread`).
     pub spread_targets: Vec<u64>,
     /// From a target, the box holding everything that may spread onto it.
@@ -1145,6 +1148,14 @@ pub(crate) fn set(c: Content) {
 
 /// Color (0xRRGGBB) of a tint kind on items, which have no biome: the kind's default.
 impl Content {
+    /// The dimension a mod names by the hash of its name (the SDK's `dimension_key`).
+    pub fn dim_by_key(&self, key: u64) -> Option<u32> {
+        self.dim_keys
+            .iter()
+            .position(|&k| k == key)
+            .map(|i| i as u32)
+    }
+
     pub fn component(&self, name: &str) -> Option<u32> {
         self.components
             .id(name)
@@ -2329,6 +2340,10 @@ pub fn freeze(
         ref_lists,
         word_sets,
         tint_kinds,
+        dim_keys: dim_defs
+            .iter()
+            .map(|d| abi::fnv(d.name.as_bytes()))
+            .collect(),
         dims: dim_defs,
         components,
         ids,
@@ -2845,6 +2860,7 @@ fn component_ids(components: &Components) -> Ids {
     let id = |n: &str| components.id(n);
     Ids {
         surface_view: id(abi::SurfaceView::COMPONENT),
+        scene_interest: id(abi::SceneInterest::COMPONENT),
         max_stack: id(abi::comp::MAX_STACK),
         durability: id(abi::comp::DURABILITY),
         attack_damage: id(abi::comp::ATTACK_DAMAGE),

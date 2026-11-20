@@ -467,6 +467,11 @@ pub fn engine_configs(keys: &[(String, String)]) -> Vec<RawEntry> {
         number("core:show_avatars", ck::BOOL, 1.0, 0.0, 1.0, 0.0),
         number("core:skin_model", ck::CHOICE, 0.0, 0.0, 1.0, 0.0).set(c::CHOICES, ["classic", "slim"].map(String::from).to_vec()),
         number("core:occlusion_culling", ck::BOOL, 1.0, 0.0, 1.0, 0.0),
+        // The farthest a surface opens the scene behind it, in blocks, whatever its holder asks
+        // (`abi::SceneInterest::reach`). A rule: the server that sends the scene and the client
+        // that shows it go by the same number. 128 is as far as entities are told at the
+        // simulation distance a world starts with (8 cubes), and a holder not told is not drawn.
+        rule("core:scene_reach", ck::INT, 128.0, 16.0, 512.0),
         // Off, what is behind the camera is drawn too: for shaders that bend the world around.
         number("core:frustum_culling", ck::BOOL, 1.0, 0.0, 1.0, 0.0),
         number("core:allow_avatars", ck::BOOL, 1.0, 0.0, 1.0, 0.0).set(c::SCOPE, scope::WORLD),

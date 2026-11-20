@@ -29,8 +29,9 @@ pub enum In {
     },
     /// Retain the current footprint until the next complete replacement of areas.
     HoldFocus,
-    /// Already displayed server snapshots retain authoritative ownership after a handoff.
-    Adopt(Vec<(IVec3, Arc<Cube>)>),
+    /// The player has come to this dimension: the server's cubes kept back for cubes around
+    /// them still being made are handed over as they are.
+    HandOverSent,
     Focus {
         center: IVec3,
         radius: i32,
@@ -105,6 +106,7 @@ type GpuQueue = (Sender<super::terrain_gpu::Job>, Arc<std::sync::atomic::AtomicB
 pub struct TerrainHandle {
     pub(super) left: Option<Batch>,
     pub(super) resets: u64,
+    gpu: GpuQueue,
     pub tx: Sender<In>,
     /// Batches with the number of resets they come after.
     pub rx: Receiver<Batch>,
@@ -117,12 +119,19 @@ pub fn spawn(gpu: Sender<super::terrain_gpu::Job>, gpu_on: Arc<std::sync::atomic
     start((gpu, gpu_on)).expect("terrain thread")
 }
 
+impl TerrainHandle {
+    /// Generate another view using the same CPU pool and GPU queue, with its own result channel.
+    pub(super) fn spawn_dimension(&self) -> TerrainHandle {
+        start(self.gpu.clone()).expect("terrain thread")
+    }
+}
+
 fn start(gpu: GpuQueue) -> std::io::Result<TerrainHandle> {
     let (tx, in_rx) = unbounded();
     let (out_tx, rx) = unbounded();
     let pending = Arc::new(AtomicU64::new(0));
     let p = pending.clone();
-    let worker_gpu = gpu;
+    let worker_gpu = gpu.clone();
     std::thread::Builder::new()
         .name("terrain".into())
         .spawn(move || {
@@ -131,7 +140,7 @@ fn start(gpu: GpuQueue) -> std::io::Result<TerrainHandle> {
             t.gpu = Some(worker_gpu);
             t.run(in_rx, gen_rx, out_tx);
         })?;
-    Ok(TerrainHandle { tx, rx, pending, left: None, resets: 0 })
+    Ok(TerrainHandle { tx, rx, pending, gpu, left: None, resets: 0 })
 }
 
 /// Whether the visibility fill picks what is generated (`core:client_visibility`: 0 never, 1
@@ -479,11 +488,7 @@ impl Terrain {
             }
             In::Focus { center, radius } => self.set_view(center, radius),
             In::Areas { centers, radius } => self.set_areas(centers, radius),
-            In::Adopt(cubes) => {
-                for (pos, cube) in cubes {
-                    self.loader.snapshot(pos, cube);
-                }
-            }
+            In::HandOverSent => self.hand_over_sent(),
             In::HoldFocus => self.loader.hold_focus(),
             In::Cube { pos, cube, edit } => {
                 self.whole |= edit;
@@ -1036,6 +1041,22 @@ impl Terrain {
         self.held.remove(&pos);
         self.out
             .push(Out::Cube { pos, cube: self.loader.cubes[&pos].clone(), around });
+    }
+
+    /// Hands over the server's cubes that wait for cubes around them (`emit`), with nothing
+    /// around them waited for: the player stands among them before those are made, and the
+    /// client world meshes them again as each one comes. Only the ones kept back: the rest it
+    /// has, and they are more than a million at the longest view.
+    fn hand_over_sent(&mut self) {
+        let kept: Vec<IVec3> = self
+            .held
+            .iter()
+            .copied()
+            .filter(|p| self.loader.authoritative.contains(p))
+            .collect();
+        for pos in kept {
+            self.hand_over(pos, Around { hidden: u32::MAX, sky: 0 });
+        }
     }
 
     /// A cube just put in: handed over if it can be, and so are held ones around it that

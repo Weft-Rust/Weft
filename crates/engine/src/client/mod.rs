@@ -3,6 +3,7 @@ pub mod camera;
 pub mod chunk_coverage;
 mod client_dim;
 pub mod ctm;
+pub mod dim_stream;
 pub mod entity_render;
 pub mod environment;
 pub mod gizmo;
@@ -16,9 +17,11 @@ pub mod modui;
 pub mod particles;
 mod receive;
 pub mod record;
+pub mod remote_scene;
 pub mod sky;
 mod structure_effects;
 mod sun_shadow;
+mod surfaces;
 pub mod terrain;
 pub mod terrain_gpu;
 pub mod textures;
@@ -667,6 +670,7 @@ pub(crate) struct ClientBlock {
 }
 
 pub struct Client {
+    pub(crate) surfaces: surfaces::Surfaces,
     last_transfer_serial: Option<u64>,
     conn: ClientConn,
     skin: Option<crate::net::Skin>,
@@ -881,11 +885,11 @@ impl LookOnce {
 
 impl Client {
     fn space(&self, frame: u64) -> Option<&ClientWorld> {
-        if frame == 0 { Some(&self.here.world) } else { self.here.entities.get(&frame)?.structure.as_deref() }
+        self.here.space(frame)
     }
 
     fn space_mut(&mut self, frame: u64) -> Option<&mut ClientWorld> {
-        if frame == 0 { Some(&mut self.here.world) } else { self.here.entities.get_mut(&frame)?.structure.as_deref_mut() }
+        self.here.space_mut(frame)
     }
 
     pub(crate) fn music_source_position(&self, source: weft_abi::MusicSource) -> Option<DVec3> {
@@ -1026,7 +1030,7 @@ impl Client {
         let gpu_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gpu_terrain = terrain_gpu::GpuTerrain::new(gpu, assets, gpu_rx, gpu_on.clone());
         let wake_render = wake::Wakes::new(gpu, assets);
-        let here = ClientDim::new(terrain::spawn(gpu_tx, gpu_on.clone()));
+        let here = ClientDim::new(0, terrain::spawn(gpu_tx, gpu_on.clone()));
         Ok(Client {
             particles,
             wires,
@@ -1036,6 +1040,7 @@ impl Client {
             frame_dt: 0.0,
             conn,
             skin,
+            surfaces: surfaces::Surfaces { scenes: FxHashMap::default(), views: FxHashMap::default() },
             last_transfer_serial: None,
             local_music: crate::audio::LocalMusic::default(),
             render,
@@ -2135,107 +2140,21 @@ impl Client {
         }
     }
 
+    /// A frame of the entities of every dimension the client has, those seen through surfaces
+    /// as those of the one shown.
     fn animate_entities(&mut self, dt: f64) {
-        let c = content();
-        let k = (dt * 15.0).min(1.0);
         // Solid bodies show where the physics has them, one step behind like the player.
-        let shown = self.body_clock - STEP + self.accum;
-        let mut pulls = std::mem::take(&mut self.pulls);
-        pulls.clear();
-        pulls.extend(self.here.entities.iter().filter_map(|(&id, e)| {
-            let (_, by, _) = e.pulled?;
-            let to = if by == self.player_id { self.smooth_pos() } else { self.here.entities.get(&by).map_or(e.pos, |t| t.pos) };
-            Some((id, to))
-        }));
-        for &(id, to) in &pulls {
-            let Some(e) = self.here.entities.get_mut(&id) else { continue };
-            let Some((from, _, t)) = &mut e.pulled else { continue };
-            *t += dt as f32;
-            e.pos = from.lerp(to, (*t / PULL_SECS).min(1.0) as f64);
-            e.target = e.pos;
-            if *t >= PULL_SECS {
-                self.here.entities.remove(&id);
-            }
+        let at = self.body_tick(self.body_clock - STEP + self.accum);
+        let taker = (self.player_id, self.smooth_pos());
+        let (mut pulls, mut frames) = (std::mem::take(&mut self.pulls), std::mem::take(&mut self.frames));
+        for scene in self.surfaces.scenes.values_mut() {
+            scene.dim.animate(dt, at, None, &mut pulls, &mut frames);
+            scene.dim.let_go();
         }
+        self.here
+            .animate(dt, at, Some(taker), &mut pulls, &mut frames);
         self.pulls = pulls;
-        // Bodies first: riders are drawn relative to where their body is drawn.
-        let mut frames = std::mem::take(&mut self.frames);
-        frames.clear();
-        let at = self.body_tick(shown);
-        frames.extend(
-            self.here
-                .entities
-                .iter()
-                .filter(|(_, e)| c.game.entities[e.kind as usize].is(crate::tag_bits::entity::SOLID))
-                .map(|(&id, e)| (id, e.place_at(at))),
-        );
-        // A crowd's worth on all cores: nothing here depends on another entity.
-        let mut moving: Vec<&mut ClientEntity> = self
-            .here
-            .entities
-            .values_mut()
-            .filter(|e| e.pulled.is_none())
-            .collect();
-        let frames_ref = &frames;
-        let step = |e: &mut &mut ClientEntity| {
-            let frames = frames_ref;
-            let before = e.pos;
-            let body = e
-                .rel_target
-                .and_then(|t| frames.iter().find(|f| f.0 == e.frame).map(|f| (f.1, t)));
-            let mut walked = None;
-            e.pos = if c.game.entities[e.kind as usize].is(crate::tag_bits::entity::SOLID) {
-                e.pose(at)
-            } else if let Some((at, rel_target)) = body {
-                let rel_before = e.rel;
-                e.rel = e.rel.lerp(rel_target, k);
-                walked = Some(e.rel - rel_before);
-                at.to_world(e.rel)
-            } else {
-                e.pos.lerp(e.target, k)
-            };
-            let mut dyaw = e.target_yaw - e.yaw;
-            if dyaw.abs() > std::f32::consts::PI {
-                dyaw = (dyaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            }
-            e.yaw += dyaw * k as f32;
-            e.pitch += (e.target_pitch - e.pitch) * k as f32;
-            // A projectile is all one piece pointing where it flies.
-            e.body_yaw = if c.game.entities[e.kind as usize].projectile.is_some() {
-                e.yaw
-            } else {
-                let body = e.body_yaw + angle_diff(e.body_target, e.body_yaw) * k as f32;
-                e.yaw - angle_diff(e.yaw, body)
-            };
-            // Clips go by the server's ticks as shown: every client poses it alike at a tick.
-            let since = |t: f64| ((at - t).max(0.0) / crate::world::TPS as f64) as f32;
-            e.age = since(e.born);
-            e.arm_swing = e.swing_at.map(|t| since(t) / 0.3).filter(|&p| p < 1.0);
-            let speed = (walked.unwrap_or(e.pos - before).with_y(0.0).length() / dt.max(1e-4)) as f32;
-            e.walked += speed * dt as f32;
-            e.walk += (e.walk_target - e.walk) * k as f32;
-            e.swing += (e.swing_target - e.swing) * k as f32;
-            let (turned, from, crouching) = e.crouch_at;
-            e.crouched = (from + if crouching { 1.0 } else { -1.0 } * since(turned) / 0.1).clamp(0.0, 1.0);
-            if let Some((p, _)) = &mut e.using {
-                let secs = since(e.use_at);
-                *p = if endless_use(e.use_ticks) { secs } else { (secs * crate::world::TPS as f32 / e.use_ticks.max(1.0)).min(1.0) };
-            }
-            e.hurt = (e.hurt - dt as f32).max(0.0);
-            if let Some(d) = &mut e.dying {
-                *d = since(e.died_at);
-                e.hurt = HURT_FLASH;
-                e.burning = false;
-            }
-        };
-        if moving.len() >= 512 {
-            use rayon::prelude::*;
-            moving.par_iter_mut().with_min_len(128).for_each(step);
-        } else {
-            moving.iter_mut().for_each(step);
-        }
         self.frames = frames;
-        self.seat_riders();
         self.hold_stuck();
     }
 
@@ -2308,35 +2227,6 @@ impl Client {
             let yaw = (-d.x).atan2(-d.z) as f32;
             (e.yaw, e.target_yaw, e.body_yaw) = (yaw, yaw, yaw);
             (e.pitch, e.target_pitch) = (d.y.clamp(-1.0, 1.0).asin() as f32, e.target_pitch);
-        }
-    }
-
-    /// Riders where their seats are on their mounts as drawn this frame, mounts first.
-    fn seat_riders(&mut self) {
-        let c = content();
-        let tick = self.anim_tick();
-        let riders: Vec<u64> = self
-            .here
-            .entities
-            .iter()
-            .filter(|e| e.1.vehicle.is_some())
-            .map(|e| *e.0)
-            .collect();
-        for _ in 0..4 {
-            for &id in &riders {
-                let Some((mount, seat)) = self.here.entities.get(&id).and_then(|e| e.vehicle) else { continue };
-                let Some(at) = self
-                    .here
-                    .entities
-                    .get(&mount)
-                    .and_then(|m| physics::seat_at(c, m.kind, m.pos, m.yaw, seat, Some(m.place_at(tick)), m.helm))
-                else {
-                    continue;
-                };
-                if let Some(e) = self.here.entities.get_mut(&id) {
-                    e.pos = at;
-                }
-            }
         }
     }
 
@@ -2436,7 +2326,10 @@ impl Client {
             }
             self.here.drawn_frames.insert(id);
         }
-        self.finish_landings();
+        self.here.finish_landings();
+        for scene in self.surfaces.scenes.values_mut() {
+            scene.dim.finish_landings();
+        }
         let entities = &self.here.entities;
         let gone: Vec<u64> = self
             .here
@@ -2853,131 +2746,35 @@ impl Client {
         best.map(|b| b.1)
     }
 
-    /// Copies an engine field component into the entity (or the own player) that shows it.
-    fn engine_field(&mut self, id: u64, comp: u32, bytes: &[u8]) {
+    /// Copies an engine field component of the local player into what shows it and what goes by
+    /// it. Those of other entities and of blocks are taken with their dimension
+    /// (`ClientDim::tell`).
+    fn engine_field(&mut self, comp: u32, bytes: &[u8]) {
         use crate::net::codec::Wire;
         let c = content();
-        let crate::registry::FieldComps {
-            health,
-            burning,
-            worn,
-            shape,
-            held,
-            off_held,
-            using,
-            swaps,
-            looping,
-            effect,
-            forced,
-            riding,
-            helm,
-            controller: _,
-            stuck,
-            game_mode,
-            permission,
-            attributes,
-            shown,
-            ground,
-            // Only in its slot.
-            trash: _,
-        } = c.game.fields;
+        let id = self.player_id;
+        let crate::registry::FieldComps { health, shape, forced, riding, game_mode, permission, attributes, .. } = c.game.fields;
         if Some(comp) == c.components.id(weft_abi::environment::COMPONENT) {
-            let layers: Vec<weft_abi::environment::EnvironmentLayer> = weft_abi::data::from_bytes(bytes).unwrap_or_default();
-            if layers.is_empty() {
-                self.environment.remote.remove(&id);
-            } else {
-                self.environment.remote.insert(id, layers);
-            }
+            self.environment_shared(id, bytes);
         }
-        if let Some(block) = self.here.showing_blocks.get_mut(&id) {
-            if comp == shown {
-                block.shown = Vec::<ItemStack>::from_bytes(bytes).unwrap_or_default();
-            } else if Some(comp) == c.components.id(weft_abi::comp::block::ANIMATION_PROGRESS) {
-                block.animation_target = f32::from_bytes(bytes)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or_default()
-                    .clamp(0.0, 1.0);
-            }
-            return;
-        }
-        let now = self.ticks();
-        let arriving = self.arriving_tick();
         let hp = (comp == health)
             .then(|| crate::net::HealthField::from_bytes(bytes))
             .flatten();
         let shaped = (comp == shape)
             .then(|| crate::net::ShapeField::from_bytes(bytes))
             .flatten();
-        if [held, off_held, worn, shown, ground, shape].contains(&comp) {
+        if dim_stream::shows_items(comp) {
             self.entity_render.changed_items.insert(id);
         }
-        let mine = id == self.player_id;
-        let other = self.here.entities.get_mut(&id);
-        let Some(e) = (if mine { Some(&mut self.me) } else { other }) else { return };
-        if let Some(hp) = &hp {
-            // Lower health out of a lower maximum, or on joining, isn't a hit.
-            if hp.current < e.health && (!mine || (hp.maximum >= self.max_health && e.health > 0.0)) {
-                e.hurt = HURT_FLASH;
-            }
-            e.health = hp.current;
-        } else if comp == helm {
-            e.helm = IVec3::from_bytes(bytes);
-        } else if comp == riding {
+        if comp == riding {
             let seat = crate::net::RidingField::from_bytes(bytes).map(|r| (r.mount, r.seat as u8));
-            if mine && seat.is_some() && e.vehicle != seat {
+            if seat.is_some() && self.me.vehicle != seat {
                 self.player.riding = None;
                 self.player.support = None;
             }
-            e.vehicle = seat;
-        } else if comp == stuck {
-            e.stuck = crate::net::StuckField::from_bytes(bytes).map(|s| Stuck {
-                host: s.host,
-                at: glam::Vec3::from_array(s.at).as_dvec3(),
-                yaw: s.yaw,
-                pitch: f32::NAN,
-                bone: None,
-                looked: false,
-                seen_at: arriving,
-                placed: None,
-                last: None,
-                leaving: false,
-            });
-        } else if comp == burning {
-            e.burning = bytes.first().is_some_and(|&b| b != 0);
-        } else if comp == worn {
-            e.worn = Vec::<ItemStack>::get(&mut crate::net::codec::R(bytes)).unwrap_or_default();
-        } else if comp == shown {
-            e.shown = Vec::<ItemStack>::get(&mut crate::net::codec::R(bytes)).unwrap_or_default();
-        } else if comp == ground {
-            e.item = ItemStack::get(&mut crate::net::codec::R(bytes)).unwrap_or_default();
-        } else if comp == held {
-            e.held = ItemStack::get(&mut crate::net::codec::R(bytes)).unwrap_or_default();
-        } else if comp == swaps {
-            e.swaps = parse_swaps(bytes);
-        } else if comp == looping {
-            // For who wasn't around when it started; those who were have it from `PlayAction`.
-            let name = String::from_utf8_lossy(bytes);
-            if !name.is_empty() && e.action.as_ref().is_none_or(|a| a.0 != name) {
-                e.action = Some((name.into_owned(), ((arriving - e.born).max(0.0) / crate::world::TPS as f64) as f32, true));
-            }
-        } else if comp == off_held {
-            e.off_held = ItemStack::get(&mut crate::net::codec::R(bytes)).unwrap_or_default();
-        } else if comp == using {
-            let v = crate::net::UsingField::from_bytes(bytes).unwrap_or_default();
-            let ticks = v.ticks as f32;
-            if v.ticks != 0 && (e.using.is_none() || e.use_ticks != ticks) {
-                e.use_at = arriving;
-            }
-            e.use_ticks = ticks;
-            e.using = (v.ticks != 0).then(|| (e.using.map_or(0.0, |u| u.0), v.offhand));
-        } else if let Some(shaped) = &shaped {
-            (e.size, e.look) = (shaped.size(), shaped.look());
-        } else if comp == effect {
-            e.effects = crate::world::effects_on(Some(bytes), now).collect();
         }
-        if !mine {
-            return;
-        }
+        let (now, arriving) = (self.ticks(), self.arriving_tick());
+        dim_stream::entity_field(&mut self.me, comp, bytes, now, arriving, Some(self.max_health));
         // What the local player's own movement and screens go by.
         if comp == forced {
             self.player.forced =

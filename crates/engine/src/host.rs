@@ -109,6 +109,7 @@ pub static HOST: Host = Host {
     client_use_ticks_left: crate::client::modui::client_using,
     client_day_time: crate::client::modui::client_day_time,
     client_weather: crate::client::modui::client_weather,
+    client_component_holders: crate::client::modui::client_component_holders,
     client_component: crate::client::modui::client_component,
     client_entity: crate::client::modui::client_entity,
     client_target: crate::client::modui::client_target,

@@ -262,7 +262,9 @@ pub unsafe extern "C" fn client_state(c: *mut abi::ClientCtx, out: *mut abi::Cli
                 | bit(p.flying, cf::FLYING)
                 | bit(p.on_ground, cf::ON_GROUND)
                 | bit(cl.menu.is_some(), cf::MENU_OPEN);
-            s.dim = cl.here.world.dim;
+            let remote = view(c).and_then(|v| v.remote_scene(cl));
+            let world = remote.map_or(&cl.here.world, |s| &s.world);
+            s.dim = world.dim;
             s.player = cl.player_id;
             s.pos = p.pos.to_array().into();
             s.shown = cl.smooth_pos().to_array().into();
@@ -275,13 +277,13 @@ pub unsafe extern "C" fn client_state(c: *mut abi::ClientCtx, out: *mut abi::Cli
             s.selected = cl.selected as u32;
             s.mode = cl.mode.0 as u32;
             s.health = cl.health();
-            s.cubes = cl.here.world.len() as u32;
+            s.cubes = world.len() as u32;
             s.pending_meshes = cl.pending_meshes() as u32;
             s.gpu_cubes = crate::client::terrain_gpu::GPU_CUBES.load(std::sync::atomic::Ordering::Relaxed);
             s.gpu_mismatches = crate::client::terrain_gpu::GPU_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed);
             let (shown, _, _, pending) = cl.lod_stats();
             (s.lod_tiles, s.lod_pending) = (shown as u32, pending as u32);
-            s.entities = cl.here.entities.len() as u32;
+            s.entities = remote.map_or(&cl.here.entities, |s| &s.entities).len() as u32;
             s.particles = cl.particles.len() as u32;
         }
         *out = s;
@@ -607,11 +609,12 @@ pub unsafe extern "C" fn client_block_in(c: *mut abi::ClientCtx, frame: u64, pos
     unsafe {
         let Some(cl) = client(c) else { return u32::MAX };
         let p = crate::world::ivec(*pos);
+        let remote = view(c).and_then(|v| v.remote_scene(cl));
         if frame == 0 {
-            return cl.here.world.seen(p);
+            return remote.map_or(&cl.here.world, |s| &s.world).seen(p);
         }
-        cl.here
-            .entities
+        remote
+            .map_or(&cl.here.entities, |s| &s.entities)
             .get(&frame)
             .and_then(|e| e.structure.as_ref())
             .map_or(u32::MAX, |s| s.seen(p))
@@ -621,8 +624,9 @@ pub unsafe extern "C" fn client_block_in(c: *mut abi::ClientCtx, frame: u64, pos
 pub unsafe extern "C" fn client_cube_shown(c: *mut abi::ClientCtx, pos: *const abi::BlockPos) -> u32 {
     unsafe {
         client(c).is_some_and(|cl| {
-            cl.here
-                .world
+            view(c)
+                .and_then(|v| v.remote_scene(cl))
+                .map_or(&cl.here.world, |s| &s.world)
                 .cube_shown(crate::world::cube_of(crate::world::ivec(*pos)))
         }) as u32
     }
@@ -631,7 +635,12 @@ pub unsafe extern "C" fn client_cube_shown(c: *mut abi::ClientCtx, pos: *const a
 pub unsafe extern "C" fn client_light(c: *mut abi::ClientCtx, pos: *const abi::BlockPos) -> u32 {
     unsafe {
         let p = crate::world::ivec(*pos);
-        client(c).map_or(u32::MAX, |cl| if cl.here.world.block(p) == u32::MAX { u32::MAX } else { cl.here.world.light(p) })
+        client(c).map_or(u32::MAX, |cl| {
+            let world = view(c)
+                .and_then(|v| v.remote_scene(cl))
+                .map_or(&cl.here.world, |s| &s.world);
+            if world.block(p) == u32::MAX { u32::MAX } else { world.light(p) }
+        })
     }
 }
 

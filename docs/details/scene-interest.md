@@ -1,0 +1,80 @@
+# Scene interest
+
+Attach `SCENE_INTEREST` to a block entity to subscribe nearby players to a bounded area
+of the target dimension. The server sends available snapshots and saved edits. The client
+prepares full-resolution terrain once per dimension for all views, including the player's.
+A display can also draw a scene that the client already has.
+
+The area is the cubes within eight cubes of the target, or within the player's view distance
+if that is less. A player is subscribed to at most four such areas at once, the nearest first.
+For each the server sends every changed and saved cube of the area and the dimension's distant
+terrain, and the client generates the rest of the area at full resolution: a holder near a
+player costs about as much as a small second view.
+
+## How far a scene opens
+
+`SceneInterest::reach` is the distance, in blocks, within which the scene is open: the client
+shows it through the holder's surface, and farther the surface stands closed with fog. It is
+48 (`SceneInterest::REACH`) unless you set it, and a world lets no scene open farther than its
+rule `core:scene_reach`, 128 by default.
+
+```rust
+SceneInterest { target, dimension, reach: 96.0 }
+SceneInterest { target, dimension, ..Default::default() } // 48
+```
+
+The server and the client measure it the same way: from the player's eye to the middle of
+the holder's surface (`SurfaceView::center`), or to the holder itself when it has no surface.
+The server subscribes the player 16 blocks before that, so that the scene is there when the
+surface opens, and keeps the subscription for 8 blocks more on the way out, so that a step
+back and forth does not send the scene again. A surface seen inside another view is always
+open.
+
+## What is in the scene
+
+Within three cubes of the target the server sends the cubes as they are, and tells of what
+is there as it does around the player: entities with what they wear, hold and do, the blocks
+that show something, moving structures with their cubes, who is mining. An entity that goes
+out of the area is gone from the scene, one killed there dies there. When the player goes
+through to the scene, the client keeps all of it and the server goes on from what it told.
+Sounds and particles are sent for what happens near an exit in the dimension the player is
+in, not for a scene of another dimension.
+
+Scene interest controls delivery to clients. It leaves server regions free to unload.
+Use `World::keep_loaded_in` separately when remote blocks need to keep simulating.
+
+## Example
+
+A monitor can read its camera position and dimension from the subscription.
+
+```rust
+.entity(|e| e.attach(&SURFACE_VIEW).attach(&SCENE_INTEREST)
+    .surface_camera(|client, holder, _surface, _viewer| {
+        let interest = client.component_of(holder, &SCENE_INTEREST)?;
+        Some(SurfaceOutput {
+            dimension: interest.dimension,
+            pose: ViewPose {
+                eye: interest.target,
+                forward: [0.0, -1.0, 0.0],
+                up: [0.0, 0.0, -1.0],
+                fov_y: 55.0,
+            },
+            ..SurfaceOutput::default()
+        })
+    }))
+```
+
+The server callback sets the display geometry and the subscription independently.
+
+```rust
+w.set_component(holder, &SURFACE_VIEW, SurfaceView {
+    center: [16.0, 72.0, 5.0],
+    half_right: [2.0, 0.0, 0.0],
+    half_up: [0.0, 1.0, 0.0],
+});
+w.set_component(holder, &SCENE_INTEREST, SceneInterest {
+    target: [40.5, 85.0, -11.5],
+    dimension: dimension_key(target_dimension),
+    reach: 32.0,
+});
+```

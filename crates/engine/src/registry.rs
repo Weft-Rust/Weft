@@ -780,6 +780,12 @@ fn engine_components() -> Vec<RawEntry> {
     // Variable length (no bytes): attribute modifiers, timers, a placed block's own name (a
     // renamed chest).
     for (name, schema, flags, default) in [
+        (
+            abi::SceneInterest::COMPONENT,
+            <abi::SceneInterest as abi::Schema>::SCHEMA,
+            cf::SAVE | shown,
+            vec![0; size_of::<abi::SceneInterest>()],
+        ),
         (abi::SurfaceView::COMPONENT, <abi::SurfaceView as abi::Schema>::SCHEMA, cf::SAVE | shown, vec![0; size_of::<abi::SurfaceView>()]),
         (abi::comp::ENERGY, energy.0, energy.1, energy.2),
         (MODIFIERS, "bytes", cf::SAVE, Vec::new()),

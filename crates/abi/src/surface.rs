@@ -35,6 +35,47 @@ impl SurfaceView {
     }
 }
 
+/// A bounded scene subscription requested near the owning entity, independent of rendering.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneInterest {
+    pub target: [f64; 3],
+    /// Stable dimension name hash (SDK `dimension_key`).
+    pub dimension: u64,
+    /// How far the scene opens, in blocks from a player's eye to the middle of the holder's
+    /// surface (`SurfaceView::center`), or to the holder if it has none. Within it the client
+    /// shows the scene through the surface; farther the surface stands closed with fog. The
+    /// server sends the scene from a little farther, for it to be there by then, and no world
+    /// lets it open farther than its rule `core:scene_reach`. `REACH` unless set.
+    pub reach: f64,
+}
+
+impl Default for SceneInterest {
+    /// No subscription: no dimension. `reach` is `REACH`, for `..Default::default()`.
+    fn default() -> Self {
+        Self { target: [0.; 3], dimension: 0, reach: Self::REACH }
+    }
+}
+
+impl crate::Schema for SceneInterest {
+    const SCHEMA: &'static str = "{target:[f64;3],dimension:u64,reach:f64}";
+}
+
+impl SceneInterest {
+    pub const COMPONENT: &'static str = "core:scene_interest";
+    /// The `reach` of an interest that does not say: 48 blocks.
+    pub const REACH: f64 = 48.0;
+
+    /// Zeroed or malformed components subscribe to nothing.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != size_of::<Self>() {
+            return None;
+        }
+        let interest = crate::data::from_bytes::<Self>(bytes)?;
+        (interest.dimension != 0 && reachable(interest.target) && interest.reach.is_finite() && interest.reach > 0.).then_some(interest)
+    }
+}
+
 /// Camera position, orientation and vertical field of view in degrees.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -9,3 +9,8 @@ With `SurfaceOutput::UV`, the image fills the display. With `SurfaceOutput::PROJ
 each fragment samples the image at the viewer's screen coordinates. Set `mirror_x` to
 flip the image horizontally. In the destination world, `clip_plane = [nx, ny, nz, d]`
 keeps points `p` for which `dot(n, p) + d >= 0`. A zero plane disables clipping.
+
+frame draws at most; the rest, and all of them at 0, stand closed with fog. So does a surface
+the player is farther from than its scene opens (`SceneInterest::reach`, 48 blocks for a holder
+that does not say).
+See [Scene interest](scene-interest.md) for subscribing to a remote scene and displaying it on a monitor.

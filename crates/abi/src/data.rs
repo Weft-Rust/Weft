@@ -368,6 +368,7 @@ schema_data!(
     BrainMemory,
     HeldChange,
     SurfaceView,
+    SceneInterest,
     ShapeStep,
     ItemStack,
     Mounting,

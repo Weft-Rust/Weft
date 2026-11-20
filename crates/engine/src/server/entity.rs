@@ -506,6 +506,9 @@ pub struct Entities {
     pub inventories: FxHashMap<u64, Vec<ItemStack>>,
     pub dirty_inv: FxHashSet<u64>,
     pub dirty_comp: FxHashSet<(u64, u32)>,
+    /// Populated while gathering component updates, so subscriptions only visit surface holders.
+    pub(super) surface_holders: FxHashSet<u64>,
+    pub(super) scene_observers: FxHashSet<u64>,
     /// Synced components as last sent, to find what changed (`find_changes`).
     sent: FxHashMap<(u64, u32), Box<[u8]>>,
     pub blocks: FxHashMap<u64, BlockData>,
@@ -890,10 +893,31 @@ impl Entities {
         }
     }
 
+    /// Where something that holds components is: an entity, or a block of the world itself.
+    pub fn holder_pos(&self, id: u64) -> Option<DVec3> {
+        self.get(id).map(|e| e.pos).or_else(|| {
+            self.blocks
+                .get(&id)
+                .filter(|block| block.frame == 0)
+                .map(|block| block.center())
+        })
+    }
+
     /// Marks synced components whose bytes differ from what was last sent, however they changed
     /// (mods write through pointers, systems like energy write directly).
     pub fn find_changes(&mut self, synced: &[bool]) {
+        let ids = crate::content::try_content().map(|c| &c.ids);
+        let surface = ids.and_then(|ids| ids.surface_view);
+        let interest = ids.and_then(|ids| ids.scene_interest);
+        self.surface_holders.clear();
+        self.scene_observers.clear();
         for (k, v) in &self.comps {
+            if Some(k.1) == interest {
+                self.scene_observers.insert(k.0);
+            }
+            if Some(k.1) == surface {
+                self.surface_holders.insert(k.0);
+            }
             if synced.get(k.1 as usize).copied().unwrap_or(false) && self.sent.get(k) != Some(v) {
                 self.dirty_comp.insert(*k);
                 self.sent.insert(*k, v.clone());

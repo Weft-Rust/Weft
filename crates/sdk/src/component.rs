@@ -71,6 +71,8 @@ unsafe impl Value for abi::BrainMemory {}
 unsafe impl Value for abi::HeldChange {}
 // SAFETY: SurfaceView is repr(C), has no padding, and contains only numbers.
 unsafe impl Value for abi::SurfaceView {}
+// SAFETY: SceneInterest is repr(C), with five eight-byte fields and no padding.
+unsafe impl Value for abi::SceneInterest {}
 
 /// A stable text view (`str` schema). Values serialize as UTF-8, never as pointers.
 #[repr(transparent)]

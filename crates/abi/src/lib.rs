@@ -12,7 +12,7 @@ pub mod data;
 pub mod editor;
 pub mod environment;
 mod surface;
-pub use surface::{SurfaceCameraArgs, SurfaceOutput, SurfaceView, ViewPose};
+pub use surface::{SceneInterest, SurfaceCameraArgs, SurfaceOutput, SurfaceView, ViewPose};
 
 use core::ffi::c_void;
 use core::sync::atomic::AtomicU32;
@@ -4611,6 +4611,9 @@ pub struct Host {
     /// Ticks left of the item being used, negative when none.
     pub client_use_ticks_left: unsafe extern "C" fn(client: *mut ClientCtx) -> f32,
     pub client_day_time: unsafe extern "C" fn(client: *mut ClientCtx) -> u64,
+    /// Enumerate IDs with a synchronized component, including visible block entities.
+    /// Returns the required capacity. A null output with zero capacity queries the size.
+    pub client_component_holders: unsafe extern "C" fn(client: *mut ClientCtx, comp: u32, out: *mut u64, capacity: usize) -> usize,
     /// Synced component of an entity the client knows (own player always), null if unknown.
     pub client_component: unsafe extern "C" fn(client: *mut ClientCtx, id: u64, comp: u32) -> *const u8,
     pub client_entity: unsafe extern "C" fn(client: *mut ClientCtx, id: u64, out: *mut EntityState) -> u32,

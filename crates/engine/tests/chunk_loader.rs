@@ -102,4 +102,21 @@ fn overlapping_regions_hold_until_the_last_release() {
         send(vec![change, In::SpaceLanded(serial)]);
         assert_eq!(after_batch(&terrain, marker, serial, true), retained);
     }
+
+    // A cube the server sent waits for the cubes around it that are still being made. When the
+    // player comes to stand there it is handed over as it is, and once.
+    let (jobs, _never_made) = crossbeam_channel::unbounded();
+    let scene = terrain::spawn(jobs, Arc::new(true.into()));
+    let send = |messages| scene.tx.send(In::Many(messages)).unwrap();
+    send(vec![
+        In::Reset { dim, seed: 29 },
+        In::Areas { centers: vec![marker], radius: 1 },
+        In::Cube { pos: marker, cube: Arc::new(Cube::uniform(AIR, 15)), edit: false },
+        In::SpaceLanded(60),
+    ]);
+    assert!(!after_batch(&scene, marker, 60, false), "a cube was shown before the cubes around it");
+    send(vec![In::HandOverSent, In::SpaceLanded(61)]);
+    assert!(after_batch(&scene, marker, 61, false), "the server's cube stayed with the terrain thread");
+    send(vec![In::HandOverSent, In::SpaceLanded(62)]);
+    assert!(!after_batch(&scene, marker, 62, false), "a cube the world has was handed over again");
 }

@@ -55,6 +55,9 @@ struct Slot {
 
 pub struct ClientWorld {
     pub dim: u32,
+    /// Area edit history for this dimension, ready to seed primary generation at a handoff.
+    pub area_edits: Vec<String>,
+    pub(super) parsed_edits: Arc<Vec<crate::server::area::AreaFill>>,
     cubes: FxHashMap<IVec3, Slot>,
     exhaust: FxHashMap<IVec3, Vec<IVec3>>,
     pub time: u64,
@@ -301,6 +304,8 @@ impl ClientWorld {
         let (tx, rx) = unbounded();
         ClientWorld {
             dim,
+            area_edits: Vec::new(),
+            parsed_edits: Default::default(),
             cubes: FxHashMap::default(),
             exhaust: FxHashMap::default(),
             time: 0,
@@ -447,6 +452,21 @@ impl ClientWorld {
         self.cubes.get(&p).map(|s| &s.cube)
     }
 
+    pub(super) fn set_area_edits(&mut self, all: bool, specs: Vec<String>) -> Vec<crate::server::area::AreaFill> {
+        let edits: Vec<_> = specs
+            .iter()
+            .filter_map(|s| crate::server::area::AreaFill::parse(crate::content::content(), s))
+            .collect();
+        if all {
+            self.parsed_edits = Arc::new(edits.clone());
+            self.area_edits = specs;
+        } else {
+            Arc::make_mut(&mut self.parsed_edits).extend_from_slice(&edits);
+            self.area_edits.extend(specs);
+        }
+        edits
+    }
+
     /// The biome of the column a block is in, if its cube is here.
     pub fn biome_at(&self, p: IVec3) -> Option<u16> {
         self.cube(p >> 4i32)
@@ -513,6 +533,8 @@ impl ClientWorld {
     }
 
     pub fn clear(&mut self) {
+        self.area_edits.clear();
+        self.parsed_edits = Default::default();
         self.removed.extend(self.cubes.keys().copied());
         self.cubes.clear();
         self.exhaust.clear();
@@ -761,6 +783,13 @@ impl ClientWorld {
 
     pub fn has_wire_dirty(&self) -> bool {
         !self.wire_dirty.is_empty()
+    }
+
+    /// Remote meshes use their vertices' biome colors, with no wire overlay or distant terrain.
+    pub(super) fn finish_remote_updates(&mut self) {
+        self.end_batch();
+        self.tints_dirty.clear();
+        self.wire_dirty.clear();
     }
 
     pub fn take_wire_dirty(&mut self) -> Vec<IVec3> {
@@ -1065,7 +1094,7 @@ impl ClientWorld {
             self.order.clear();
             self.order.extend(self.ready.iter().copied());
             self.order
-                .par_sort_unstable_by_key(|p| std::cmp::Reverse((*p - center).length_squared()));
+                .par_sort_unstable_by_key(|p| std::cmp::Reverse((*p - center).as_i64vec3().length_squared()));
             (self.order_center, self.order_size) = (center, self.ready.len());
         }
         let mut take = max_in_flight - self.in_flight.len();

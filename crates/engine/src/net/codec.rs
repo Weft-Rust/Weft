@@ -448,8 +448,8 @@ mod tests {
                 "chat.message",
                 vec![Arg::Text("me".into()), Arg::Int(-3), Arg::Msg(Msg::new("k", vec![Arg::Float(1.5, 2)]))],
             ))),
-            ToClient::Despawn(vec![(4, true)]),
-            ToClient::PlayAction(Vec::new()),
+            ToClient::Despawn { dim: 2, gone: vec![(4, true)] },
+            ToClient::PlayAction { dim: 0, list: Vec::new() },
         ] {
             let bytes = encode_client(&m);
             assert_eq!(bytes[0] as usize, m.kind());
@@ -466,9 +466,14 @@ mod tests {
             (ClientTag::Cube, Scope::Dim),
             (ClientTag::Clock, Scope::Dim),
             (ClientTag::Lightning, Scope::Dim),
-            (ClientTag::Moves, Scope::World),
-            (ClientTag::BodyLight, Scope::World),
+            // Entities are told by dimension: the player's own or one seen through a surface.
+            (ClientTag::Spawn, Scope::Dim),
+            (ClientTag::Moves, Scope::Dim),
+            (ClientTag::Despawn, Scope::Dim),
+            (ClientTag::SharedComponents, Scope::Dim),
+            (ClientTag::BodyLight, Scope::Dim),
             (ClientTag::Sounds, Scope::World),
+            (ClientTag::Particles, Scope::World),
             (ClientTag::Knock, Scope::Body),
             (ClientTag::Look, Scope::Body),
             (ClientTag::Teleport, Scope::Session),
@@ -478,7 +483,8 @@ mod tests {
         ] {
             assert_eq!(tag.scope(), scope, "{tag:?}");
         }
-        assert_eq!(ToClient::Despawn(vec![(4, true)]).scope(), Scope::World);
+        assert_eq!(ToClient::Despawn { dim: 1, gone: vec![(4, true)] }.scope(), Scope::Dim);
+        assert_eq!(ToClient::Particles(Vec::new()).scope(), Scope::World);
         assert_eq!(ToClient::Unload { dim: 1, pos: IVec3::ZERO }.scope(), Scope::Dim);
         // A command is at the world its client showed, or at none.
         for &tag in ServerTag::ALL {

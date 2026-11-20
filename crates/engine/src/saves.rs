@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use glam::IVec3;
-use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
+use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::app::{Ctx, Request};
@@ -456,6 +456,16 @@ pub(crate) struct CubeIndex {
 }
 
 impl CubeIndex {
+    pub(crate) fn saved_positions(&self, dim: u32) -> &FxHashSet<IVec3> {
+        &self.saved[dim as usize]
+    }
+
+    pub(crate) fn published(&self, dim: u32, pos: IVec3) -> Option<Arc<Cube>> {
+        self.pending
+            .get(&(dim, pos))
+            .map(|snapshot| snapshot.cube.clone())
+    }
+
     pub(crate) fn publish(&mut self, dim: u32, pos: IVec3, cube: Arc<Cube>, around: crate::server::lod_tops::Around, entities: Vec<u8>) {
         self.saved[dim as usize].insert(pos);
         self.pending
@@ -557,9 +567,8 @@ impl Storage {
         self.on_disk.contains(&(dim, r))
     }
 
-    /// Cubes with a published snapshot, including those awaiting their disk write.
-    pub fn saved(&self, dim: u32) -> MappedRwLockReadGuard<'_, FxHashSet<IVec3>> {
-        RwLockReadGuard::map(self.cubes.read(), |index| &index.saved[dim as usize])
+    pub(crate) fn disk_revision(&self, dim: u32, pos: IVec3) -> Option<u64> {
+        self.last_written.get(&(dim, pos)).copied()
     }
 
     pub(crate) fn write_pending(&mut self, c: &Content, dim: u32, pos: IVec3) {

@@ -15,6 +15,7 @@ impl Server {
                 _ => None,
             })
             .collect();
+        self.update_surface_views(c);
 
         let mut unsent = 0u64;
         for pi in 0..self.players.len() {
@@ -25,9 +26,13 @@ impl Server {
             let full = self.full_view(&self.players[pi]);
             let Server { players, dims, tick, storage, tick_rate, .. } = self;
             let p = &mut players[pi];
+            let rate_told = p.sent_rate == *tick_rate;
+            // Full-distance surface coverage participates in the same unload decision as
+            // the primary view, including the first sync after a dimension handoff.
+            surface_terrain::update(p, dims);
             let dim = &mut dims[p.dim as usize];
             let d = p.dim as usize;
-            send_far(c, p, dim, storage.as_ref(), full, *tick);
+            send_far(c, p, dim, storage.as_ref(), self.unload_index.as_deref(), full, *tick);
             send_block_changes(p, dim);
             send_clock(p, dim, *tick, *tick_rate);
             if !p.joined {
@@ -35,11 +40,16 @@ impl Server {
                 unsent += send_cubes(p, dim, &c.dims[d], view, full, &settled[d]);
                 continue;
             }
-            send_mining(p, &mining_now[d], *tick);
             let viewer = dim
                 .entity(p.entity)
                 .map_or((DVec3::ZERO, GameMode::SURVIVAL), |e| (e.pos, e.mode));
-            send_entities(c, p, dim, &moved[d], *tick, view.radius, viewer, &open_blocks);
+            let mount = dim
+                .entity(p.entity)
+                .and_then(|e| e.vehicle)
+                .map(|(id, _)| id);
+            let seen_by = Viewer { mode: viewer.1, mount };
+            let area = Area::of(p, p.dim, viewer.0, view.radius);
+            send_entities(c, p, dim, &moved[d], &mining_now[d], *tick, &area, seen_by, &open_blocks);
             send_own_state(c, p, dim);
             let mut shapes = gizmos_for(p, dim, *tick, viewer.0);
             super::mob_gizmos::collect(c, p, dim, *tick, viewer.0, &mut shapes);
@@ -47,6 +57,17 @@ impl Server {
                 p.conn.send(ToClient::Gizmos(shapes));
             }
             unsent += send_cubes(p, dim, &c.dims[d], view, full, &settled[d]);
+            surface_views::send(c, p, dims, storage.as_ref(), self.unload_index.as_deref(), *tick, *tick_rate, rate_told);
+            // What is in the dimensions seen through surfaces, once the client has heard of each.
+            let mut scenes: Vec<u32> = p.remote_sent.keys().copied().collect();
+            scenes.sort_unstable();
+            for &id in &scenes {
+                let area = Area::of(p, id, viewer.0, view.radius);
+                let i = id as usize;
+                send_entities(c, p, &dims[i], &moved[i], &mining_now[i], *tick, &area, seen_by, &open_blocks);
+            }
+            let own = p.dim;
+            p.keep_told(|dim| dim == own || scenes.contains(&dim));
         }
         self.shared.unsent.store(unsent, Ordering::Relaxed);
         let pending = self.backlog.len() + self.dims.iter().map(|d| d.generating.len()).sum::<usize>();
@@ -178,7 +199,13 @@ fn send_block_changes(p: &mut Player, dim: &DimSet) {
     p.glow_sent = true;
 }
 
-fn send_space_changes(conn: &mut crate::net::ServerConn, dim: u32, frame: u64, space: &super::space::Space, sent: impl Fn(IVec3) -> bool) {
+pub(super) fn send_space_changes(
+    conn: &mut crate::net::ServerConn,
+    dim: u32,
+    frame: u64,
+    space: &super::space::Space,
+    sent: impl Fn(IVec3) -> bool,
+) {
     for (pos, cube) in &space.resend {
         if sent(*pos) {
             conn.send(ToClient::Cube { dim, frame, pos: *pos, cube: cube.clone(), edit: true });
@@ -211,24 +238,115 @@ fn send_space_changes(conn: &mut crate::net::ServerConn, dim: u32, frame: u64, s
     }
 }
 
-/// Everyone else's mining in this dimension: cracks for those near, and their arms.
-fn send_mining(p: &mut Player, cracks: &[crate::net::Crack], tick: u64) {
+/// Everyone else's mining in dimension `dim`: cracks for those the player is told of, and
+/// their arms.
+fn send_mining(p: &mut Player, dim: u32, cracks: &[crate::net::Crack], tick: u64) {
     let mine: Vec<crate::net::Crack> = cracks
         .iter()
         .copied()
-        .filter(|m| m.0 != p.entity && p.known.contains(&m.0))
+        .filter(|m| m.0 != p.entity && p.knows(m.0, dim))
         .collect();
-    if mine != p.sent_cracks {
-        p.conn.send(ToClient::Cracks(mine.clone()));
-        p.sent_cracks = mine;
+    if p.sent_cracks.get(&dim).map_or(&[][..], Vec::as_slice) != mine {
+        p.conn.send(ToClient::Cracks { dim, cracks: mine.clone() });
+        if mine.is_empty() {
+            p.sent_cracks.remove(&dim);
+        } else {
+            p.sent_cracks.insert(dim, mine);
+        }
     }
     if tick % 5 == 0 {
-        for m in cracks
+        let swinging: Vec<u64> = cracks
             .iter()
-            .filter(|m| m.0 != p.entity && p.known.contains(&m.0))
-        {
-            p.conn.send(ToClient::EntitySwing { id: m.0, off: false });
+            .filter(|m| m.0 != p.entity && p.knows(m.0, dim))
+            .map(|m| m.0)
+            .collect();
+        for id in swinging {
+            p.conn.send(ToClient::EntitySwing { dim, id, off: false });
         }
+    }
+}
+
+/// Where in one dimension a player is told of entities and blocks: around itself in the
+/// dimension it is in, and around the exit of every surface near it, there or in a dimension it
+/// only sees. One stream serves them all (`send_entities`).
+pub(super) struct Area {
+    /// The player's place and the square of how far it is told of things from there. None in a
+    /// dimension it only sees.
+    own: Option<(DVec3, f64)>,
+    views: Vec<View>,
+}
+
+impl Area {
+    fn of(p: &Player, dim: u32, me: DVec3, radius: i32) -> Area {
+        Area {
+            own: (dim == p.dim).then(|| (me, ((radius * 16) as f64).powi(2))),
+            views: p
+                .surface_views
+                .iter()
+                .filter_map(|&(d, view)| (d == dim).then_some(view))
+                .collect(),
+        }
+    }
+
+    fn has(&self, pos: DVec3) -> bool {
+        self.own
+            .is_some_and(|(me, range2)| (pos - me).length_squared() <= range2)
+            || self
+                .views
+                .iter()
+                .any(|v| v.contains(cube_of(pos.floor().as_ivec3())))
+    }
+
+    /// Whether any of a box is in it: the hull of a body reaches where its origin is not.
+    fn touches(&self, bounds: crate::physics::Aabb) -> bool {
+        self.own
+            .is_some_and(|(me, range2)| (me - me.clamp(bounds.min, bounds.max)).length_squared() <= range2)
+            || self.views.iter().any(|v| {
+                let middle = v.center.as_dvec3() * 16. + DVec3::splat(8.);
+                v.contains(cube_of(middle.clamp(bounds.min, bounds.max).floor().as_ivec3()))
+            })
+    }
+
+    /// The regions that can have anything in it. Around the player, all of the dimension, as
+    /// ever; of a dimension only seen, those that own the cubes around its exits, so that what
+    /// such a view costs does not grow with what else is loaded there.
+    fn regions<'a>(&self, dim: &'a DimSet) -> Vec<&'a Dim> {
+        if self.own.is_some() {
+            return dim.regions.iter().collect();
+        }
+        let mut found: Vec<usize> = self
+            .views
+            .iter()
+            .flat_map(|v| {
+                dim.regions_between(v.center - IVec3::new(v.radius, v.down, v.radius), v.center + IVec3::new(v.radius, v.up, v.radius))
+            })
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found.into_iter().map(|i| &dim.regions[i]).collect()
+    }
+}
+
+/// Who looks, for what is shown to some and not to others. The player's own, whichever
+/// dimension the entities told are in.
+#[derive(Clone, Copy)]
+pub(super) struct Viewer {
+    mode: GameMode,
+    mount: Option<u64>,
+}
+
+impl Player {
+    /// Whether its client has entity `id` in dimension `dim`.
+    pub(super) fn knows(&self, id: u64, dim: u32) -> bool {
+        self.known.get(&id) == Some(&dim)
+    }
+
+    /// Lets go of what it was told of the dimensions its client no longer has: the client
+    /// dropped all of it with the dimension.
+    fn keep_told(&mut self, kept: impl Fn(u32) -> bool) {
+        self.known.retain(|_, dim| kept(*dim));
+        self.known_blocks.retain(|_, (dim, ..)| kept(*dim));
+        self.sent_cracks.retain(|dim, _| kept(*dim));
     }
 }
 
@@ -240,25 +358,29 @@ fn send_clock(p: &mut Player, dim: &DimSet, tick: u64, rate: u32) {
     }
 }
 
-/// Entities in range: spawn new ones, despawn gone ones, stream movement.
+/// Entities of one dimension in the player's area there: spawn new ones, despawn gone ones,
+/// stream movement, with the blocks that show something and who is mining. Every message names
+/// the dimension, and the client keeps what it is told with that dimension, shown or seen
+/// through a surface.
 fn send_entities(
     c: &'static Content,
     p: &mut Player,
     dim: &DimSet,
     moved: &[crate::net::Move],
+    cracks: &[crate::net::Crack],
     tick: u64,
-    radius: i32,
-    (me, me_mode): (DVec3, GameMode),
+    area: &Area,
+    Viewer { mode: me_mode, mount }: Viewer,
     open_blocks: &FxHashSet<u64>,
 ) {
-    let range2 = ((radius * 16) as f64).powi(2);
-    let mount = dim
-        .entity(p.entity)
-        .and_then(|e| e.vehicle)
-        .map(|(id, _)| id);
+    let d = dim.id;
+    let regions = area.regions(dim);
+    send_mining(p, d, cracks, tick);
     let mut spawn = Vec::new();
+    // Told in another dimension until now: it went from there to here.
+    let mut left: Vec<(u32, u64)> = Vec::new();
     let mut visible = FxHashSet::default();
-    for reg in &dim.regions {
+    for reg in &regions {
         // Spectators are seen only by other spectators.
         // Hidden ones are seen by the hidden alone.
         let hidden = |m: GameMode| m.has(crate::tag_bits::game_mode::HIDDEN);
@@ -271,7 +393,7 @@ fn send_entities(
             .filter(|e| e.in_world() && e.id != p.entity && (!e.player || e.alive()))
             .filter(shown)
         {
-            if !p.known.contains(&e.id)
+            if !p.knows(e.id, d)
                 && reg
                     .bodies
                     .get(&e.id)
@@ -280,23 +402,24 @@ fn send_entities(
             {
                 continue;
             }
-            if Some(e.id) != mount && (e.pos - me).length_squared() > range2 {
+            if Some(e.id) != mount && !area.has(e.pos) {
                 let near_body = reg
                     .bodies
                     .get(&e.id)
                     .and_then(|b| b.bounds)
                     .is_some_and(|(lo, hi)| {
-                        let bounds = e
-                            .body_place()
-                            .box_to_world(crate::physics::Aabb { min: lo.as_dvec3(), max: (hi + IVec3::ONE).as_dvec3() });
-                        (me - me.clamp(bounds.min, bounds.max)).length_squared() <= range2
+                        area.touches(
+                            e.body_place()
+                                .box_to_world(crate::physics::Aabb { min: lo.as_dvec3(), max: (hi + IVec3::ONE).as_dvec3() }),
+                        )
                     });
                 if !near_body {
                     continue;
                 }
             }
             visible.insert(e.id);
-            if !p.known.contains(&e.id) {
+            if !p.knows(e.id, d) {
+                left.extend(p.known.get(&e.id).map(|&was| (was, e.id)));
                 spawn.push(EntityView {
                     id: e.id,
                     kind: e.kind,
@@ -314,36 +437,37 @@ fn send_entities(
             }
         }
     }
-    let taken: Vec<(u64, u64)> = dim
-        .regions
+    left.sort_unstable();
+    for gone in left.chunk_by(|a, b| a.0 == b.0) {
+        p.conn
+            .send(ToClient::Despawn { dim: gone[0].0, gone: gone.iter().map(|&(_, id)| (id, false)).collect() });
+    }
+    let taken: Vec<(u64, u64)> = regions
         .iter()
         .flat_map(|r| r.entities.taken.iter())
-        .filter(|t| p.known.contains(&t.0))
+        .filter(|t| p.knows(t.0, d))
         .copied()
         .collect();
     if !taken.is_empty() {
-        p.conn.send(ToClient::Taken(taken));
+        p.conn.send(ToClient::Taken { dim: d, taken });
     }
-    // A mob killed this tick is gone already: the flag starts its death animation.
+    // A mob killed this tick is gone already: the flag starts its death animation. It may have
+    // died in a region the area no longer looks into.
     let killed = |id: &u64| dim.regions.iter().any(|r| r.entities.killed.contains(id));
     let gone: Vec<(u64, bool)> = p
         .known
         .iter()
-        .copied()
-        .filter(|id| !visible.contains(id))
-        .map(|id| (id, killed(&id)))
+        .filter(|&(id, at)| *at == d && !visible.contains(id))
+        .map(|(&id, _)| (id, killed(&id)))
         .collect();
     if !gone.is_empty() {
-        p.conn.send(ToClient::Despawn(gone));
+        p.conn.send(ToClient::Despawn { dim: d, gone });
     }
     // Components every viewer gets: all of newly seen entities, changes of known ones.
     let mut shared: Vec<(u64, u32, Vec<u8>)> = Vec::new();
-    for reg in &dim.regions {
+    for reg in &regions {
         for &(id, comp) in &reg.entities.dirty_comp {
-            if id != p.entity
-                && p.known.contains(&id)
-                && visible.contains(&id)
-                && c.game.components[comp as usize].flags & cf::SYNC_WATCHERS != 0
+            if id != p.entity && p.knows(id, d) && visible.contains(&id) && c.game.components[comp as usize].flags & cf::SYNC_WATCHERS != 0
             {
                 shared.extend(
                     reg.entities
@@ -365,20 +489,21 @@ fn send_entities(
         }
     }
     if !spawn.is_empty() {
-        p.conn.send(ToClient::Spawn(spawn));
+        p.conn.send(ToClient::Spawn { dim: d, list: spawn });
     }
-    for reg in &dim.regions {
+    for reg in &regions {
         for (&frame, space) in &reg.bodies {
             if !visible.contains(&frame) {
                 continue;
             }
-            let new = !p.known.contains(&frame);
+            let new = !p.knows(frame, d);
             if if new { !space.dry_boxes.is_empty() } else { space.dry_changed } {
                 p.conn
-                    .send(ToClient::BodyAir { frame, boxes: space.dry_boxes.clone() });
+                    .send(ToClient::BodyAir { dim: d, frame, boxes: space.dry_boxes.clone() });
             }
             if new || space.world_light_changed {
                 p.conn.send(ToClient::BodyLight {
+                    dim: d,
                     frame,
                     lights: space
                         .world_light
@@ -389,14 +514,16 @@ fn send_entities(
             }
             if new {
                 for (&pos, cube) in &space.cubes {
-                    p.send_space_cube(c, frame, pos, cube.clone(), Some(space));
+                    p.send_space_cube(c, d, frame, pos, cube.clone(), Some(space));
                 }
             } else {
-                send_space_changes(&mut p.conn, p.dim, frame, space, |_| true);
+                send_space_changes(&mut p.conn, d, frame, space, |_| true);
             }
         }
     }
-    for reg in &dim.regions {
+    for reg in &regions {
+        // The cubes of this dimension the client has.
+        let sent = if d == p.dim { Some(&p.sent) } else { p.remote_sent.get(&d) };
         for (&frame, space) in &reg.bodies {
             let Some(transfer) = space
                 .transfer
@@ -415,43 +542,57 @@ fn send_entities(
                         .chain(footprint.iter().map(|&d| cube_of(pos + d)))
                         .collect::<Vec<_>>()
                 })
-                .filter(|pos| if destination == 0 { p.sent.contains(pos) } else { visible.contains(&destination) })
+                .filter(|pos| if destination == 0 { sent.is_some_and(|sent| sent.contains(pos)) } else { visible.contains(&destination) })
                 .collect();
             cubes.sort_unstable_by_key(|pos| pos.to_array());
             cubes.dedup();
             p.conn
-                .send(ToClient::SpaceLanded { dim: p.dim, frame, destination, cubes });
+                .send(ToClient::SpaceLanded { dim: d, frame, destination, cubes });
         }
     }
     if !shared.is_empty() {
-        p.conn.send(ToClient::SharedComponents(shared));
+        p.conn
+            .send(ToClient::SharedComponents { dim: d, list: shared });
     }
     let moves: Vec<crate::net::Move> = moved
         .iter()
-        .filter(|m| p.known.contains(&m.id) && visible.contains(&m.id))
+        .filter(|m| p.knows(m.id, d) && visible.contains(&m.id))
         .copied()
         .collect();
-    // Every tick, moving or not: clients show what they see by its timeline, clips included.
-    p.conn.send(ToClient::Moves { tick, moves });
-    send_block_views(c, p, dim, &visible, me, range2, open_blocks);
-    p.known = visible;
+    // Of the player's dimension every tick, moving or not: clients show what they see by its
+    // timeline, clips included. One timeline serves every dimension.
+    if d == p.dim || !moves.is_empty() {
+        p.conn.send(ToClient::Moves { dim: d, tick, moves });
+    }
+    send_block_views(c, p, d, &regions, &visible, area, open_blocks);
+    p.known.retain(|id, at| *at != d || visible.contains(id));
+    p.known.extend(visible.into_iter().map(|id| (id, d)));
 }
 
 fn send_block_views(
     c: &Content,
     p: &mut Player,
-    dim: &DimSet,
+    dim: u32,
+    regions: &[&Dim],
     bodies: &FxHashSet<u64>,
-    eye: DVec3,
-    range2: f64,
+    area: &Area,
     open_blocks: &FxHashSet<u64>,
 ) {
     let mut changed = Vec::new();
     let mut shared = Vec::new();
+    // Told in another dimension until now: on a body that went from there to here.
+    let mut left: Vec<(u32, u64)> = Vec::new();
     let sign_text = c.components.id(weft_abi::comp::SIGN_TEXT);
-    for reg in &dim.regions {
+    for reg in regions {
+        let sent = if dim == p.dim { Some(&p.sent) } else { p.remote_sent.get(&dim) };
         let data = &reg.entities;
-        for &id in &data.public_blocks {
+        // A block that holds a surface is told with all it shares, whether its kind says it
+        // holds one or a mod gave it the surface: a view of it is drawn by that alone.
+        let holders = data
+            .surface_holders
+            .iter()
+            .filter(|id| !data.public_blocks.contains(id) && data.blocks.contains_key(id));
+        for &id in data.public_blocks.iter().chain(holders) {
             let block = data.blocks[&id];
             if block.frame != 0 && !bodies.contains(&block.frame) {
                 continue;
@@ -459,14 +600,8 @@ fn send_block_views(
             let local = block.center();
             let def = &c.game.block_data[&block.kind];
             let animation = def.animation.as_ref();
-            let streamed_model = animation.is_some() && (block.frame != 0 || p.sent.contains(&cube_of(block.cell)));
-            if !streamed_model
-                && reg
-                    .space_pose(block.frame)
-                    .to_world(local)
-                    .distance_squared(eye)
-                    > range2
-            {
+            let streamed_model = animation.is_some() && (block.frame != 0 || sent.is_some_and(|sent| sent.contains(&cube_of(block.cell))));
+            if !streamed_model && !area.has(reg.space_pose(block.frame).to_world(local)) {
                 continue;
             }
             let sign = sign_text.is_some_and(|id| def.watched.contains(&id));
@@ -481,12 +616,22 @@ fn send_block_views(
             };
             let old = p
                 .known_blocks
-                .insert(id, (view, true))
-                .map(|(view, _)| view);
+                .insert(id, (dim, view, true))
+                .and_then(|(was, view, _)| {
+                    if was != dim {
+                        left.push((was, id));
+                    }
+                    (was == dim).then_some(view)
+                });
             if old != Some(view) {
                 changed.push(view);
             }
-            for &comp in &def.watched {
+            let held: &[u32] = if data.surface_holders.contains(&id) { &c.game.watched_comps } else { &[] };
+            for &comp in def
+                .watched
+                .iter()
+                .chain(held.iter().filter(|comp| !def.watched.contains(comp)))
+            {
                 if old.is_none() || data.dirty_comp.contains(&(id, comp)) {
                     if let Some(value) = data.comps.get(&(id, comp)) {
                         shared.push((id, comp, value.to_vec()));
@@ -495,8 +640,16 @@ fn send_block_views(
             }
         }
     }
+    left.sort_unstable();
+    for gone in left.chunk_by(|a, b| a.0 == b.0) {
+        p.conn
+            .send(ToClient::BlockViews { dim: gone[0].0, changed: Vec::new(), removed: gone.iter().map(|g| g.1).collect() });
+    }
     let mut removed = Vec::new();
-    p.known_blocks.retain(|&id, (_, seen)| {
+    p.known_blocks.retain(|&id, (at, _, seen)| {
+        if *at != dim {
+            return true;
+        }
         let visible = std::mem::take(seen);
         if !visible {
             removed.push(id);
@@ -504,11 +657,11 @@ fn send_block_views(
         visible
     });
     if !changed.is_empty() || !removed.is_empty() {
-        p.conn
-            .send(ToClient::BlockViews { dim: p.dim, changed, removed });
+        p.conn.send(ToClient::BlockViews { dim, changed, removed });
     }
     if !shared.is_empty() {
-        p.conn.send(ToClient::SharedComponents(shared));
+        p.conn
+            .send(ToClient::SharedComponents { dim, list: shared });
     }
 }
 
@@ -568,7 +721,8 @@ fn send_own_state(c: &'static Content, p: &mut Player, dim: &mut DimSet) {
             })
             .collect();
         if !comps.is_empty() {
-            p.conn.send(ToClient::SharedComponents(comps));
+            p.conn
+                .send(ToClient::SharedComponents { dim: p.dim, list: comps });
         }
         let (slots, cursor) = menu::changes(m, reg, c, p.entity);
         if !slots.is_empty() {
@@ -585,10 +739,11 @@ fn send_own_state(c: &'static Content, p: &mut Player, dim: &mut DimSet) {
 fn send_cubes(p: &mut Player, dim: &DimSet, def: &crate::content::DimensionDef, view: View, full: View, settled: &[IVec3]) -> u64 {
     let (center, r, h, down) = (view.center, view.radius, view.up, view.down);
     let in_range = |pos: IVec3| view.contains_in(def, pos);
-    let moved = p.sync_range != Some(view);
-    if moved {
+    let previous = p.sync_range;
+    let moved = previous != Some((view, full));
+    let was = previous.map(|(simulation, _)| simulation);
+    if was != Some(view) {
         // Settled cubes that came into range; the ones that left are unloaded below.
-        let was = p.sync_range;
         p.unsent.retain(|&q| in_range(q));
         for dy in -down..=h {
             for dz in -r..=r {
@@ -600,8 +755,8 @@ fn send_cubes(p: &mut Player, dim: &DimSet, def: &crate::content::DimensionDef, 
                 }
             }
         }
-        p.sync_range = Some(view);
     }
+    p.sync_range = Some((view, full));
     p.unsent.extend(
         settled
             .iter()
@@ -639,7 +794,14 @@ fn send_cubes(p: &mut Player, dim: &DimSet, def: &crate::content::DimensionDef, 
     // A cube more around it, against flicker at the edge.
     let keep = full.grown(2);
     let (_, hi) = full.loaded_y(def);
-    let gone = |pos: IVec3| !(keep.column(pos) && pos.y >= keep.center.y - keep.down && pos.y <= hi + 2);
+    let gone = |pos: IVec3| {
+        !(keep.column(pos) && pos.y >= keep.center.y - keep.down && pos.y <= hi + 2)
+            && !p.surface_terrain.contains(p.dim, pos)
+            && !p
+                .surface_views
+                .iter()
+                .any(|(d, v)| *d == p.dim && v.contains(pos))
+    };
     p.announced.retain(|&q| !gone(q));
     let far: Vec<IVec3> = p.sent.iter().copied().filter(|&q| gone(q)).collect();
     for pos in far {
@@ -660,7 +822,7 @@ pub(super) fn gizmos_for(p: &Player, dim: &DimSet, tick: u64, me: DVec3) -> Vec<
                 .iter()
                 .filter(|(who, g)| {
                     (g.group.is_empty() || g.group == GizmoShape::ASSEMBLY || p.gizmos.contains(&g.group))
-                        && super::reaches(*who, p.entity, p.dim, || Some(me), dim.id, |_| true)
+                        && super::reaches(*who, p.entity, p.dim, || Some(me), dim.id, |_| true, &[])
                 })
                 .map(|(_, g)| g.clone()),
         );
@@ -704,10 +866,10 @@ impl Player {
         let space = dim
             .region_index(pos * 16)
             .map(|index| &*dim.regions[index].space);
-        self.send_space_cube(crate::content::content(), 0, pos, cube, space);
+        self.send_space_cube(crate::content::content(), dim.id, 0, pos, cube, space);
     }
 
-    fn send_space_cube(&mut self, c: &Content, frame: u64, pos: IVec3, cube: Arc<Cube>, space: Option<&super::space::Space>) {
+    fn send_space_cube(&mut self, c: &Content, dim: u32, frame: u64, pos: IVec3, cube: Arc<Cube>, space: Option<&super::space::Space>) {
         let (cube, changes) = if let Some(space) = space {
             let changes = space
                 .cubes
@@ -719,10 +881,9 @@ impl Player {
             (cube, Vec::new())
         };
         self.conn
-            .send(ToClient::Cube { dim: self.dim, frame, pos, cube, edit: false });
+            .send(ToClient::Cube { dim, frame, pos, cube, edit: false });
         if !changes.is_empty() {
-            self.conn
-                .send(ToClient::Signals { dim: self.dim, frame, changes });
+            self.conn.send(ToClient::Signals { dim, frame, changes });
         }
     }
 }

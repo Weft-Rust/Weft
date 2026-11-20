@@ -168,6 +168,14 @@ pub fn shader_pack() -> Option<String> {
 pub fn occlusion_culling() -> bool {
     number("core:occlusion_culling") != 0.0
 }
+/// How far from a surface the scene behind it is open, in blocks: what its holder asks
+/// (`abi::SceneInterest::reach`, the default of that for a holder that does not say), and no
+/// farther than the world's rule `core:scene_reach`. The server and the client both ask here.
+pub fn scene_reach(asked: Option<f64>) -> f64 {
+    asked
+        .unwrap_or(weft_abi::SceneInterest::REACH)
+        .min(number("core:scene_reach"))
+}
 pub fn frustum_culling() -> bool {
     number("core:frustum_culling") != 0.0
 }

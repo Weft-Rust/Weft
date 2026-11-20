@@ -28,6 +28,8 @@ mod sense;
 pub mod signal;
 pub mod space;
 mod spawn;
+mod surface_terrain;
+pub(crate) mod surface_views;
 mod sync;
 pub use builtin::COMMANDS as BUILTIN_COMMANDS;
 pub use extend::explanation;
@@ -67,6 +69,14 @@ use entity::Entity;
 use menu::OpenMenu;
 use regions::DimSet;
 
+/// Start a primary or remote subscription from the same persisted terrain overrides.
+fn lod_snapshot(storage: Option<&Arc<Mutex<Storage>>>, dim: u32) -> ToClient {
+    let cols = storage
+        .map(|s| s.lock().lod_columns(dim))
+        .unwrap_or_default();
+    ToClient::LodColumns { dim, all: true, cols }
+}
+
 pub use crate::world::TPS;
 const AUTOSAVE_TICKS: u64 = TPS as u64 * 30;
 /// What the server accepts past a player's reach: room for a turn on the way there, and for what
@@ -77,7 +87,8 @@ const ENTITY_SLACK: f64 = 3.0;
 const PARTICLE_RANGE: f64 = 32.0;
 
 /// Whether output for `who` from dimension `dim` reaches the player `entity` in dimension `at`,
-/// standing at `pos`; `around` as in `Server::reached`.
+/// standing at `pos`; `around` as in `Server::reached`. `exits`: where else in its dimension
+/// the player is shown what happens, the places the surfaces near it look out on.
 pub fn reaches(
     who: weft_abi::Who,
     entity: u64,
@@ -85,10 +96,17 @@ pub fn reaches(
     pos: impl Fn() -> Option<DVec3>,
     dim: u32,
     around: impl Fn(DVec3) -> bool,
+    exits: &[(u32, View)],
 ) -> bool {
     use weft_abi::Who;
     match who {
-        Who::Around => at == dim && pos().is_some_and(around),
+        Who::Around => {
+            at == dim
+                && (pos().is_some_and(&around)
+                    || exits
+                        .iter()
+                        .any(|(d, view)| *d == dim && around(view.center.as_dvec3() * 16. + DVec3::splat(8.))))
+        }
         Who::Player(id) => entity == id,
         Who::All => true,
         Who::Dimension(d) => at == d,
@@ -135,11 +153,16 @@ pub struct Player {
     /// Cubes told about in `ToClient::Saved`, and the ones of them still to send, nearest last.
     announced: FxHashSet<IVec3>,
     to_send_far: Vec<IVec3>,
-    known: FxHashSet<u64>,
-    known_blocks: FxHashMap<u64, (crate::net::BlockView, bool)>,
+    /// The entities its client has, each with the dimension it was told in: the player's own or
+    /// one it sees through a surface. Ids are the server's, one count for all dimensions.
+    known: FxHashMap<u64, u32>,
+    /// The blocks that show something its client has: the dimension told in, what was told, and
+    /// whether it was in view this tick.
+    known_blocks: FxHashMap<u64, (u32, crate::net::BlockView, bool)>,
     joined: bool,
     arrival: Option<player_file::Arrival>,
-    sent_cracks: Vec<crate::net::Crack>,
+    /// The mining of others its client has, by dimension.
+    sent_cracks: FxHashMap<u32, Vec<crate::net::Crack>>,
     /// The tick rate its client has.
     sent_rate: u32,
     /// Its client has what bodies' lights give the cells of this dimension.
@@ -162,7 +185,15 @@ pub struct Player {
     /// Settled cubes in range not sent yet (waiting for their neighbors), and the range they
     /// were gathered for: only cubes newly settled or newly in range are looked at.
     unsent: FxHashSet<IVec3>,
-    sync_range: Option<View>,
+    /// Last simulation and client terrain views. Shrinking either may release sent cubes.
+    sync_range: Option<(View, View)>,
+    /// Additional views in this dimension requested by visible surface components.
+    surface_views: Vec<(u32, View)>,
+    remote_sent: rustc_hash::FxHashMap<u32, FxHashSet<IVec3>>,
+    /// The cubes its client was last told each dimension it sees through surfaces is seen
+    /// around (`ToClient::SurfaceScene`).
+    scene_centers: FxHashMap<u32, Vec<IVec3>>,
+    surface_terrain: surface_terrain::Subscription,
     /// Set by teleports: moves sent before the client saw the teleport are stale and would read
     /// as a long fall, so they are ignored until one arrives near this point.
     teleported: Option<DVec3>,
@@ -574,13 +605,13 @@ impl Server {
                 sent: FxHashSet::default(),
                 announced: FxHashSet::default(),
                 to_send_far: Vec::new(),
-                known: FxHashSet::default(),
+                known: FxHashMap::default(),
                 known_blocks: FxHashMap::default(),
                 joined: false,
                 arrival: None,
                 sent_rate: 0,
                 glow_sent: false,
-                sent_cracks: Vec::new(),
+                sent_cracks: FxHashMap::default(),
                 menu: None,
                 controller_edit: None,
                 window: 0,
@@ -591,6 +622,10 @@ impl Server {
                 gen_done: None,
                 unsent: FxHashSet::default(),
                 sync_range: None,
+                surface_views: Vec::new(),
+                remote_sent: Default::default(),
+                scene_centers: Default::default(),
+                surface_terrain: Default::default(),
                 vis: None,
                 teleported: None,
                 pending_transfer: None,
@@ -821,13 +856,13 @@ impl Server {
                     }
                 }
                 DimEvent::PlayAction { id, name, looping } => {
-                    for p in self
-                        .players
-                        .iter_mut()
-                        .filter(|p| p.joined && (p.known.contains(&id) || p.entity == id))
-                    {
-                        p.conn
-                            .send(ToClient::PlayAction(vec![(id, name.clone(), looping)]));
+                    for p in self.players.iter_mut().filter(|p| p.joined) {
+                        // Its own, or one its client has, in the dimension it has it in.
+                        let dim = if p.entity == id { Some(p.dim) } else { p.known.get(&id).copied() };
+                        if let Some(dim) = dim {
+                            p.conn
+                                .send(ToClient::PlayAction { dim, list: vec![(id, name.clone(), looping)] });
+                        }
                     }
                 }
                 DimEvent::Sound { dim, who, sound, pos: at, volume, pitch } => {
@@ -908,9 +943,11 @@ impl Server {
                     for p in self
                         .players
                         .iter_mut()
-                        .filter(|p| p.joined && p.entity != id && p.known.contains(&id))
+                        .filter(|p| p.joined && p.entity != id)
                     {
-                        p.conn.send(ToClient::EntitySwing { id, off });
+                        if let Some(&dim) = p.known.get(&id) {
+                            p.conn.send(ToClient::EntitySwing { dim, id, off });
+                        }
                     }
                 }
                 DimEvent::GrabReleased(player) => {
@@ -1027,12 +1064,9 @@ impl Server {
 
     /// Every column of `dim` distant terrain shows other than the terrain says, to player `pi`.
     pub(super) fn send_lod_columns(&mut self, pi: usize, dim: u32) {
-        if let Some(s) = &self.storage {
-            let cols = s.lock().lod_columns(dim);
-            self.players[pi]
-                .conn
-                .send(ToClient::LodColumns { dim, all: true, cols });
-        }
+        self.players[pi]
+            .conn
+            .send(lod_snapshot(self.storage.as_ref(), dim));
     }
 
     /// Columns whose distant top changed as cubes were saved, to the players in their dimension.
@@ -1058,7 +1092,7 @@ impl Server {
             for p in self
                 .players
                 .iter_mut()
-                .filter(|p| p.streams_world() && p.dim == dim)
+                .filter(|p| p.streams_world() && (p.dim == dim || p.remote_sent.contains_key(&dim)))
             {
                 p.conn
                     .send(ToClient::LodColumns { dim, all, cols: cols.clone() });
@@ -1353,13 +1387,16 @@ impl Server {
     }
 
     /// The players output for `who` from dimension `dim` reaches; `around` says whom it reaches by
-    /// itself there, by where they stand (`Who::Around`).
+    /// itself there (`Who::Around`): by where they stand, and by where the surfaces near them
+    /// look out on in the dimension they are in. Of a dimension only seen through a surface its
+    /// entities and blocks are told (`sync::send_entities`), not what is heard or flies about
+    /// there: a client has one listener and one set of particles, in the dimension it shows.
     pub fn reached(&self, dim: u32, who: weft_abi::Who, around: impl Fn(DVec3) -> bool) -> Vec<usize> {
         (0..self.players.len())
             .filter(|&pi| {
                 let p = &self.players[pi];
                 let pos = || self.dims[p.dim as usize].entity(p.entity).map(|e| e.pos);
-                p.joined && reaches(who, p.entity, p.dim, pos, dim, &around)
+                p.joined && reaches(who, p.entity, p.dim, pos, dim, &around, &p.surface_views)
             })
             .collect()
     }

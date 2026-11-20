@@ -138,6 +138,24 @@ impl DimSet {
         self.owner.get(&section_of_cube(cube_of(pos))).copied()
     }
 
+    /// The regions that own any of the cubes from `lo` to `hi`, both counted in.
+    pub fn regions_between(&self, lo: IVec3, hi: IVec3) -> Vec<usize> {
+        let (lo, hi) = (section_of_cube(lo), section_of_cube(hi));
+        let mut found = Vec::new();
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    if let Some(&region) = self.owner.get(&IVec3::new(x, y, z))
+                        && !found.contains(&region)
+                    {
+                        found.push(region);
+                    }
+                }
+            }
+        }
+        found
+    }
+
     pub fn region_at(&mut self, pos: IVec3) -> Option<&mut Dim> {
         let r = self.region_index(pos)?;
         self.regions.get_mut(r)
@@ -157,6 +175,19 @@ impl DimSet {
 
     pub fn entity_region_ref(&self, id: u64) -> Option<&Dim> {
         self.regions.iter().find(|r| r.entities.get(id).is_some())
+    }
+
+    /// The region of whatever holds components under `id`: an entity or a block.
+    pub fn holder_region(&mut self, id: u64) -> Option<&mut Dim> {
+        self.regions
+            .iter_mut()
+            .find(|r| r.entities.get(id).is_some() || r.entities.blocks.contains_key(&id))
+    }
+
+    pub fn holder_region_ref(&self, id: u64) -> Option<&Dim> {
+        self.regions
+            .iter()
+            .find(|r| r.entities.get(id).is_some() || r.entities.blocks.contains_key(&id))
     }
 
     pub fn entity(&self, id: u64) -> Option<&super::entity::Entity> {

@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn restore_cave_biomes(c: &Content, dim: u32, seed: u64, pos: IVec3, cube: &mut Cube) {
+pub(super) fn restore_cave_biomes(c: &Content, dim: u32, seed: u64, pos: IVec3, cube: &mut Cube) {
     if let (Some(terrain), Some(biomes)) = (&c.dims[dim as usize].terrain, &mut cube.biomes) {
         terrain.backfill_cave_biomes(seed, pos, biomes);
     }
@@ -438,7 +438,7 @@ impl Server {
             for p in self
                 .players
                 .iter_mut()
-                .filter(|p| p.streams_world() && p.dim == dim)
+                .filter(|p| p.streams_world() && (p.dim == dim || p.remote_sent.contains_key(&dim)))
             {
                 p.conn
                     .send(ToClient::Edits { dim, specs: vec![spec.clone()], all: false });
@@ -455,6 +455,7 @@ pub(super) fn send_far(
     p: &mut Player,
     dim: &mut DimSet,
     storage: Option<&Arc<Mutex<Storage>>>,
+    index: Option<&parking_lot::RwLock<crate::saves::CubeIndex>>,
     view: View,
     tick: u64,
 ) {
@@ -467,10 +468,11 @@ pub(super) fn send_far(
             .modified()
             .filter(|&q| in_view(q) && !p.announced.contains(&q))
             .collect();
-        if let Some(s) = storage {
+        if let Some(index) = index {
             new.extend(
-                s.lock()
-                    .saved(p.dim)
+                index
+                    .read()
+                    .saved_positions(p.dim)
                     .iter()
                     .copied()
                     .filter(|&q| in_view(q) && !p.announced.contains(&q)),
@@ -497,7 +499,13 @@ pub(super) fn send_far(
             Some(cube) => cube,
             None => {
                 n += 1;
-                let Some((mut cube, _)) = storage.and_then(|s| s.lock().load(p.dim, pos)) else { continue };
+                let Some(storage) = storage else { continue };
+                let Some(mut disk) = storage.try_lock() else {
+                    p.to_send_far.push(pos);
+                    break;
+                };
+                let Some((mut cube, _)) = disk.load(p.dim, pos) else { continue };
+                drop(disk);
                 restore_cave_biomes(c, p.dim, dim.seed(), pos, &mut cube);
                 dim.catch_up_edits(pos, &mut cube);
                 Arc::new(cube)

@@ -38,11 +38,13 @@ pub use abi::{
     BlockPos, Blocking, EmbeddedProjectile, EntitySize, Holder, InventorySlot, ItemMove, ItemStack, MENU_CURSOR, OpenMenu, ProjectileCatch,
     Rect, UV_FROM_BOX, UV_NO_FACE, Vec3, Who, hitbox_part, hitbox_part_id, hud_anchor, tool_tier,
 };
-pub use abi::{SurfaceOutput, SurfaceView, ViewPose};
+pub use abi::{SceneInterest, SurfaceOutput, SurfaceView, ViewPose};
 pub use camera::{CameraFrame, Shot, cameras, easing, shot};
 /// Attach to an entity to describe its planar scene display. The engine
 /// declares it with SAVE and SYNC_WATCHERS.
 pub static SURFACE_VIEW: Component<SurfaceView> = Component::named(SurfaceView::COMPONENT);
+/// Request bounded delivery of another scene near this entity.
+pub static SCENE_INTEREST: Component<SceneInterest> = Component::named(SceneInterest::COMPONENT);
 pub use client::{Channel, Client, DisplaySource, Hand, Packet, Payload, SoundStream, keys, launch_option, screens};
 pub use command::{ClientCommand, Command, CommandOptions, ServerCommand};
 pub use component::*;
