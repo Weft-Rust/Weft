@@ -142,6 +142,8 @@ impl Client {
         (self.me.body_yaw, self.me.body_target) = (p.yaw, p.yaw);
         self.target = None;
         self.target_entity = None;
+        self.surfaces.target = None;
+        self.surfaces.actor = None;
         self.sync_me();
         self.cameras.transferred(self.camera());
         self.update_camera(&Input::default(), 0.0);

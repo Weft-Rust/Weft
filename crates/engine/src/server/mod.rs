@@ -21,6 +21,7 @@ mod liquid;
 mod load;
 pub mod lod_tops;
 mod mob_gizmos;
+mod opening;
 pub mod path;
 mod player_file;
 mod projectile;
@@ -204,6 +205,7 @@ pub struct Player {
     pending_transfer: Option<u64>,
     /// The tick the transfer still waited on was told to the client.
     transfer_told: u64,
+    opening_mining: Option<(opening::Route, f32)>,
     transfer_serial: u64,
     /// Gizmo groups the client shows.
     gizmos: Vec<String>,
@@ -636,6 +638,7 @@ impl Server {
                 teleported: None,
                 pending_transfer: None,
                 transfer_told: 0,
+                opening_mining: None,
                 transfer_serial: 0,
                 gizmos: Vec::new(),
                 view_radius: self.cfg.view_radius,
@@ -742,20 +745,24 @@ impl Server {
         self.dim_events(c);
         self.answer_expected_transfers();
         for pi in 0..self.players.len() {
+            self.tick_opening_mining(c, pi);
+            self.validate_opening_menu(c, pi);
             let Server { players, dims, .. } = self;
             let p = &mut players[pi];
             let Some(r) = dims[p.dim as usize].entity_region(p.entity) else { continue };
             if p.menu
                 .as_ref()
-                .is_some_and(|m| menu::out_of_reach(m, r, p.entity))
+                .is_some_and(|m| m.route.is_none() && menu::out_of_reach(m, r, p.entity))
             {
                 if let Some(m) = p.menu.take() {
                     menu::close(m, r, c, p.entity);
                     p.conn.send(ToClient::CloseMenu);
                 }
             }
-            if let Some(m) = &mut p.menu {
-                menu::tick(m, r, c, p.entity);
+            if let Some(m) = &mut p.menu
+                && let Some(mut regions) = menu::MenuRegions::resolve(dims, p.dim, p.entity, m.route)
+            {
+                menu::tick(m, &mut regions, c, p.entity);
             }
         }
         self.finish_joins(c);
@@ -1036,6 +1043,18 @@ impl Server {
     }
 
     fn open_menu(&mut self, c: &'static Content, pi: usize, kind: u32, on: Option<holder::Inv>, block: u32) {
+        self.open_menu_at(c, pi, kind, on, block, None);
+    }
+
+    fn open_menu_at(
+        &mut self,
+        c: &'static Content,
+        pi: usize,
+        kind: u32,
+        on: Option<holder::Inv>,
+        block: u32,
+        route: Option<opening::Route>,
+    ) {
         if kind as usize >= c.game.menus.len() {
             return;
         }
@@ -1045,8 +1064,11 @@ impl Server {
         if let Some(m) = p.menu.take() {
             menu::close(m, r, c, p.entity);
         }
+        let Some(mut regions) = menu::MenuRegions::resolve(dims, p.dim, p.entity, route) else { return };
         p.window += 1;
-        let mut m = menu::open(r, c, p.entity, kind, on);
+        let mut m = menu::open(&mut regions, c, p.entity, kind, on);
+        m.route = route;
+        let r = regions.owner();
         m.on_block = block != 0;
         let owner = m.owner();
         // The title: the owner's own name (the held stack's), else the block it stands on.

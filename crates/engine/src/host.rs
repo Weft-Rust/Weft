@@ -1893,7 +1893,7 @@ unsafe extern "C" fn gizmo_text(
 
 // ---------------------------------------------------------------- menus
 
-unsafe fn menu<'a>(m: *mut abi::MenuCtx) -> &'a mut MenuCall {
+unsafe fn menu<'a>(m: *mut abi::MenuCtx) -> &'a mut MenuCall<'a> {
     unsafe { &mut *(m as *mut MenuCall) }
 }
 

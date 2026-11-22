@@ -44,6 +44,7 @@ impl Server {
     fn relocate_player(&mut self, c: &'static Content, pi: usize, dest: Destination) {
         let Server { players, dims, .. } = self;
         let p = &mut players[pi];
+        p.opening_mining = None;
         let from = p.dim as usize;
         let Destination { dim: to, pos, transfer } = dest;
         let Some(r) = dims[from].entity_region(p.entity) else { return };

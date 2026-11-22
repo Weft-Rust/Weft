@@ -155,8 +155,14 @@ impl Client {
         // The blocks that move are the world's own: a scene elsewhere sends none.
         let mut none = rustc_hash::FxHashMap::default();
         let blocks = if foreign.is_some() { &mut none } else { &mut self.here.showing_blocks };
+        let selection = self
+            .surfaces
+            .target
+            .filter(|(t, _)| !self.hide_gui && t.dim == world.dim && view.path.as_slice() == [(self.here.world.dim, t.via)])
+            .map(|(_, hit)| (hit, crate::physics::Transform::default()));
         if stages.has(Stages::ACTORS)
-            && (!entities.is_empty()
+            && (selection.is_some()
+                || !entities.is_empty()
                 || !blocks.is_empty()
                 || !guests.is_empty()
                 || me.is_some_and(|e| e.pos.distance_squared(view.camera.pos) < 160.0 * 160.0))
@@ -180,7 +186,7 @@ impl Client {
                 &|p| world.biome_at(p),
                 &scene,
                 scene_buf,
-                None,
+                selection,
                 None,
                 &[],
                 &[],

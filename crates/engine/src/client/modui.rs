@@ -751,15 +751,28 @@ pub unsafe extern "C" fn client_menu_owner(c: *mut abi::ClientCtx) -> u64 {
     }
 }
 
+impl Client {
+    /// Target reported to crosshair overlays, in the dimension where it was picked.
+    pub fn crosshair_target(&self) -> Option<abi::Target> {
+        if let Some((dimension, entity)) = self
+            .surfaces
+            .actor
+            .map(|(_, dim, id)| (dim, id))
+            .or(self.target_entity.map(|id| (self.here.world.dim, id)))
+        {
+            return Some(abi::Target { entity, dimension, ..Default::default() });
+        }
+        let (dimension, h) = self
+            .surfaces
+            .target
+            .map(|(t, hit)| (t.dim, hit))
+            .or(self.target.map(|hit| (self.here.world.dim, hit)))?;
+        Some(abi::Target { pos: h.block.to_array().into(), state: h.state, body: h.frame, dimension, ..Default::default() })
+    }
+}
+
 pub unsafe extern "C" fn client_target(c: *mut abi::ClientCtx, out: *mut abi::Target) -> u32 {
-    let Some(cl) = (unsafe { view(c) }) else { return 0 };
-    let target = if let Some(entity) = cl.target_entity {
-        abi::Target { entity, ..Default::default() }
-    } else if let Some(h) = cl.target {
-        abi::Target { pos: h.block.to_array().into(), state: h.state, body: h.frame, ..Default::default() }
-    } else {
-        return 0;
-    };
+    let Some(target) = (unsafe { view(c) }).and_then(Client::crosshair_target) else { return 0 };
     unsafe { *out = target };
     1
 }
@@ -768,7 +781,12 @@ pub unsafe extern "C" fn client_entity(c: *mut abi::ClientCtx, id: u64, out: *mu
     unsafe {
         let Some(cl) = view(c) else { return 0 };
         let content = crate::content::content();
-        let remote = (*c.cast::<ClientView>()).remote_scene(cl);
+        let remote = (*c.cast::<ClientView>()).remote_scene(cl).or_else(|| {
+            let (_, dim, actor) = cl.surfaces.actor?;
+            (actor == id && dim != cl.here.world.dim)
+                .then(|| cl.surfaces.scenes.get(&dim))
+                .flatten()
+        });
         if remote.is_none() && (id == cl.player_id || id == 0) {
             let state = abi::EntityState {
                 relocation: cl.player.relocation,

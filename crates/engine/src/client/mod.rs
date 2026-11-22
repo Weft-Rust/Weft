@@ -1052,6 +1052,9 @@ impl Client {
                 scenes: FxHashMap::default(),
                 frame: 0,
                 renderer: surface_render::SurfaceRenderer::new(gpu, assets)?,
+                target: None,
+                mining: None,
+                actor: None,
                 lods: Default::default(),
                 sections: Default::default(),
                 views: FxHashMap::default(),
@@ -1760,6 +1763,61 @@ impl Client {
         if self.target_entity.is_some() {
             self.target = None;
         }
+        self.surfaces.target = None;
+        self.surfaces.actor = None;
+        if !spectator {
+            let entity_reach = self.attribute(ENTITY_REACH) as f64;
+            let limit = block_dist.min(reach.max(entity_reach));
+
+            let opening = self
+                .surfaces
+                .views
+                .iter()
+                .filter_map(|(&id, &view)| {
+                    let bytes = self
+                        .here
+                        .entity_components
+                        .get(&(id, c.ids.surface_link?))?;
+                    let link = crate::opening::Opening::new(c, view, bytes, weft_abi::through::INTERACTION)?;
+                    let ray = link.map_ray(eye, look, limit)?;
+                    Some((id, link, ray))
+                })
+                .min_by(|a, b| a.2.0.total_cmp(&b.2.0).then(a.0.cmp(&b.0)));
+            if let Some((via, link, (distance, exit, dir))) = opening
+                && (self.target_entity.is_none() || self.pick_entity(eye, look, distance).is_none())
+            {
+                self.target = None;
+                self.target_entity = None;
+                let scene = if link.dimension == self.here.world.dim {
+                    Some((&self.here.world, &self.here.entities))
+                } else {
+                    self.surfaces
+                        .scenes
+                        .get(&link.dimension)
+                        .map(|s| (&s.world, &s.entities))
+                };
+                if let Some((world, actors)) = scene {
+                    let block = physics::raycast(
+                        c,
+                        &world::SeenCells { world, air_if_missing: false },
+                        exit,
+                        dir,
+                        reach.max(entity_reach) - distance,
+                        weft_abi::ray::BLOCKS,
+                    );
+                    let limit = block.map_or(entity_reach - distance, |h| h.dist.min(entity_reach - distance));
+                    if limit > 0.
+                        // Through an opening the nearest body may be one's own, seen from behind.
+                        && let Some(id) = self.pick_entity_in(actors, exit, dir, limit, link.dimension == self.here.world.dim)
+                    {
+                        self.surfaces.actor = Some((via, link.dimension, id));
+                    } else if let Some(h) = block.filter(|h| h.dist + distance <= reach) {
+                        self.surfaces.target =
+                            Some((crate::opening::Target { via, dim: link.dimension, pos: h.origin, part: h.part() }, h));
+                    }
+                }
+            }
+        }
         if input.captured && !spectator && self.pressed_without_helm(input, "core:pick") {
             // In creative a mob gives its egg, there being no other way to get what stands there.
             let egg = || {
@@ -1767,7 +1825,12 @@ impl Client {
                     .filter(|_| self.mode.has(crate::tag_bits::game_mode::NO_COSTS))
                     .and_then(|e| c.spawn_egg_of(self.here.entities.get(&e)?.kind))
             };
-            if let Some(item) = self.target.and_then(|h| c.pick_item(h.state)).or_else(egg) {
+            if let Some(item) = self
+                .target
+                .or(self.surfaces.target.map(|(_, h)| h))
+                .and_then(|h| c.pick_item(h.state))
+                .or_else(egg)
+            {
                 let hotbar = &self.inventory[..content().game.player_layout.hotbar as usize];
                 // Already in the hotbar: select it. Otherwise creative fills an empty slot first.
                 let slot = hotbar
@@ -1834,6 +1897,27 @@ impl Client {
             self.grab_turn = Vec2::ZERO;
             self.conn.send(ToServer::ReleaseBody);
         }
+        let item_attack = content()
+            .items
+            .get(self.held().item as usize)
+            .is_some_and(|item| item.on_attack.is_some());
+        let mining = self
+            .surfaces
+            .target
+            .map(|(t, _)| t)
+            .filter(|_| !item_attack && input.captured && !self.dead && !grab_tool && self.held_without_helm(input, "core:attack"));
+        if self.surfaces.mining != mining {
+            if self.surfaces.mining.take().is_some() {
+                self.conn.send(ToServer::StopBreak);
+            }
+            if let Some(t) = mining {
+                send_look.send(&mut self.conn);
+                self.conn
+                    .send(ToServer::MineThrough { via: t.via, dim: t.dim, pos: t.pos, part: t.part });
+                self.surfaces.mining = Some(t);
+                self.swing_arm();
+            }
+        }
         if !input.captured || self.dead {
             self.breaking = None;
             return;
@@ -1857,7 +1941,12 @@ impl Client {
                     .then_some((hit.frame, p, part))
             });
         }
-        self.attack(input, dt, &mut send_look);
+        if mining.is_some() {
+            self.breaking = None;
+            self.told_mining = None;
+        } else {
+            self.attack(input, dt, &mut send_look);
+        }
         self.use_held(input, dt, look, &mut send_look);
     }
 
@@ -1881,7 +1970,10 @@ impl Client {
             }
             self.breaking = None;
         } else if self.held_without_helm(input, "core:attack") {
-            if let Some(id) = self.target_entity {
+            if let Some(id) = self
+                .target_entity
+                .or(self.surfaces.actor.map(|(_, _, id)| id))
+            {
                 // A hit is a press, as often as you like; holding hits nothing. How much it
                 // does depends on how charged the swing was.
                 if self.pressed_without_helm(input, "core:attack") {
@@ -1889,7 +1981,10 @@ impl Client {
                     self.melee_recovery =
                         crate::content::melee_recovery(c, self.me.kind, &self.held(), self.attribute(crate::registry::attr::ATTACK_SPEED))
                             as f32;
-                    self.conn.send(ToServer::Attack(id));
+                    self.conn.send(match self.surfaces.actor {
+                        Some((via, dim, target)) => ToServer::AttackThrough { via, dim, target },
+                        None => ToServer::Attack(id),
+                    });
                     self.conn.send(ToServer::Swing);
                     self.swing_since = 0.0;
                 }
@@ -1944,7 +2039,12 @@ impl Client {
             self.breaking = None;
         }
         // Hitting nothing still spends the swing.
-        if !item_attack && self.pressed_without_helm(input, "core:attack") && self.target_entity.is_none() && self.target.is_none() {
+        if !item_attack
+            && self.pressed_without_helm(input, "core:attack")
+            && self.target_entity.is_none()
+            && self.surfaces.actor.is_none()
+            && self.target.is_none()
+        {
             self.conn.send(ToServer::Swing);
             self.swing_since = 0.0;
         }
@@ -2129,6 +2229,15 @@ impl Client {
             send_look.send(&mut self.conn);
             if let Some(id) = self.target_entity {
                 self.conn.send(ToServer::Interact(id));
+            } else if let Some((t, _)) = self.surfaces.target {
+                self.conn.send(ToServer::UseThrough {
+                    via: t.via,
+                    dim: t.dim,
+                    pos: t.pos,
+                    part: t.part,
+                    sneak: input.held("core:sneak"),
+                    by_face: self.by_face_placement,
+                });
             } else if let Some(hit) = self.target {
                 let sneak = input.held("core:sneak");
                 let at = self.hit_point(&hit, hit.block);
@@ -2760,11 +2869,21 @@ impl Client {
     }
 
     fn pick_entity(&self, eye: DVec3, dir: DVec3, max: f64) -> Option<u64> {
+        self.pick_entity_in(&self.here.entities, eye, dir, max, false)
+    }
+
+    /// `own`: the player's own body counts too (the ray comes out of an opening, not of their eye).
+    fn pick_entity_in(&self, actors: &FxHashMap<u64, ClientEntity>, eye: DVec3, dir: DVec3, max: f64, own: bool) -> Option<u64> {
         let mut best: Option<(f64, u64)> = None;
         let mut scratch = crate::hitbox::Scratch::default();
-        for (&id, e) in &self.here.entities {
+        let me = (own && self.joined && !self.dead).then_some((&self.player_id, &self.me));
+        for (&id, e) in actors
+            .iter()
+            .filter(|(id, _)| **id != self.player_id)
+            .chain(me)
+        {
             // Structures are aimed at by their blocks.
-            if !e.is_body() || id == self.player_id || e.structure.is_some() {
+            if !e.is_body() || e.structure.is_some() {
                 continue;
             }
             // The parts of its hitbox, what the server hits too.

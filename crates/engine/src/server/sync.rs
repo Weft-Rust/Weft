@@ -57,6 +57,7 @@ impl Server {
                 p.conn.send(ToClient::Gizmos(shapes));
             }
             unsent += send_cubes(p, dim, &c.dims[d], view, full, &settled[d]);
+            send_open_menu(c, p, dims);
             surface_views::send(c, p, dims, storage.as_ref(), self.unload_index.as_deref(), *tick, *tick_rate, rate_told);
             // What is in the dimensions seen through surfaces, once the client has heard of each.
             let mut scenes: Vec<u32> = p.remote_sent.keys().copied().collect();
@@ -704,7 +705,13 @@ fn send_own_state(c: &'static Content, p: &mut Player, dim: &mut DimSet) {
         p.conn.send(ToClient::Components(comps));
     }
     p.first_sync = false;
-    if let Some(m) = &mut p.menu {
+}
+
+fn send_open_menu(c: &Content, p: &mut Player, dims: &mut [DimSet]) {
+    if let Some(m) = &mut p.menu
+        && let Some(regions) = menu::MenuRegions::resolve(dims, p.dim, p.entity, m.route)
+    {
+        let reg = regions.owner();
         // The machine's menu-synced components, all at first, then what changed.
         let owner = m.owner();
         let first = !std::mem::replace(&mut m.comps_sent, true);
@@ -722,9 +729,9 @@ fn send_own_state(c: &'static Content, p: &mut Player, dim: &mut DimSet) {
             .collect();
         if !comps.is_empty() {
             p.conn
-                .send(ToClient::SharedComponents { dim: p.dim, list: comps });
+                .send(ToClient::SharedComponents { dim: reg.id, list: comps });
         }
-        let (slots, cursor) = menu::changes(m, reg, c, p.entity);
+        let (slots, cursor) = menu::changes(m, &regions, c, p.entity);
         if !slots.is_empty() {
             p.conn.send(ToClient::MenuSlots(slots));
         }

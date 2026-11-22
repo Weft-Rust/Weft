@@ -45,6 +45,7 @@ pub struct Place {
     /// Stable dimension name hash (SDK `dimension_key`).
     pub dimension: u64,
 }
+
 /// What a `SurfaceLink` lets through.
 pub mod through {
     /// Models crossing the surface are drawn on both sides of it, each cut at its plane.

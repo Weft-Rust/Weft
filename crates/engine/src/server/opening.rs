@@ -1,0 +1,322 @@
+//! Resolve block commands against both simulation regions before mutating either one.
+use super::*;
+use crate::opening::{Opening, Target};
+use crate::physics::{self, Hit};
+
+#[derive(Clone, Copy)]
+pub(super) struct Route {
+    pub target: Target,
+    opening: Opening,
+    point: DVec3,
+    direction: DVec3,
+}
+
+#[derive(Clone, Copy)]
+enum Aim {
+    Block,
+    Actor,
+    Menu(DVec3),
+}
+
+impl Server {
+    /// Runs `work` in the region holding `pos` of dimension `dim` with player `pi` there for the
+    /// while, standing where the opening shows them. What a block or an entity there asks about
+    /// who acts on it (who they ride, what they may do, what it costs them) is asked of the
+    /// actor, who otherwise is in another region and answers nothing.
+    pub(super) fn as_guest<R>(
+        &mut self,
+        c: &'static Content,
+        pi: usize,
+        dim: u32,
+        pos: IVec3,
+        opening: Opening,
+        work: impl FnOnce(&mut Dim) -> R,
+    ) -> Option<R> {
+        let (home, id) = (self.players[pi].dim, self.players[pi].entity);
+        let from = self.dims[home as usize]
+            .regions
+            .iter()
+            .position(|r| r.entities.get(id).is_some())?;
+        let to = self.dims.get(dim as usize)?.region_index(pos)?;
+        if (home, from) == (dim, to) {
+            return Some(work(&mut self.dims[dim as usize].regions[to]));
+        }
+        let (mut actor, inventory, components) = self.dims[home as usize].regions[from].entities.take(id)?;
+        let stood = actor.pos;
+        actor.pos = opening.image_point(stood);
+        let there = &mut self.dims[dim as usize].regions[to];
+        there.entities.insert_with(c, actor, inventory, components);
+        let result = work(there);
+        let back = there.entities.take(id);
+        let told = there.entities.dirty_inv.remove(&id);
+        let here = &mut self.dims[home as usize].regions[from];
+        if let Some((mut actor, inventory, components)) = back {
+            actor.pos = stood;
+            here.entities.insert_with(c, actor, inventory, components);
+            if told {
+                here.entities.dirty_inv.insert(id);
+            }
+        }
+        Some(result)
+    }
+
+    /// Re-pick from the authoritative eye. Only a currently linked surface and the first
+    /// block within the remaining reach can satisfy the client's target.
+    fn opening_hit(&mut self, c: &'static Content, pi: usize, target: Target, previous: Option<Route>, menu: bool) -> Option<(Route, Hit)> {
+        let aim = if menu { Aim::Menu(previous?.point) } else { Aim::Block };
+        let (link, exit, dir, remaining) = self.opening_ray(c, pi, target.via, target.dim, aim)?;
+        if previous.is_some_and(|route| route.opening != link) {
+            return None;
+        }
+        let dst = self
+            .dims
+            .get_mut(link.dimension as usize)?
+            .region_at(exit.floor().as_ivec3())?;
+        let hit = dst.ray(0, c, exit, dir, remaining, abi::ray::BLOCKS, &[])?;
+        if hit.frame != 0 || hit.origin != target.pos || hit.part() != target.part {
+            return None;
+        }
+        let point = exit + dir * hit.dist;
+        Some((Route { target, opening: link, point, direction: dir }, hit))
+    }
+
+    fn opening_ray(&mut self, c: &'static Content, pi: usize, via: u64, dimension: u32, aim: Aim) -> Option<(Opening, DVec3, DVec3, f64)> {
+        let p = &self.players[pi];
+        if p.pending_transfer.is_some() {
+            return None;
+        }
+        let src = self.dims[p.dim as usize].entity_region(p.entity)?;
+        let reach = if matches!(aim, Aim::Actor) {
+            src.attribute(0, c, p.entity, crate::registry::attr::ENTITY_REACH, false) + super::ENTITY_SLACK
+        } else {
+            src.block_reach(0, c, p.entity)
+        };
+        let player = src.entities.get(p.entity)?;
+        if !player.alive() || player.mode.has(crate::tag_bits::game_mode::NO_INTERACT) {
+            return None;
+        }
+        let eye = player.pos + DVec3::Y * player.eye(c);
+        let key = c.ids.surface_link?;
+        let surface_key = c.ids.surface_view?;
+        let opening = |id: u64| {
+            let view = abi::SurfaceView::from_bytes(src.entities.comps.get(&(id, surface_key))?)?;
+            Opening::new(c, view, src.entities.comps.get(&(id, key))?, abi::through::INTERACTION)
+        };
+        let link = opening(via)?;
+        if link.dimension != dimension {
+            return None;
+        }
+        let look = match aim {
+            Aim::Menu(point) => (link.source_point(point) - eye).try_normalize()?,
+            _ => physics::look_dir(player.yaw, player.pitch),
+        };
+        let (dist, exit, dir) = link.map_ray(eye, look, reach)?;
+        if src
+            .ray(0, c, eye, look, dist, abi::ray::BLOCKS, &[])
+            .is_some()
+        {
+            return None;
+        }
+        if matches!(aim, Aim::Actor) && nearest_actor(src, c, Some(p.entity), eye, look, dist).is_some() {
+            return None;
+        }
+        for &id in &src.entities.surface_holders {
+            if id != via
+                && opening(id)
+                    .and_then(|o| o.map_ray(eye, look, dist))
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        Some((link, exit, dir, reach - dist))
+    }
+
+    pub(super) fn attack_opening(&mut self, c: &'static Content, pi: usize, via: u64, dim: u32, target: u64) {
+        let Some((link, exit, dir, remaining)) = self.opening_ray(c, pi, via, dim, Aim::Actor) else { return };
+        let id = self.players[pi].entity;
+        let Some(dst) = self.dims[dim as usize].region_at(exit.floor().as_ivec3()) else { return };
+        let limit = dst
+            .ray(0, c, exit, dir, remaining, abi::ray::BLOCKS, &[])
+            .map_or(remaining, |hit| hit.dist);
+        // Beyond the opening the attacker may be the first in the way: their own back.
+        let Some((first, part, _)) = nearest_actor(dst, c, None, exit, dir, limit) else { return };
+        if first != target {
+            return;
+        }
+        let Some((src, _)) = self.region(pi) else { return };
+        let held = src.entities.held(id);
+        if c.items
+            .get(held.item as usize)
+            .is_some_and(|item| item.on_attack.is_some())
+        {
+            return;
+        }
+        let Some(me) = src.entities.get(id) else { return };
+        let slot = me.selected;
+        let mapped = link.image_point(me.pos);
+        // Attacker and target in one region: the rules of a fight look at both.
+        self.as_guest(c, pi, dim, exit.floor().as_ivec3(), link, |dst| {
+            let (q, mut damage) = dst.prepare_strike(0, c, id, target, held, part)?;
+            let victim = dst.entities.get(target)?;
+            damage.knock = (victim.pos - mapped).normalize_or_zero().to_array().into();
+            if !dst.damage(0, c, target, &damage) {
+                return None;
+            }
+            let (knock, sweep) = dst.strike_effects(0, c, &q, damage.amount);
+            if !held.is_empty() {
+                actions::wear(c, dst, id, slot, c.stack_value::<u32>(&held, c.ids.wear_per_hit).unwrap_or(2));
+            }
+            dst.apply_strike_effects(0, c, target, &damage, mapped, knock, sweep);
+            Some(())
+        });
+    }
+
+    pub(super) fn use_opening(&mut self, c: &'static Content, pi: usize, target: Target, sneak: bool, by_face: bool) {
+        let Some((route, hit)) = self.opening_hit(c, pi, target, None, false) else { return };
+        let id = self.players[pi].entity;
+        let Some((src, _)) = self.region(pi) else { return };
+        let (item, empty_hands) = src.use_hands(c, id);
+        let Some((consumed, menus)) = self.as_guest(c, pi, target.dim, target.pos, route.opening, |dst| {
+            let start = dst.events.len();
+            let consumed = dst.as_placed(0, target.pos, target.part, |dst| {
+                dst.player_use_with_hands(0, c, target.pos, hit.state, hit.face, id, sneak, item, empty_hands)
+            });
+            // A block callback can open a menu. Bind it to this interaction before another
+            // queued command can change the player's menu or the route.
+            let mut menus = Vec::new();
+            let mut i = start;
+            while i < dst.events.len() {
+                if let DimEvent::OpenMenu { player, menu, on, block } = dst.events[i]
+                    && player == id
+                {
+                    menus.push((menu, on, block));
+                    dst.events.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            (consumed, menus)
+        }) else {
+            return;
+        };
+        for (kind, on, block) in menus {
+            self.open_menu_at(c, pi, kind, on, block, Some(route));
+        }
+        if !consumed {
+            for slot in self.hands(c, pi) {
+                if self.place_or_use(
+                    c,
+                    pi,
+                    slot,
+                    Some((target.dim, route.opening)),
+                    0,
+                    hit.block,
+                    hit.part().in_cell(hit.block - hit.origin),
+                    hit.face,
+                    route.direction.as_vec3().to_array(),
+                    (route.point - hit.block.as_dvec3()).as_vec3().to_array(),
+                    by_face,
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn validate_opening_menu(&mut self, c: &'static Content, pi: usize) -> bool {
+        let Some(m) = self.players[pi].menu.as_ref() else { return true };
+        let Some(route) = m.route else { return true };
+        let owner = m.owner();
+        let valid = self
+            .opening_hit(c, pi, route.target, Some(route), true)
+            .is_some()
+            && (owner == 0
+                || self.dims[route.target.dim as usize]
+                    .holder_region_ref(owner)
+                    .is_some_and(|r| r.entities.get(owner).is_none_or(|e| !e.removed)));
+        if !valid {
+            let p = &mut self.players[pi];
+            if let Some(r) = self.dims[p.dim as usize].entity_region(p.entity)
+                && let Some(m) = p.menu.take()
+            {
+                menu::close(m, r, c, p.entity);
+                p.conn.send(ToClient::CloseMenu);
+            }
+        }
+        valid
+    }
+
+    pub(super) fn mine_opening(&mut self, c: &'static Content, pi: usize, target: Target) {
+        if let Some((r, id)) = self.region(pi) {
+            r.stop_mining(id);
+        }
+        self.players[pi].opening_mining = self
+            .opening_hit(c, pi, target, None, false)
+            .map(|(r, _)| (r, 0.0));
+    }
+
+    pub(super) fn tick_opening_mining(&mut self, c: &'static Content, pi: usize) {
+        let Some((route, progress)) = self.players[pi].opening_mining.take() else { return };
+        let t = route.target;
+        let Some((current, hit)) = self.opening_hit(c, pi, t, Some(route), false) else { return };
+        let Some((src, id)) = self.region(pi) else { return };
+        let Some(e) = src.entities.get(id) else { return };
+        let creative = e.mode.has(crate::tag_bits::game_mode::INSTANT_BREAK);
+        let held = src.entities.held(id);
+        // A swing just made holds the digging up for its while, as it does a block at hand:
+        // the client says once what it digs and would go on swinging at nothing.
+        if e.melee_recovery > 0 {
+            self.players[pi].opening_mining = Some((current, progress));
+            return;
+        }
+        if e.mode.has(crate::tag_bits::game_mode::NO_BREAK)
+            || (creative && c.no_creative_break(held.item))
+            || c.items
+                .get(held.item as usize)
+                .is_some_and(|i| i.on_attack.is_some())
+        {
+            return;
+        }
+        let slot = e.selected;
+        let progress = progress + src.mining_rate_for_state(c, id, hit.state);
+        if progress < 1.0 {
+            self.players[pi].opening_mining = Some((current, progress));
+            return;
+        }
+        let local = (current.point - t.pos.as_dvec3() - t.part.shift())
+            .as_vec3()
+            .to_array();
+        let broken = self.as_guest(c, pi, t.dim, t.pos, current.opening, |dst| {
+            dst.as_placed(0, t.pos, t.part, |d| d.break_piece(0, c, t.pos, hit.state, hit.face, local, held, id, !creative))
+        });
+        if broken == Some(true)
+            && !held.is_empty()
+            && c.states[hit.state as usize].hardness > 0.0
+            && let Some((src, _)) = self.region(pi)
+        {
+            actions::wear(c, src, id, slot, 1);
+        }
+    }
+}
+
+fn nearest_actor(region: &Dim, c: &Content, but: Option<u64>, eye: DVec3, dir: DVec3, max: f64) -> Option<(u64, u32, f64)> {
+    let mut scratch = crate::hitbox::Scratch::default();
+    region
+        .entities
+        .list
+        .iter()
+        .filter(|e| Some(e.id) != but && !e.removed && e.is_body() && !region.bodies.contains_key(&e.id))
+        .filter_map(|e| {
+            crate::hitbox::ray_entity(
+                c.game.entities[e.kind as usize].hitboxes.as_ref(),
+                &e.hit_body(c, e.pos),
+                eye,
+                dir,
+                max,
+                &mut scratch,
+            )
+            .map(|(part, distance, ..)| (e.id, part, distance))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)))
+}

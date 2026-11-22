@@ -11,6 +11,8 @@ Inside any callback you get a `World` (`w`). What it can do is grouped by what i
 | [Entity transfer](details/entity-transfer.md) | destination pose and velocity, transfer results, local prediction |
 | [Scene interest](details/scene-interest.md) | delivering a bounded region of a dimension to nearby clients |
 | [Where a surface leads](details/surface-link.md) | the one link of a surface to another place, and what it lets through |
+| [Interaction through a surface](details/surface-interaction.md) | using, mining and striking through an opening, and who the rules see |
+| [Light through a surface](details/surface-light.md) | light and sky across paired openings |
 | [Attributes](details/attributes.md) | speed, reach, fall damage and the rest, modifiers that come with things |
 | [Raycasts and hitboxes](details/hitboxes.md) | what a line hits first, parts of a body |
 | [Conditions](details/conditions.md) | the predicate language shared by music, loot, spawning, poses |

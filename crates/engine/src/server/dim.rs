@@ -1694,60 +1694,83 @@ impl Dim {
         if target == attacker || !t.is_body() {
             return false;
         }
+        let part = self.part_looked_at(c, attacker, target);
+        let Some((q, damage)) = self.prepare_strike(space_id, c, attacker, target, held, part) else { return false };
+        let Some(pos) = self.entities.get(attacker).map(|e| e.pos) else { return false };
+        if !self.damage(space_id, c, target, &damage) {
+            return false;
+        }
+        let (extra, sweep) = self.strike_effects(space_id, c, &q, damage.amount);
+        self.apply_strike_effects(space_id, c, target, &damage, pos, extra, sweep);
+        true
+    }
+
+    pub(super) fn prepare_strike(
+        &mut self,
+        space_id: u64,
+        c: &'static Content,
+        attacker: u64,
+        target: u64,
+        held: ItemStack,
+        part: u32,
+    ) -> Option<(abi::Query, abi::Damage)> {
         let mut q = abi::Query { entity: attacker, other: target, item: held.item, ..abi::Query::DEFAULT };
         if !self.ask(space_id, c, abi::question::ATTACK, &q) {
-            return false;
+            return None;
         }
         // It may have changed what it holds since the last tick looked.
         if let Some(me) = self.entities.get_mut(attacker) {
             me.notice_hand(held);
         }
         q.charge = self.swing_strength(space_id, c, attacker, held);
-        q.part = self.part_looked_at(c, attacker, target);
+        q.part = part;
         q.crit = self.ask_or(space_id, c, abi::question::CRIT, &q, false) as u32;
         let base = self.attribute_for(space_id, c, crate::registry::attr::ATTACK_DAMAGE, &q, false);
         let dmg = (self.compute(space_id, c, abi::chain::MELEE, base, &q, false) as f32).max(0.0);
         self.events
             .push(DimEvent::EntitySwing { id: attacker, off: false });
         let speed = self.attribute(space_id, c, attacker, crate::registry::attr::ATTACK_SPEED, false);
-        let Some(me) = self.entities.get_mut(attacker) else { return false };
+        let me = self.entities.get_mut(attacker)?;
         me.melee_recovery = crate::content::melee_recovery(c, me.kind, &held, speed as f32);
         me.mining = None;
         me.swing_ticks = 0;
-        let pos = me.pos;
-        let hit = self.damage(
-            space_id,
-            c,
-            target,
-            &abi::Damage {
-                amount: dmg,
-                cause: damage::ATTACK,
-                source: attacker,
-                item: held,
-                crit: q.crit,
-                part: q.part,
-                ..abi::Damage::DEFAULT
-            },
-        );
-        if !hit {
-            return false;
-        }
+        let damage =
+            abi::Damage { amount: dmg, cause: damage::ATTACK, source: attacker, item: held, crit: q.crit, part, ..abi::Damage::DEFAULT };
+        Some((q, damage))
+    }
+
+    pub(super) fn strike_effects(&mut self, space_id: u64, c: &'static Content, q: &abi::Query, dmg: f32) -> (f64, Option<f32>) {
         // Asked before the knock below ends a sprint.
         let sweeps = self.ask_or(space_id, c, abi::question::SWEEP, &q, false);
         let extra = self.attribute_for(space_id, c, crate::registry::attr::ATTACK_KNOCKBACK, &q, false);
+        if extra > 0.0
+            && let Some(me) = self.entities.get_mut(q.entity).filter(|e| e.sprinting)
+        {
+            me.sprinting = false;
+            self.events.push(DimEvent::StopSprint { player: q.entity });
+        }
+        (extra, sweeps.then(|| self.compute(space_id, c, abi::chain::SWEEP_DAMAGE, dmg as f64, q, false) as f32))
+    }
+
+    pub(super) fn apply_strike_effects(
+        &mut self,
+        space_id: u64,
+        c: &'static Content,
+        target: u64,
+        damage: &abi::Damage,
+        pos: DVec3,
+        extra: f64,
+        sweep: Option<f32>,
+    ) {
+        let attacker = damage.source;
+        let held = damage.item;
         if extra > 0.0 {
             let away = (self.entities.get(target).map_or(pos, |t| t.pos) - pos)
                 .with_y(0.0)
                 .normalize_or_zero();
             self.knock(space_id, c, target, away * extra * 0.5);
-            // A knocking hit ends a sprint, as vanilla's.
-            if let Some(me) = self.entities.get_mut(attacker).filter(|e| e.sprinting) {
-                me.sprinting = false;
-                self.events.push(DimEvent::StopSprint { player: attacker });
-            }
         }
-        if sweeps {
-            let sweep = self.compute(space_id, c, abi::chain::SWEEP_DAMAGE, dmg as f64, &q, false) as f32;
+        if let Some(sweep) = sweep {
             let center = self.entities.get(target).map_or(pos, |t| t.pos);
             let near: Vec<u64> = self
                 .entities
@@ -1771,7 +1794,6 @@ impl Dim {
                 );
             }
         }
-        true
     }
 
     /// Vanilla's knockback by `push` (flat; its length is the strength), less the target's
@@ -3692,6 +3714,11 @@ impl Dim {
     /// The share of `part` of the cell at `pos` in `frame` an entity's mining does this tick, by
     /// what it holds and where it is now.
     pub fn mining_rate_of(&mut self, c: &'static Content, id: u64, frame: u64, pos: IVec3, part: Part) -> f32 {
+        let state = if self.active_space(frame) && self.has_placed(frame, pos, part) { part.state } else { AIR };
+        self.mining_rate_for_state(c, id, state)
+    }
+
+    pub(super) fn mining_rate_for_state(&mut self, c: &'static Content, id: u64, state: u32) -> f32 {
         let Some(e) = self.entities.get(id) else { return 0.0 };
         let (wet, on_ground, creative) = (self.head_in_liquid(c, e), e.on_ground, e.mode.has(crate::tag_bits::game_mode::INSTANT_BREAK));
         let tool = self.entities.held(id);
@@ -3700,7 +3727,6 @@ impl Dim {
         let speed = attr(a::MINING_SPEED)
             * if wet { attr(a::SUBMERGED_MINING_SPEED) } else { 1.0 }
             * if on_ground { 1.0 } else { attr(a::AIRBORNE_MINING_SPEED) };
-        let state = if self.active_space(frame) && self.has_placed(frame, pos, part) { part.state } else { AIR };
         c.mining_rate(state, &tool, speed, creative)
     }
 
@@ -4042,23 +4068,40 @@ impl Dim {
 
     /// True if the block consumed the click. A sneaking player uses it as its `sneak_use` says.
     pub fn player_use(&mut self, space_id: u64, c: &'static Content, p: IVec3, part: u32, face: u8, player: u64, sneaking: bool) -> bool {
-        let state = part;
+        let (item, empty_hands) = self.use_hands(c, player);
+        self.player_use_with_hands(space_id, c, p, part, face, player, sneaking, item, empty_hands)
+    }
+
+    pub(super) fn use_hands(&self, c: &Content, player: u64) -> (u32, bool) {
+        let held = self.entities.held(player);
+        let off = self
+            .entities
+            .get(player)
+            .zip(self.entities.inventories.get(&player))
+            .map(|(e, inv)| crate::content::in_off_hand(c, e.kind, inv));
+        (held.item, held.is_empty() && off.is_none_or(|s| s.is_empty()))
+    }
+
+    pub(super) fn player_use_with_hands(
+        &mut self,
+        space_id: u64,
+        c: &'static Content,
+        p: IVec3,
+        state: u32,
+        face: u8,
+        player: u64,
+        sneaking: bool,
+        item: u32,
+        empty_hands: bool,
+    ) -> bool {
         if state == AIR {
             return false;
         }
         if sneaking {
-            let empty_hands = || {
-                let off = self
-                    .entities
-                    .get(player)
-                    .zip(self.entities.inventories.get(&player))
-                    .map(|(e, i)| crate::content::in_off_hand(c, e.kind, i));
-                self.entities.held(player).is_empty() && off.is_none_or(|s| s.is_empty())
-            };
             let uses = match c.block_of(state).sneak_use {
                 abi::sneak_use::ALWAYS => true,
                 abi::sneak_use::NEVER => false,
-                _ => empty_hands(),
+                _ => empty_hands,
             };
             if !uses {
                 return false;
@@ -4071,7 +4114,6 @@ impl Dim {
                 // Refused uses are consumed: no item use or placement behind them.
                 return true;
             }
-            let item = self.entities.held(player).item;
             self.emit_engine(space_id, c, abi::action::USE_BLOCK, &abi::BlockChange { player, pos: p.to_array().into(), state, item });
         }
         if sneaking && self.edit_controller(space_id, c, p, state, face, player) {

@@ -3381,6 +3381,8 @@ pub struct Target {
     pub body: u64,
     pub pos: BlockPos,
     pub state: u32,
+    /// Dimension that owns the target and its coordinates.
+    pub dimension: u32,
 }
 
 crate::data! {
