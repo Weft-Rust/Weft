@@ -11,8 +11,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use glam::IVec3;
+use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::app::{Ctx, Request};
@@ -431,14 +433,38 @@ impl Region {
         }
         self.file.write_all(data)?;
         self.file.seek(SeekFrom::Start((i * 8) as u64))?;
-        self.file.write_all(&(end as u32).to_le_bytes())?;
-        self.file.write_all(&(data.len() as u32).to_le_bytes())?;
+        // Where it is and how long, in one write: one of the two alone points at rubbish.
+        let mut entry = [0u8; 8];
+        entry[..4].copy_from_slice(&(end as u32).to_le_bytes());
+        entry[4..].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        self.file.write_all(&entry)?;
         self.header[i] = (end as u32, data.len() as u32);
         Ok(())
     }
 }
 
+struct UnloadedCube {
+    cube: Arc<Cube>,
+    around: crate::server::lod_tops::Around,
+    entities: Vec<u8>,
+}
+
+/// Shared with the unloading tick. This lock protects memory only.
+pub(crate) struct CubeIndex {
+    saved: Vec<FxHashSet<IVec3>>,
+    pending: FxHashMap<(u32, IVec3), Arc<UnloadedCube>>,
+}
+
+impl CubeIndex {
+    pub(crate) fn publish(&mut self, dim: u32, pos: IVec3, cube: Arc<Cube>, around: crate::server::lod_tops::Around, entities: Vec<u8>) {
+        self.saved[dim as usize].insert(pos);
+        self.pending
+            .insert((dim, pos), Arc::new(UnloadedCube { cube, around, entities }));
+    }
+}
+
 pub struct Storage {
+    pub(crate) cubes: Arc<RwLock<CubeIndex>>,
     pub meta: WorldMeta,
     pub ids: IdTable,
     regions: FxHashMap<(u32, IVec3), Region>,
@@ -446,9 +472,6 @@ pub struct Storage {
     /// Region files on disk, listed once: most cubes were never saved, and asking the file
     /// system about each of them costs far more than generating it.
     on_disk: FxHashSet<(u32, IVec3)>,
-    /// Per dimension, the cubes saved: what differs from generation (clients generate the
-    /// rest themselves).
-    saved: Vec<FxHashSet<IVec3>>,
     region_indices: Vec<RegionIndex>,
     /// What was last written for a cube this session: an unchanged one is not appended again.
     last_written: FxHashMap<(u32, IVec3), u64>,
@@ -503,8 +526,8 @@ impl Storage {
             regions: FxHashMap::default(),
             dim_dirs,
             on_disk,
-            saved,
             region_indices,
+            cubes: Arc::new(RwLock::new(CubeIndex { saved, pending: FxHashMap::default() })),
             last_written: FxHashMap::default(),
             lod,
         }
@@ -534,9 +557,24 @@ impl Storage {
         self.on_disk.contains(&(dim, r))
     }
 
-    /// Cubes of dimension `dim` that were saved.
-    pub fn saved(&self, dim: u32) -> &FxHashSet<IVec3> {
-        &self.saved[dim as usize]
+    /// Cubes with a published snapshot, including those awaiting their disk write.
+    pub fn saved(&self, dim: u32) -> MappedRwLockReadGuard<'_, FxHashSet<IVec3>> {
+        RwLockReadGuard::map(self.cubes.read(), |index| &index.saved[dim as usize])
+    }
+
+    pub(crate) fn write_pending(&mut self, c: &Content, dim: u32, pos: IVec3) {
+        let key = (dim, pos);
+        let snapshot = self.cubes.read().pending.get(&key).cloned();
+        if let Some(snapshot) = snapshot
+            && self.write_cube(c, dim, pos, &snapshot)
+        {
+            // An unload can publish the next version while the writer is on disk.
+            if let std::collections::hash_map::Entry::Occupied(entry) = self.cubes.write().pending.entry(key)
+                && Arc::ptr_eq(entry.get(), &snapshot)
+            {
+                entry.remove();
+            }
+        }
     }
 
     pub fn lod_columns(&mut self, dim: u32) -> Vec<crate::server::lod_tops::LodColumn> {
@@ -546,12 +584,19 @@ impl Storage {
 
     /// The cube and the serialized entities that were in it.
     pub fn load(&mut self, dim: u32, pos: IVec3) -> Option<(Cube, Vec<u8>)> {
+        let snapshot = self.cubes.read().pending.get(&(dim, pos)).cloned();
+        if let Some(snapshot) = snapshot {
+            return Some(((*snapshot.cube).clone(), snapshot.entities.clone()));
+        }
         let (r, i) = region_of(pos);
         if !self.region_exists(dim, r) {
             return None;
         }
         let raw = self.region(dim, r)?.read(i)?;
-        let data = lz4_flex::decompress_size_prepended(&raw).ok()?;
+        let Ok(data) = lz4_flex::decompress_size_prepended(&raw) else {
+            log::error!("corrupt cube {pos} in dimension {dim} (it does not unpack), regenerating it");
+            return None;
+        };
         let len = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
         let ids = &self.ids;
         let cube = Cube::read(&mut data.get(4..4 + len)?, |w| ids.runtime_id(w));
@@ -561,12 +606,34 @@ impl Storage {
         Some((cube?, data[4 + len..].to_vec()))
     }
 
+    /// `save_loaded` for a cube not shared with anything yet: what tests have.
+    #[cfg(test)]
     pub fn save(&mut self, c: &Content, dim: u32, pos: IVec3, cube: &Cube, around: &crate::server::lod_tops::Around, entities: &[u8]) {
         if !c.dims[dim as usize].saved {
             return;
         }
+        self.save_loaded(c, dim, pos, Arc::new(cube.clone()), around.clone(), entities.to_vec());
+    }
+
+    pub(crate) fn save_loaded(
+        &mut self,
+        c: &Content,
+        dim: u32,
+        pos: IVec3,
+        cube: Arc<Cube>,
+        around: crate::server::lod_tops::Around,
+        entities: Vec<u8>,
+    ) {
+        if !c.dims[dim as usize].saved {
+            return;
+        }
+        self.cubes.write().publish(dim, pos, cube, around, entities);
+        self.write_pending(c, dim, pos);
+    }
+
+    fn write_cube(&mut self, c: &Content, dim: u32, pos: IVec3, snapshot: &UnloadedCube) -> bool {
         let mut buf = Vec::new();
-        let mut cube = cube.clone();
+        let mut cube = (*snapshot.cube).clone();
         cube.compact();
         let mut map: FxHashMap<u32, u32> = FxHashMap::default();
         for &s in cube
@@ -584,7 +651,7 @@ impl Storage {
         cube.write(&mut buf, |s| map[&s]);
         let len = (buf.len() - 4) as u32;
         buf[..4].copy_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(entities);
+        buf.extend_from_slice(&snapshot.entities);
         let hash = {
             use std::hash::{Hash, Hasher};
             let mut h = rustc_hash::FxHasher::default();
@@ -592,26 +659,35 @@ impl Storage {
             h.finish()
         };
         if self.last_written.get(&(dim, pos)) == Some(&hash) {
-            return;
+            return true;
         }
         let packed = lz4_flex::compress_prepend_size(&buf);
         let (r, i) = region_of(pos);
-        let Some(reg) = self.region(dim, r) else { return };
+        let Some(reg) = self.region(dim, r) else { return false };
         if let Err(e) = reg.write(i, &packed) {
+            self.last_written.remove(&(dim, pos));
             log::error!("saving cube {pos}: {e}");
             self.regions.remove(&(dim, r));
             self.region_indices[dim as usize].changed(r);
-            return;
+            return false;
         }
         self.last_written.insert((dim, pos), hash);
         self.region_indices[dim as usize].changed(r);
-        self.saved[dim as usize].insert(pos);
         let seed = self.meta.seed;
-        self.lod[dim as usize].saved(c, dim, seed, pos, &cube, around);
+        self.lod[dim as usize].saved(c, dim, seed, pos, &cube, &snapshot.around);
+        true
+    }
+
+    fn flush_pending(&mut self, c: &Content) {
+        let keys: Vec<_> = self.cubes.read().pending.keys().copied().collect();
+        for (dim, pos) in keys {
+            self.write_pending(c, dim, pos);
+        }
     }
 
     pub fn flush(&mut self) {
         let c = crate::content::content();
+        self.flush_pending(c);
         for (dim, tops) in self.lod.iter_mut().enumerate() {
             let ids = &mut self.ids;
             tops.write(&self.dim_dirs[dim].join("lod.bin"), &mut |s| ids.world_id(c, s));
@@ -1057,6 +1133,10 @@ impl Screen for CreateWorld {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/pending_cubes.rs"]
+mod pending_cube_tests;
 
 #[cfg(test)]
 mod tests {

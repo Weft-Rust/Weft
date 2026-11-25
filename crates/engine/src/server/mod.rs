@@ -249,6 +249,7 @@ pub struct Server {
     /// among them waits for it, or it would be lit dark and relit when the sky arrives.
     wanted: FxHashSet<(u32, IVec3)>,
     storage: Option<Arc<Mutex<Storage>>>,
+    unload_index: Option<Arc<parking_lot::RwLock<crate::saves::CubeIndex>>>,
     shared: Arc<Shared>,
     next_id: Arc<AtomicU64>,
     /// Names last sent to clients as the online list.
@@ -483,6 +484,7 @@ impl Server {
             incoming,
             backlog: Default::default(),
             wanted: FxHashSet::default(),
+            unload_index: storage.as_ref().map(|s| s.cubes.clone()),
             storage: storage.map(|s| Arc::new(Mutex::new(s))),
             shared,
             next_id,
@@ -1100,7 +1102,7 @@ impl Server {
                         let mut bytes = serialize_indexed(c, r, &tree, |id| components.get(&id).cloned().unwrap_or_default());
                         let ticks = r.timers_in(pos);
                         persist::append_timers(&mut bytes, c, &ticks);
-                        s.save(c, r.id, pos, cube, &r.around(pos, |_| None), &bytes);
+                        s.save_loaded(c, r.id, pos, cube.clone(), r.around(pos, |_| None), bytes);
                         if !ids.is_empty() || !ticks.is_empty() {
                             r.on_disk.insert(pos);
                         } else {

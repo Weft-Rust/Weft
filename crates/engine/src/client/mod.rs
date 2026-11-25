@@ -2607,7 +2607,8 @@ impl Client {
             // Through a ceiling: a solid block under the liquid, air under that.
             if let Some(kind) = drip.filter(|_| (r >> 24) % 8 == 0) {
                 let (below, air) = (self.world.block(p - IVec3::Y), self.world.block(p - IVec3::Y * 2));
-                if c.solid(below) && air == 0 {
+                // The cube under a liquid at the edge of what has arrived may not be here yet.
+                if below != u32::MAX && c.solid(below) && air == 0 {
                     let pos = [p.x as f64 + 0.5, p.y as f64 - 1.05, p.z as f64 + 0.5];
                     bursts.push(weft_abi::ParticleBurst {
                         kind,
