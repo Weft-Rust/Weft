@@ -45,6 +45,11 @@ shared! {
         Z_SHIFT = 8,
         DIR_SHIFT = 12,
         DIR_MASK = 7,
+        /// Another dimension's sky reaches this face: its corners' light is five levels of 3 bits
+        /// (sky, red, green, blue, the other sky) and a bit of the four that say whose.
+        GUEST = 32768,
+        GUEST_BITS = 3,
+        GUEST_MASK = 7,
         AO_SHIFT = 16,
         AO_MASK = 3,
         TINT_SHIFT = 24,
@@ -78,6 +83,8 @@ shared! {
         LIQUID = 32,
         /// A clipped model face has uniform light in word 6 and its six clipping planes in word 7.
         CLIP = 64,
+        /// Corner light as a face's with `face::GUEST`.
+        GUEST = 128,
     }
     /// Distant terrain record (`client::lod`), four words in the faces' pages: x, z in the tile
     /// (10 bits each), direction, tint kind, sky light; texture and biome like a face's; y
@@ -356,6 +363,16 @@ pub fn face_record(pos: [i32; 3], dir: u32, ao: u32, tint: u32, turn: u32, tex: 
     [w0, tex | biome << face::BIOME_SHIFT, light[0] | light[1] << face::CORNER_SHIFT, light[2] | light[3] << face::CORNER_SHIFT]
 }
 
+/// Corner light where another dimension's sky comes (`face::GUEST`): `light` as `corner_light`
+/// gives it, the other sky's `level` (0..15), and this corner's bit of whose it is.
+#[inline]
+pub fn guest_light(light: u32, level: u32, whose: u32) -> u32 {
+    let coarse = |v: u32| ((v + 1) / 2).min(face::GUEST_MASK);
+    (0..4).fold(coarse(level) << (4 * face::GUEST_BITS) | (whose & 1) << 15, |w, ch| {
+        w | coarse((light >> (ch * 4)) & face::LIGHT_MASK) << (ch * face::GUEST_BITS)
+    })
+}
+
 /// The direction of a face record.
 #[inline]
 pub fn face_dir(f: &[u32; 4]) -> usize {
@@ -597,6 +614,7 @@ wgsl_types! {
     [f32; 2] => "vec2<f32>", 8, 8, [f32; 3] => "vec3<f32>", 16, 12, [f32; 4] => "vec4<f32>", 16, 16,
     [u32; 4] => "vec4<u32>", 16, 16, [i32; 4] => "vec4<i32>", 16, 16,
     [[f32; 4]; 3] => "array<vec4<f32>, 3>", 16, 48, [[f32; 4]; 4] => "mat4x4<f32>", 16, 64, [[f32; 4]; 6] => "array<vec4<f32>, 6>", 16, 96,
+    [[f32; 4]; 16] => "array<vec4<f32>, 16>", 16, 256,
     GpuSky => "Sky", 16, core::mem::size_of::<GpuSky>(),
 }
 
@@ -682,6 +700,9 @@ gpu_struct! {
         /// The other coarse map and the fraction of it to blend into the first.
         pub sun_far_other_view: [[f32; 4]; 4],
         pub sun_far_blend: [f32; 4],
+        /// Each dimension's own daylight, by its id: x daylight, y ambient, z the sun's strength.
+        /// For faces another dimension's sky reaches through an opening (`face::GUEST`).
+        pub guest: [[f32; 4]; 16],
     }
 }
 

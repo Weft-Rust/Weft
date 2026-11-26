@@ -103,6 +103,32 @@ fn base_values(d: &crate::content::DimensionDef, time: f64, fog_day: f32, view_r
 }
 
 impl Environment {
+    /// Incident daylight has no observer-specific effects. Dimension and weather layers apply.
+    pub(super) fn light_climate(&mut self, world: &super::world::ClientWorld, weather: u32) -> super::surface_light::Climate {
+        let c = content();
+        let d = &c.dims[world.dim as usize];
+        let dark = c
+            .game
+            .weathers
+            .get(weather as usize)
+            .map_or(0., |w| w.look.darkness);
+        let day = d.daylight(world.time) * (1. - dark);
+        let (mut values, _) = base_values(d, world.time as f64, day, 0, 0.);
+        values.daylight = day;
+        let dim = self.layers(c, components::DIMENSION, world.dim);
+        let weather = self.layers(c, ek::WEATHER as usize, weather);
+        let mut layers: Vec<_> = dim
+            .iter()
+            .chain(weather.iter())
+            .filter(|l| l.when.is_empty())
+            .collect();
+        layers.sort_by_key(|l| l.priority);
+        for layer in layers {
+            values.mix(&layer.values, layer.blend, 1.);
+        }
+        super::surface_light::Climate::new(values.daylight, values.ambient, values.sunlight)
+    }
+
     /// A scene camera observes the target world's dimension, current weather and voxel.
     /// Local effects worn by the player belong to the primary camera.
     pub(super) fn surface_values(

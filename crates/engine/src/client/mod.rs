@@ -23,6 +23,7 @@ mod scene_transition;
 pub mod sky;
 mod structure_effects;
 mod sun_shadow;
+mod surface_light;
 mod surface_lod;
 mod surface_plan;
 mod surface_render;
@@ -1057,6 +1058,10 @@ impl Client {
                 actor: None,
                 lods: Default::default(),
                 sections: Default::default(),
+                links: Vec::new(),
+                climates: Default::default(),
+                shown: Vec::new(),
+                seams: FxHashMap::default(),
                 views: FxHashMap::default(),
             },
             prediction: None,
@@ -2427,6 +2432,7 @@ impl Client {
                 .send(terrain::In::Focus { center, radius: self.view_radius });
         }
         self.update_glow(crate::content::content());
+        self.update_surface_light();
         // Start the terrain jobs before updating the visibility data on the render thread.
         self.here
             .world
@@ -3015,6 +3021,24 @@ impl Client {
         }
         let eye = self.player.pos;
         self.here.world.set_glow(c, eye, sources);
+        for scene in self.surfaces.scenes.values_mut() {
+            let sources = scene
+                .entities
+                .iter()
+                .map(|(&id, e)| {
+                    glow::entity_glow(
+                        c,
+                        e,
+                        scene.world.ticks,
+                        e.pos,
+                        e.body_yaw,
+                        scene.entity_components.get(&(id, light)).map(Vec::as_slice),
+                    )
+                })
+                .collect();
+            let center = (scene.center * 16).as_dvec3();
+            scene.world.set_glow(c, center, sources);
+        }
     }
 
     /// Wire of the world and of bodies, before the frame's passes.
@@ -3321,6 +3345,7 @@ impl Client {
             &self.environment.sky,
             self.brightness,
         );
+        scene.guest = self.surfaces.climates;
         (scene.lightning_start, scene.lightning_end) = self.here.lightning.lights(lens.cam.pos);
         scene
     }
@@ -3375,6 +3400,7 @@ impl Client {
             sun_grid: [0.0; 4],
             sun_far_other_view: [[0.0; 4]; 4],
             sun_far_blend: [0.0; 4],
+            guest: Default::default(),
         }
     }
 
@@ -3772,7 +3798,7 @@ impl Client {
         let own_shadow = alive && sun.is_some() && self.camera_has(crate::tag_bits::camera::HAND);
         let me = (alive && (has_body || hand.is_some() || own_shadow)).then_some(&self.me);
         let world = &self.here.world;
-        let light = |p: IVec3| world.light_shown(p);
+        let light = |p: DVec3| world.light_shown_at(p);
         let mut hand_late = std::mem::take(&mut self.hand_late);
         hand_late.clear();
         let body_tick = self.anim_tick();

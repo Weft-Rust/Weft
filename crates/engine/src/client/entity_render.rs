@@ -1617,7 +1617,7 @@ impl EntityRenderer {
         me: Option<&ClientEntity>,
         hand: Option<Hand>,
         textures: &GameTextures,
-        light: &impl Fn(IVec3) -> u32,
+        light: &impl Fn(DVec3) -> u32,
         biome: &impl Fn(IVec3) -> Option<u16>,
         scene: &Scene,
         scene_buf: BufferId,
@@ -1647,7 +1647,7 @@ impl EntityRenderer {
         let mut instances = std::mem::take(&mut self.instances);
         instances.clear();
         let rel = |p: DVec3| (p - cam.pos).as_vec3();
-        let shade = |p: DVec3| light(p.floor().as_ivec3());
+        let shade = |p: DVec3| light(p);
         let dt = std::mem::replace(&mut view.last_draw, std::time::Instant::now())
             .elapsed()
             .as_secs_f32();
@@ -1733,7 +1733,8 @@ impl EntityRenderer {
                     continue;
                 }
             }
-            let lit = shade(position + DVec3::Y * 0.5);
+            // A part of a model crossing an opening is lit on its own side of it.
+            let lit = shade(section.map_or(position + DVec3::Y * 0.5, |s| s.lit_at()));
             let here = biome(position.floor().as_ivec3());
             // The effect a mod put on it, else the red of a recent hit; boxes only show the red.
             let hurt = (e.hurt / 0.5).clamp(0.0, 1.0);
@@ -1950,7 +1951,18 @@ impl EntityRenderer {
         let vb = scene_buf;
         let own_index = own_hand.as_ref().map(|o| o.0);
         let (mut firsts, own_first) = self.pose_bones(&mut view.models, &posed, aim_root, own_index, hand.as_ref(), steady, dt, moved);
-        self.pose_block_parts(&mut view.models, blocks, entities, body_tick, cam, &planes, sun.as_ref().map(|(view, ..)| *view), light);
+        // A block's part is lit as its cell is: a block does not cross an opening.
+        let cell_light = |p: IVec3| light(p.as_dvec3() + DVec3::splat(0.5));
+        self.pose_block_parts(
+            &mut view.models,
+            blocks,
+            entities,
+            body_tick,
+            cam,
+            &planes,
+            sun.as_ref().map(|(view, ..)| *view),
+            &cell_light,
+        );
         let shadow_holder = own_shadow.map(|(owner, hide_hand, shadow)| {
             let holder = posed.len();
             let visible = carried.len();
@@ -2078,7 +2090,7 @@ impl EntityRenderer {
         boxes.extend_from_slice(signs);
         let overlay_start = boxes.len();
         gizmo_fill_boxes(&mut boxes, gizmo_fills, cam.pos);
-        crack_boxes(&mut boxes, breaking, textures, cam.pos, light);
+        crack_boxes(&mut boxes, breaking, textures, cam.pos, &|cell: IVec3| light(cell.as_dvec3() + DVec3::splat(0.5)));
         // Item instances after the rest, grouped by item: one instanced draw each.
         let overlay_end = boxes.len();
         instances.sort_unstable_by_key(|i| i.0);

@@ -73,7 +73,7 @@ impl Client {
             .surface_values(world, time, weather, &view.camera, self.view_radius);
         let lens = view.lens();
         let mut scene = Self::scene_for(&lens, frame.height, world.dim, time, &environment, &sky, self.brightness);
-
+        scene.guest = self.surfaces.climates;
         let primary = self.render_camera();
         let optical_eye = DVec3::from_array(primary.view_pose().eye);
         let first_person = self.camera_has(crate::tag_bits::camera::HAND);
@@ -182,7 +182,7 @@ impl Client {
                 me,
                 None,
                 textures,
-                &|p| world.light_shown(p),
+                &|p| world.light_shown_at(p),
                 &|p| world.biome_at(p),
                 &scene,
                 scene_buf,
@@ -213,7 +213,7 @@ impl Client {
                 self.me.pos,
                 primary.pos,
                 view.camera.pos,
-                &|p| world.light_shown(p),
+                &|p| world.light_shown_at(p),
             );
         }
         let sky_frame = FrameInfo { slot: (index + 1) * gpu.frames_in_flight() + frame.slot, ..offscreen };

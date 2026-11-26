@@ -17,7 +17,7 @@ its link changes.
 |---|---|
 | `through::BODIES` | Models that cross the surface are drawn on both sides, cut at its plane. See [model projection](model-projection.md). |
 | `through::INTERACTION` | Players use, mine and strike through it. See [interaction](surface-interaction.md). |
-| `through::LIGHT` | Light crosses, and the cells the surface cuts hold the light of both rooms. |
+| `through::LIGHT` | Light crosses, and the cells the surface cuts hold the light of both rooms. See [light](surface-light.md). |
 
 Each reader looks at its own flag alone, so a window that only shows a model reaching through
 it is `BODIES`, and a hatch that passes light but no hands is `LIGHT`.

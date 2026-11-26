@@ -121,8 +121,24 @@ fn texture_frame(name: u32) -> Frame {
     return Frame(base, base, 0.0, size);
 }
 
-// A body's blocks have their own light and are lit as under open sky; where it is, the world has
-// its say.
+// A shared rim sample carries the same sky, emitters and environment on both meshes.
+
+// A corner's light where another dimension's sky comes through an opening: five levels of
+// 3 bits, and whose sky it is from a bit of each corner. That dimension's own daylight weighs
+// its sky; the brighter of the two skies shows.
+fn guest_lit(lo: u32, hi: u32, c: u32) -> vec4<f32> {
+    let l = (select(lo, hi, c >= 2u) >> ((c & 1u) * FACE_CORNER_SHIFT)) & 65535u;
+    let b = FACE_GUEST_BITS;
+    let own = vec4<f32>(vec4<u32>(l, l >> b, l >> (2u * b), l >> (3u * b)) & vec4(FACE_GUEST_MASK)) / f32(FACE_GUEST_MASK);
+    let level = f32((l >> (4u * b)) & FACE_GUEST_MASK) / f32(FACE_GUEST_MASK);
+    let whose = ((lo >> 15u) & 1u) | ((lo >> 31u) & 1u) << 1u | ((hi >> 15u) & 1u) << 2u | (hi >> 31u) << 3u;
+    let theirs = scene.guest[whose];
+    let here = lightmap(own, scene.params.z, scene.light.x, scene.light.y, scene.light.w, scene.environment.x);
+    let there = lightmap(vec4(level, own.yzw), theirs.x, scene.light.x, scene.light.y, 0.0, theirs.z);
+    return vec4(-1.0, max(here, there));
+}
+
+// A moving structure also receives the world's light.
 fn on_body(l: vec4<f32>, k: i32) -> vec4<f32> {
     if k == 0 {
         return l;
@@ -170,6 +186,9 @@ fn face_vertex(vi: u32, ii: u32) -> VOut {
     out.blend = fr.blend;
     out.glow = glow_of(fr.a);
     out.light = on_body(corner_light(w2, w3, c), origins[ii].w);
+    if (w0 & FACE_GUEST) != 0u {
+        out.light = guest_lit(w2, w3, c);
+    }
     let o = origins[ii] + g.cam_cube;
     out.slot = shader_of(tex_id);
     out.pos = pos.xyz + vec3<f32>(g.cam_cube.xyz * 16) + g.cam_frac.xyz;
@@ -238,6 +257,9 @@ fn quad_vertex(vi: u32, ii: u32) -> VOut {
     out.blend = fr.blend;
     out.glow = glow_of(fr.a);
     out.light = on_body(corner_light(light0, light1, c), origins[ii].w);
+    if ((uvw >> QUAD_TINT_SHIFT) & QUAD_GUEST) != 0u {
+        out.light = guest_lit(light0, light1, c);
+    }
     let o = origins[ii] + g.cam_cube;
     out.slot = shader_of(tex_id);
     out.pos = pos.xyz + vec3<f32>(g.cam_cube.xyz * 16) + g.cam_frac.xyz;
@@ -307,10 +329,14 @@ fn fs_sun_cutout(in: SunOut) {
 
 fn shade(in: VOut, albedo: vec4<f32>) -> vec4<f32> {
     if any(abs(in.clip_cube) > vec3(0.5)) { discard; }
-    let normal = unpack4x8snorm(in.flags >> 8u).xyz;
-    let sunlight = scene.environment.x * sun_visibility(scene, in.rel, in.light.x, normal);
-    let lit_color = lightmap(in.light, scene.params.z, scene.light.x, scene.light.y, scene.light.w, sunlight);
-    var light = in.color * min(vec3(1.0), lit_color + lightning_ground(scene, in.rel, in.light.x));
+    var illumination = in.light.yzw;
+    if in.light.x >= 0.0 {
+        let normal = unpack4x8snorm(in.flags >> 8u).xyz;
+        let sunlight = scene.environment.x * sun_visibility(scene, in.rel, in.light.x, normal);
+        let lit = lightmap(in.light, scene.params.z, scene.light.x, scene.light.y, scene.light.w, sunlight);
+        illumination = min(vec3(1.0), lit + lightning_ground(scene, in.rel, in.light.x));
+    }
+    var light = in.color * illumination;
     // Glowing texels are lifted towards full brightness by their mask: lit = albedo * max(light,
     // emission), so they stay their own (tinted, unshaded) color in the dark.
     if in.glow != 0xffffffffu && (in.flags & COVER_WALL) == 0u {

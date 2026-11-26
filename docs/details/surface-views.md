@@ -16,10 +16,16 @@ each fragment samples the image at the viewer's screen coordinates. Set `mirror_
 flip the image horizontally. In the destination world, `clip_plane = [nx, ny, nz, d]`
 keeps points `p` for which `dot(n, p) + d >= 0`. A zero plane disables clipping.
 
+A view shows terrain, entities, sky and clouds of its dimension. Moving structures and falling
+weather are not drawn in it. The player's setting `core:surface_views` is how many views a
 frame draws at most; the rest, and all of them at 0, stand closed with fog. So does a surface
 the player is farther from than its scene opens (`SceneInterest::reach`, 48 blocks for a holder
 that does not say).
+
 See [Scene interest](scene-interest.md) for subscribing to a remote scene and displaying it on a monitor.
+
+See [Where a surface leads](surface-link.md), [Interaction through a surface](surface-interaction.md) and [Light through a surface](surface-light.md)
+for reaching and lighting across an opening.
 
 See [Terrain in surface views](surface-terrain.md) for distant tiles and full-resolution chunks.
 

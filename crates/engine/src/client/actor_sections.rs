@@ -19,6 +19,13 @@ impl Half {
         self.position + self.rotation * (point - source_feet)
     }
 
+    /// Where this part of the model takes its light: by its middle, kept on its own side of the
+    /// opening, whose two sides are lit apart.
+    pub fn lit_at(self) -> DVec3 {
+        let p = self.position + DVec3::Y * 0.5;
+        p + self.normal * (0.25 - self.normal.dot(p - self.origin)).max(0.)
+    }
+
     pub fn plane(self, eye: DVec3) -> [f32; 4] {
         self.normal
             .as_vec3()

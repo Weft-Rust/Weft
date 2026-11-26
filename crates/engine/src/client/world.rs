@@ -97,6 +97,14 @@ pub struct ClientWorld {
     body_glow: FxHashMap<IVec3, [u8; 3]>,
     /// Light that moves with entities, the client's own (`glow`).
     pub(super) glow: super::glow::Glow,
+    pub(super) surface_light: super::surface_light::SurfaceLight,
+    /// Where openings join this world to others (Client::carry_light).
+    pub(super) seams: Option<Arc<crate::world::seam::Seams>>,
+    /// Light on its way to cells of other worlds.
+    pub(super) light_out: Vec<crate::world::light::Cross>,
+    /// Of each cell an opening cuts: the way out of the half kept by its pair, and the pair's
+    /// light, for meshing (Client::carry_light).
+    pub(super) seam_halves: FxHashMap<IVec3, (u8, u32)>,
     pub bounds: Option<(IVec3, IVec3)>,
     /// Updates that came together, shown together once all their cubes are meshed: new meshes
     /// next to old ones open holes for a few frames otherwise (a crater showing the caves
@@ -335,6 +343,10 @@ impl ClientWorld {
             bounded: false,
             body_glow: FxHashMap::default(),
             glow: Default::default(),
+            surface_light: Default::default(),
+            seams: None,
+            light_out: Vec::new(),
+            seam_halves: FxHashMap::default(),
             bounds: None,
             batches: Vec::new(),
             open: None,
@@ -549,6 +561,7 @@ impl ClientWorld {
         self.batches.clear();
         self.body_glow.clear();
         self.glow = Default::default();
+        self.surface_light = Default::default();
     }
 
     /// Starts collecting what arrives into one batch; `whole`: shown once all of it is meshed
@@ -654,6 +667,7 @@ impl ClientWorld {
     /// `around`: the cubes around it not to wait for.
     pub fn insert(&mut self, pos: IVec3, cube: Arc<Cube>, around: super::terrain::Around) {
         self.glow.changed(pos);
+        self.surface_light.changed(pos);
         self.index_exhaust(pos, &cube);
         let wired = self.has_wire(&cube);
         self.wire_seen |= wired;
@@ -759,6 +773,7 @@ impl ClientWorld {
     }
 
     pub fn remove(&mut self, pos: IVec3) {
+        self.surface_light.changed(pos);
         self.exhaust.remove(&pos);
         if self.wire_around(pos) {
             self.wire_dirty.insert(pos);
@@ -808,6 +823,7 @@ impl ClientWorld {
     pub fn set_block(&mut self, p: IVec3, state: u32) {
         let cp = cube_of(p);
         self.glow.changed(cp);
+        self.surface_light.changed(cp);
         let Some(slot) = self.cubes.get_mut(&cp) else { return };
         // The shape of wire near it may depend on it, if it is more than a gate going on or off.
         let c = crate::content::content();
@@ -843,9 +859,16 @@ impl ClientWorld {
         self.relight_at(p, Some(was));
     }
 
+    pub(super) fn remesh_light(&mut self, changed: FxHashSet<IVec3>) {
+        for pos in changed {
+            self.touch(pos, ALL_AROUND);
+        }
+    }
+
     /// Cubes whose light the client changed, to draw again.
     pub(super) fn relit(&mut self, changed: Vec<IVec3>) {
         for n in changed {
+            self.surface_light.changed(n);
             self.next_rev += 1;
             if let Some(slot) = self.cubes.get_mut(&n) {
                 (slot.rev, slot.stamp) = (self.next_rev, self.next_rev);
@@ -869,6 +892,7 @@ impl ClientWorld {
     pub fn set_layout(&mut self, p: IVec3, layout: CellLayout) {
         let cp = cube_of(p);
         self.glow.changed(cp);
+        self.surface_light.changed(cp);
         let Some(slot) = self.cubes.get_mut(&cp) else { return };
         if slot.cube.layout(local_index(p)) == &layout {
             return;
@@ -905,7 +929,18 @@ impl ClientWorld {
         use crate::world::light::{self, Sky};
         let c = content();
         let sky = Sky::local(self.bounded, c.dims[self.dim as usize].sky_light);
-        let changed = light::relight(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, None, &mut Vec::new(), pos, old);
+        let seams = self.seams.as_deref().map(|s| (s, self.dim));
+        let changed = light::relight(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, seams, &mut self.light_out, pos, old);
+        self.relit(changed);
+    }
+
+    /// Light other worlds sent here through openings.
+    pub(super) fn receive_light(&mut self, inbox: &[crate::world::light::Cross]) {
+        use crate::world::light::{self, Sky};
+        let c = content();
+        let sky = Sky::local(self.bounded, c.dims[self.dim as usize].sky_light);
+        let seams = self.seams.as_deref().map(|s| (s, self.dim));
+        let changed = light::receive(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, seams, &mut self.light_out, inbox);
         self.relit(changed);
     }
 
@@ -1129,20 +1164,27 @@ impl ClientWorld {
         }
         // What each job takes from the world, gathered on every core: thousands start a frame
         // while loading.
-        let (cubes, glow) = (&self.cubes, &self.glow);
-        let jobs: Vec<(IVec3, [Option<Arc<Cube>>; 27], u32, u32, Vec<(usize, [u8; 3])>)> = start
+        let (cubes, glow, surface, halves) = (&self.cubes, &self.glow, &self.surface_light, &self.seam_halves);
+        let jobs: Vec<_> = start
             .par_iter()
             .map(|&pos| {
-                let around = std::array::from_fn(|i| {
+                let around: [Option<Arc<Cube>>; 27] = std::array::from_fn(|i| {
                     cubes
                         .get(&(pos + crate::world::cube::around(i as i32)))
                         .map(|s| s.cube.clone())
                 });
                 let s = &cubes[&pos];
-                (pos, around, s.version, s.hidden, glow_around(glow, pos))
+                let seams: FxHashMap<usize, (u8, u32)> = halves
+                    .iter()
+                    .filter_map(|(&cell, &half)| {
+                        let at = cell - pos * 16;
+                        (at.cmpge(IVec3::splat(-1)).all() && at.cmple(IVec3::splat(16)).all()).then(|| (pidx(at.x, at.y, at.z), half))
+                    })
+                    .collect();
+                (pos, around, s.version, s.hidden, glow_around(glow, surface, pos), seams)
             })
             .collect();
-        for (pos, around, version, hidden, glow) in jobs {
+        for (pos, around, version, hidden, (glow, guest), seams) in jobs {
             let tx = self.tx.clone();
             let filler = self.filler;
             let ctm = super::ctm::current();
@@ -1156,7 +1198,10 @@ impl ClientWorld {
                 let mesh = if empty {
                     mesher::Mesh::default()
                 } else {
-                    mesher::build(content(), &neighborhood(&around, hidden, filler, pos, &glow), &ctm)
+                    let mut around = neighborhood(&around, hidden, filler, pos, &glow);
+                    around.seams = seams;
+                    around.guest = guest;
+                    mesher::build(content(), &around, &ctm)
                 };
                 crate::diag::MESHED.add(1);
                 crate::diag::MESH_NS.add(t.elapsed().as_nanos() as u64);
@@ -1245,21 +1290,34 @@ fn around(pos: IVec3, mask: u32) -> impl Iterator<Item = IVec3> {
 const BORDER_ROW: [i32; 18] = [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
 /// The entities' light (`glow`) in a cube and the blocks around it, by padded index.
-fn glow_around(glow: &super::glow::Glow, pos: IVec3) -> Vec<(usize, [u8; 3])> {
-    if !(0..27).any(|i| glow.cubes.contains(&(pos + crate::world::cube::around(i)))) {
-        return Vec::new();
+fn glow_around(
+    glow: &super::glow::Glow,
+    surface: &super::surface_light::SurfaceLight,
+    pos: IVec3,
+) -> (Vec<(usize, [u8; 3])>, FxHashMap<usize, (u8, u8)>) {
+    if !(0..27).any(|i| {
+        let cube = pos + crate::world::cube::around(i);
+        glow.cubes.contains(&cube) || surface.cubes.contains(&cube)
+    }) {
+        return Default::default();
     }
     let mut out = Vec::new();
+    let mut guests = FxHashMap::default();
     for y in -1..17 {
         for z in -1..17 {
             for x in -1..17 {
-                if let Some(l) = glow.cells.get(&(pos * 16 + IVec3::new(x, y, z))) {
-                    out.push((pidx(x, y, z), *l));
+                let p = pos * 16 + IVec3::new(x, y, z);
+                let rgb = glow.cells.get(&p).copied().unwrap_or_default();
+                if rgb != [0; 3] {
+                    out.push((pidx(x, y, z), rgb));
+                }
+                if let Some(&guest) = surface.cells.get(&p) {
+                    guests.insert(pidx(x, y, z), guest);
                 }
             }
         }
     }
-    out
+    (out, guests)
 }
 
 /// What meshing reads around a cube: its blocks and the border's, their light with the
@@ -1344,7 +1402,7 @@ fn neighborhood(around: &[Option<Arc<Cube>>; 27], hidden: u32, filler: u32, pos:
             light[i] = super::glow::with_glow(light[i], g);
         }
     }
-    Neighborhood { states, extras, light, biomes, origin: (pos * 16).to_array() }
+    Neighborhood { states, extras, light, biomes, origin: (pos * 16).to_array(), seams: FxHashMap::default(), guest: FxHashMap::default() }
 }
 
 /// A cube's bit for the cube above it, in `cube::around_mask` order.

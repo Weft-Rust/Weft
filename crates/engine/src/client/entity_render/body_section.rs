@@ -76,7 +76,7 @@ impl EntityRenderer {
         feet: glam::DVec3,
         primary_origin: glam::DVec3,
         eye: glam::DVec3,
-        light: &impl Fn(glam::IVec3) -> u32,
+        light: &impl Fn(glam::DVec3) -> u32,
     ) {
         while buffers.len() < halves.len() {
             buffers.push(BodyBuffers::default());
@@ -100,7 +100,7 @@ impl EntityRenderer {
                 rows,
                 range,
                 first_person,
-                light((half.position + glam::DVec3::Y * 0.5).floor().as_ivec3()),
+                light(half.lit_at()),
             );
         }
     }
