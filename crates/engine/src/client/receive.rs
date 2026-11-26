@@ -14,15 +14,23 @@ impl Client {
         for scene in self.surfaces.scenes.values_mut() {
             scene.take_terrain();
         }
-        if !fwd.is_empty() {
-            let _ = self.here.terrain.tx.send(terrain::In::Many(fwd));
-        }
+        self.flush_terrain(&mut fwd);
         self.take_terrain();
         if self.conn.is_closed() && self.disconnected.is_none() {
             self.disconnected = Some("connection lost".into());
         }
         for pos in std::mem::take(&mut self.here.world.removed) {
             self.render.remove((0, pos));
+        }
+    }
+
+    pub(super) fn flush_terrain(&self, fwd: &mut Vec<terrain::In>) {
+        if !fwd.is_empty() {
+            let _ = self
+                .here
+                .terrain
+                .tx
+                .send(terrain::In::Many(std::mem::take(fwd)));
         }
     }
 
@@ -413,6 +421,35 @@ impl Client {
         }
     }
 
+    /// Finds again what the entities and blocks of the dimension shown bring to the place the
+    /// player is in, when another dimension is shown with what it already holds.
+    pub(super) fn environment_of_here(&mut self) {
+        let c = content();
+        self.environment.remote.clear();
+        self.environment.static_entities.clear();
+        let Some(component) = c.components.id(weft_abi::environment::COMPONENT) else { return };
+        for (&id, e) in &self.here.entities {
+            if c.components
+                .bytes(crate::components::ENTITY, e.kind, component)
+                .is_some()
+            {
+                self.environment.static_entities.insert(id);
+            }
+        }
+        let shared: Vec<(u64, Vec<u8>)> = self
+            .here
+            .entity_components
+            .iter()
+            .filter(|((_, comp), _)| *comp == component)
+            .map(|((id, _), bytes)| (*id, bytes.clone()))
+            .collect();
+        for (id, bytes) in shared {
+            self.environment_shared(id, &bytes);
+        }
+        if let Some(bytes) = self.components.get(&component).cloned() {
+            self.environment_shared(self.player_id, &bytes);
+        }
+    }
     /// Lets go of what the player had of the place it was in and has in no other: the body
     /// grabbed, the sounds about to play and how the place sounds. Whenever another dimension is
     /// shown, also one that was ready as a scene (`exchange_scene`).
@@ -442,8 +479,12 @@ impl Client {
     }
 
     fn teleported(&mut self, dim: u32, pos: DVec3, frame: Option<(u64, DVec3)>, fwd: &mut Vec<terrain::In>) {
-        if dim != self.here.world.dim {}
-        self.enter_teleport_dimension(dim, fwd);
+        if dim != self.here.world.dim {
+            self.forget_surroundings();
+            self.clear_drawn();
+            self.here.leave_for(dim, self.seed, fwd);
+            self.surfaces.views.clear();
+        }
         let (pos, frame) = self.arrival_at_frame(pos, frame);
         self.player.pos = pos;
         self.player.prev = pos;
@@ -451,15 +492,6 @@ impl Client {
         self.player.riding = None;
         self.me.surface_pos = pos;
         self.player.vel = DVec3::ZERO;
-    }
-
-    pub(super) fn enter_teleport_dimension(&mut self, dim: u32, fwd: &mut Vec<terrain::In>) {
-        if dim != self.here.world.dim {
-            self.forget_surroundings();
-            self.clear_drawn();
-            self.here.leave_for(dim, self.seed, fwd);
-            self.surfaces.views.clear();
-        }
     }
 
     pub(super) fn arrival_at_frame(&self, pos: DVec3, frame: Option<(u64, DVec3)>) -> (DVec3, Option<(u64, DVec3)>) {

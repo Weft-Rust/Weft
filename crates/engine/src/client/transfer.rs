@@ -1,5 +1,5 @@
 //! Apply authoritative transfers from the ordered server stream.
-use super::*;
+use super::{scene_transition::SceneTransition, *};
 use weft_abi::EntityTransfer;
 
 /// A duplicate acknowledges the serial again. Only a newly applied pose carries movement.
@@ -76,8 +76,10 @@ impl Client {
                     return None;
                 }
                 let reply = TransferReply::after(self.last_transfer_serial, serial, authoritative, |arrival| {
-                    self.enter_teleport_dimension(arrival.dimension, fwd);
+                    self.flush_terrain(fwd);
+                    let scene = SceneTransition::begin(self, dim, pos, yaw, pitch);
                     self.place_transfer(&arrival, frame);
+                    scene.commit(self, fwd);
                     log::trace!(target: "surface_trace", "frame={} event=ack serial={serial} token={token} dim={dim} pos={pos:?}", self.surfaces.frame);
                     self.player
                         .move_message(self.player.landed, self.player.jumped)

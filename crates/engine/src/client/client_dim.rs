@@ -9,9 +9,10 @@ use super::*;
 /// body grabbed, the weather where the camera is, what is heard there) and the renderers belong
 /// to `Client`, though some of it is dropped too when the dimension changes
 /// (`Client::forget_surroundings`). The one shown is `Client::here`; one seen through a surface
-/// is held the same way in its `RemoteScene`. The server tells of the entities and blocks of both
-/// in the same messages, taken by the same code (`ClientDim::tell`). `leave_for` names every
-/// field, so a new one is decided there.
+/// is held the same way in its `RemoteScene`, and the two change places whole when the player
+/// goes there. The server tells of the entities and blocks of both in the same messages, taken
+/// by the same code (`ClientDim::tell`). `leave_for` and `shown_in_place_of` name every field,
+/// so a new one is decided there.
 pub struct ClientDim {
     pub world: ClientWorld,
     pub entities: FxHashMap<u64, ClientEntity>,
@@ -38,6 +39,14 @@ pub struct ClientDim {
     /// Finished meshes not uploaded yet (the frame's budget ran out).
     pub(super) meshes: std::collections::VecDeque<world::MeshResult>,
     pub(super) lightning: lightning::LightningEffects,
+}
+
+/// The renderer's meshes of two dimensions changing places, told apart by the generations of
+/// the scenes they are kept as.
+pub(super) struct SceneCache<'a> {
+    pub render: &'a mut world_render::WorldRenderer,
+    pub former: u64,
+    pub shown: u64,
 }
 
 impl ClientDim {
@@ -116,8 +125,55 @@ impl ClientDim {
         entity_components.clear();
     }
 
+    /// It was kept as a scene and has just changed places with `former`, the dimension shown
+    /// until now: what that means for each field. `ticks` have run since the server last said
+    /// its time, at `rate` a second. `back`: it was shown before and a crossing that was not
     /// confirmed brings it back as it was left; otherwise what is told of the dimension shown
     /// alone starts from nothing.
+    pub(super) fn shown_in_place_of(&mut self, former: &mut ClientDim, cache: SceneCache<'_>, ticks: f64, rate: f64, back: bool) {
+        let Self {
+            world,
+            entities,
+            drawn_frames,
+            since_time,
+            visual_clock,
+            terrain_view,
+            meshes,
+            lightning,
+            // The server told of these while it was seen from outside as it does now, and goes
+            // on from what the client has: its entities stay as they are shown.
+            entity_components: _,
+            looks: _,
+            showing_blocks: _,
+            landings: _,
+            others_mining: _,
+            // The weather the server last gave it.
+            weather_override: _,
+            // Its terrain thread came with it, and with that every cube the server sent.
+            terrain: _,
+        } = self;
+        // A scene's cubes are drawn in their own colors and without wire.
+        world.retint_all();
+        world.redraw_wires();
+        // The renderer keeps the meshes of a dimension not shown, and those waiting to be
+        // uploaded with them. It keeps none of bodies, whose cubes are made again.
+        let SceneCache { render, former: left, shown } = cache;
+        *meshes = render.switch_dimension(former.world.dim, world.dim, left, shown, std::mem::take(&mut former.meshes));
+        drawn_frames.clear();
+        for body in entities.values_mut() {
+            if let Some(blocks) = &mut body.structure {
+                blocks.remesh_all();
+            }
+        }
+        if !back {
+            lightning.clear();
+        }
+        *since_time = ticks.min(crate::world::TPS as f64);
+        visual_clock.synchronize(world.dim, world.time, world.ticks, rate);
+        // The terrain thread hears where the camera is with the next frame.
+        *terrain_view = (IVec3::MAX, 0);
+    }
+
     /// The server's word on what to generate of a dimension not shown: around these cubes, and
     /// nothing around a camera.
     pub(super) fn observe(&self, centers: Vec<IVec3>, radius: i32) {

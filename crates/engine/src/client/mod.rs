@@ -19,6 +19,7 @@ pub mod particles;
 mod receive;
 pub mod record;
 pub mod remote_scene;
+mod scene_transition;
 pub mod sky;
 mod structure_effects;
 mod sun_shadow;

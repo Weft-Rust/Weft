@@ -1,8 +1,10 @@
 //! Distant terrain for the cameras on visible surfaces. A view owns its selection, in-flight
-//! tile jobs and GPU ranges together, and hands the last to what updates and draws it.
+//! tile jobs and GPU ranges together, and hands the last to what updates and draws it, so a
+//! transfer can adopt the exact frontier it just drew.
 use super::world_render::{Camera, LodGpu, WorldRenderer};
 use super::{Client, lod::Lod, remote_scene::RemoteScene, textures::GameTextures, world::ClientWorld};
 use crate::server::lod_tops::LodColumn;
+use glam::DVec3;
 use rustc_hash::FxHashMap;
 use std::time::Instant;
 use weft_render::{Backend, FrameInfo};
@@ -16,10 +18,29 @@ struct View {
     gpu: LodGpu,
 }
 
+impl View {
+    fn near(&self, pos: DVec3) -> bool {
+        self.lod
+            .eye()
+            .is_some_and(|eye| eye.distance_squared(pos) <= (super::lod::CELLS as f64).powi(2))
+    }
+
+    /// Changes places with the main camera's distant terrain (`primary`, `primary_gpu`): the
+    /// camera has gone where this view looked from. Whole, once per transfer; a draw is handed
+    /// the view's own and exchanges nothing.
+    fn swap(&mut self, primary: &mut Lod, primary_gpu: &mut LodGpu) {
+        std::mem::swap(primary, &mut self.lod);
+        std::mem::swap(primary_gpu, &mut self.gpu);
+        // The mask of drawn full-resolution columns belongs to the observer.
+        primary.invalidate_mask();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SurfaceLods {
     frame: u64,
     views: Vec<View>,
+    previous: Option<View>,
     retired: Vec<LodGpu>,
 }
 
@@ -54,10 +75,12 @@ impl SurfaceLods {
         }
         // Keep briefly occluded apertures warm, including an edge-on frame just before crossing.
         for old in self.views.extract_if(.., |v| {
+            // An unclaimed primary stays available until its scene closes or the bounded
+            // view cache needs the slot, even if the player takes time to turn around.
             let nearby = matches!(v.path.as_slice(), [(source, holder)] if *source == primary && Some(*holder) == nearby);
             // One of a scene's views at most: of two used in the same frame the first found stays.
             let keeper = kept.get(&(v.dim, v.generation)) == Some(&v.last_frame) && kept.remove(&(v.dim, v.generation)).is_some();
-            (!nearby && !keeper && frame.wrapping_sub(v.last_frame) > 60)
+            (!nearby && !keeper && !v.path.is_empty() && frame.wrapping_sub(v.last_frame) > 60)
                 || if v.dim == primary {
                     v.generation != 0
                 } else {
@@ -100,6 +123,16 @@ impl SurfaceLods {
             .views
             .iter()
             .position(|v| v.path == path && v.dim == world.dim && v.generation == generation);
+        // The old primary has no surface path until a direct view looks back at it.
+        // Bind it only near its former eye; a different window may target a distant area.
+        let index = index.or_else(|| {
+            if path.len() != 1 {
+                return None;
+            }
+            self.views
+                .iter()
+                .position(|v| v.path.is_empty() && v.dim == world.dim && v.generation == generation && v.near(camera.pos))
+        });
         let index = match index {
             Some(i) => i,
             None => {
@@ -113,23 +146,18 @@ impl SurfaceLods {
                 if !shared && primary.dimension() == world.dim && primary.is_baking() {
                     return None;
                 }
-                // Allow a preceding frame's paths to remain warm when visibility changes.
-                if self.views.len() >= super::surface_plan::MAX_PASSES * 2
-                    && let Some((i, _)) = self
-                        .views
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, v)| v.last_frame)
-                {
-                    let old = self.views.swap_remove(i);
-                    render.release_lod(gpu, old.gpu);
-                }
-                // A new direct camera can already see terrain resident for another observer.
-                let mut donors = self
+                self.reserve_view();
+                // A new direct camera can already see terrain resident for another
+                // observer. Share its tile ranges even while that observer is parked for rollback.
+                let donors = self
                     .views
                     .iter()
-                    .filter(|v| v.dim == world.dim && v.generation == generation && v.path.len() <= 1)
-                    .peekable();
+                    .filter(|v| v.dim == world.dim && v.generation == generation && v.path.len() <= 1);
+                let parked = self
+                    .previous
+                    .iter()
+                    .filter(|v| v.lod.dimension() == world.dim);
+                let mut donors = donors.chain(parked).peekable();
                 let (template, residency) = donors
                     .peek()
                     .map_or((primary, primary_gpu), |v| (&v.lod, &v.gpu));
@@ -156,6 +184,10 @@ impl SurfaceLods {
             }
         };
         let view = &mut self.views[index];
+        if view.path.is_empty() {
+            view.path.extend_from_slice(path);
+            view.lod.invalidate_mask();
+        }
         view.last_frame = self.frame;
         // Match primary quality at the aperture's aspect, independent of its offscreen texture cap.
         let [width, height] = super::surface_plan::view_size(frame.width.max(frame.height), aspect);
@@ -188,6 +220,90 @@ impl SurfaceLods {
             return None;
         }
         Some(&view.gpu)
+    }
+
+    fn reserve_view(&mut self) {
+        if self.views.len() >= super::surface_plan::MAX_PASSES * 2
+            && let Some((index, _)) = self
+                .views
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, v)| v.last_frame)
+        {
+            self.retired.push(self.views.swap_remove(index).gpu);
+        }
+    }
+
+    pub(super) fn commit(&mut self, dim: u32, generation: u64) {
+        let Some(mut old) = self.previous.take() else { return };
+        if old.lod.eye().is_none() || old.gpu.draw.is_empty() {
+            self.retired.push(old.gpu);
+            return;
+        }
+        for stale in self
+            .views
+            .extract_if(.., |v| v.dim == dim && v.path.is_empty())
+        {
+            self.retired.push(stale.gpu);
+        }
+        self.reserve_view();
+        old.dim = dim;
+        old.generation = generation;
+        old.last_frame = self.frame;
+        old.path.clear();
+        self.views.push(old);
+    }
+
+    fn promote(&mut self, primary: &mut Lod, primary_gpu: &mut LodGpu, source: u32, dim: u32, generation: u64, pos: DVec3, look: DVec3) {
+        let distance = |eye: DVec3| eye.distance_squared(pos);
+        let nearest = self
+            .views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.path.len() <= 1 && v.dim == dim && v.generation == generation && !v.gpu.draw.is_empty())
+            .filter_map(|(i, v)| Some((i, distance(v.lod.eye()?), v.lod.alignment(look))))
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)));
+        let mut next = match nearest {
+            Some((i, d, alignment))
+                if dim != source
+                    || primary
+                        .eye()
+                        .is_none_or(|eye| primary_gpu.draw.is_empty() || (d, -alignment) <= (distance(eye), -primary.alignment(look))) =>
+            {
+                self.views.swap_remove(i)
+            }
+            _ if dim == source => {
+                for v in self
+                    .views
+                    .iter()
+                    .filter(|v| v.dim == dim && v.generation == generation && v.path.len() <= 1)
+                {
+                    primary.reuse_terrain(primary_gpu, &v.lod, &v.gpu, pos);
+                }
+                return;
+            }
+            _ => View {
+                path: Vec::new(),
+                dim,
+                generation,
+                last_frame: self.frame,
+                lod: primary.another_view(),
+                gpu: primary_gpu.another_view(),
+            },
+        };
+        if dim == source {
+            next.lod
+                .reuse_terrain(&mut next.gpu, primary, primary_gpu, pos);
+        }
+        for v in self
+            .views
+            .iter()
+            .filter(|v| v.dim == dim && v.generation == generation && v.path.len() <= 1)
+        {
+            next.lod.reuse_terrain(&mut next.gpu, &v.lod, &v.gpu, pos);
+        }
+        next.swap(primary, primary_gpu);
+        self.previous = Some(next);
     }
 }
 
@@ -228,6 +344,20 @@ impl Client {
             frame.width as f32 / frame.height.max(1) as f32,
             self.view_radius,
             deadline,
+        );
+    }
+
+    pub(super) fn promote_surface_lod(&mut self, dim: u32, pos: DVec3, yaw: f32, pitch: f32) {
+        let generation = self.surfaces.scenes.get(&dim).map_or(0, |s| s.generation);
+        // Outside a frame's recording: the main camera's state is in its place.
+        self.surfaces.lods.promote(
+            &mut self.lod,
+            &mut self.view.terrain.lod,
+            self.here.world.dim,
+            dim,
+            generation,
+            pos,
+            crate::physics::look_dir(yaw, pitch),
         );
     }
 

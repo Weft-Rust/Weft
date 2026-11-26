@@ -1584,6 +1584,11 @@ impl Lod {
         cache::write_heights(&self.cache_dir, self.dim, self.seed, terrain.signature, ordinary.into_iter().chain(previous));
     }
 
+    pub(super) fn alignment(&self, look: DVec3) -> f64 {
+        self.wanted_at
+            .map_or(-1., |v| v.projection.row(3).truncate().as_dvec3().dot(look))
+    }
+
     pub(super) fn dimension(&self) -> u32 {
         self.dim
     }
@@ -1652,6 +1657,10 @@ impl Lod {
                 self.dirty = true;
             }
         }
+    }
+
+    pub(super) fn invalidate_mask(&mut self) {
+        self.mask.clear();
     }
 
     /// Tiles asked for and not back yet.

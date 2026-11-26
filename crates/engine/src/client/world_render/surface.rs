@@ -82,6 +82,65 @@ pub(super) struct RemoteTerrain {
 }
 
 impl WorldRenderer {
+    /// Swap the resident allocations with the incoming scene before the next primary draw.
+    pub(in crate::client) fn switch_dimension(
+        &mut self,
+        from: u32,
+        to: u32,
+        from_generation: u64,
+        to_generation: u64,
+        pending: std::collections::VecDeque<super::super::world::MeshResult>,
+    ) -> std::collections::VecDeque<super::super::world::MeshResult> {
+        if from == to {
+            return pending;
+        }
+        // Another world's cubes stand where the sun's maps were drawn.
+        self.sun_dirty.fill(true);
+        self.sun_animated.clear();
+        let mut outgoing = RemoteTerrain { generation: from_generation, pending, ..Default::default() };
+        std::mem::swap(&mut outgoing.meshes, &mut self.table_only);
+        for group in outgoing.meshes.regions.values_mut() {
+            for (_, mesh) in group.iter_mut() {
+                self.table.remove(mesh.slots);
+                mesh.slots = [u32::MAX; 6];
+            }
+        }
+        let keys: Vec<_> = self.meshes.keys().copied().collect();
+        for key in keys {
+            if key.0 != 0 {
+                self.remove(key);
+                continue;
+            }
+            if let Some(mesh) = self.take_mesh(key) {
+                outgoing.meshes.insert(key.1, mesh);
+                if let Some(sorted) = self.sorted.remove(&key) {
+                    outgoing.sorted.insert(key.1, sorted);
+                }
+            }
+        }
+        if let Some(mut stale) = self.remote_meshes.insert(from, outgoing) {
+            for (_, mesh) in stale.meshes.drain() {
+                self.free_mesh(mesh);
+            }
+        }
+        self.solid.held.fill(None);
+        self.solid.tags.fill([0; 4]);
+        self.solid.tags_dirty = self.solid.on;
+        self.tint_atlas_stale = true;
+        // CPU and GPU LOD state travel together in the client's view handoff.
+        let Some(mut incoming) = self.remote_meshes.remove(&to) else { return Default::default() };
+        if incoming.generation != to_generation {
+            for (_, mesh) in incoming.meshes.drain() {
+                self.free_mesh(mesh);
+            }
+            return Default::default();
+        }
+        for (pos, mesh) in incoming.meshes.drain() {
+            self.insert_mesh((0, pos), mesh, incoming.sorted.remove(&pos));
+        }
+        incoming.pending
+    }
+
     pub(in crate::client) fn upload_remote_terrain(
         &mut self,
         gpu: &mut dyn Backend,

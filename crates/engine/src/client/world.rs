@@ -788,6 +788,12 @@ impl ClientWorld {
         !self.wire_dirty.is_empty()
     }
 
+    pub(super) fn redraw_wires(&mut self) {
+        if self.wire_seen {
+            self.wire_dirty.extend(self.cubes.keys().copied());
+        }
+    }
+
     /// Remote meshes use their vertices' biome colors, with no wire overlay or distant terrain.
     pub(super) fn finish_remote_updates(&mut self) {
         self.end_batch();

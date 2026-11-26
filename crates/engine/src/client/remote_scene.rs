@@ -20,7 +20,9 @@ pub struct RemoteScene {
     pub dim: ClientDim,
     /// The views its surfaces show. Of the dimension shown, `Surfaces::views`.
     pub(super) surfaces: FxHashMap<u64, weft_abi::SurfaceView>,
+    /// The power of its wire as the server said it, for when this scene becomes the world shown.
     /// Of the dimension shown, the wire renderer has it.
+    pub(super) wire_power: FxHashMap<crate::wire::Site, [u8; 6]>,
     pub center: IVec3,
     /// The server's ticks a second and when it last said the time: the scene's clock runs on
     /// from there. Of the dimension shown, `ClientDim::since_time` counts them.
@@ -51,6 +53,7 @@ impl RemoteScene {
             dim: ClientDim::open(dim, seed, generator),
             center: IVec3::ZERO,
             surfaces: Default::default(),
+            wire_power: Default::default(),
             rate: 1,
             clock_received: Instant::now(),
             generation: Self::next_generation(),
@@ -145,10 +148,20 @@ pub fn route(
         ToClient::Blocks { dim, frame: 0, changes, extras } if dim != primary => to_worker(scenes, dim, In::Blocks(changes, extras)),
         ToClient::Unload { dim, pos } if dim != primary => {
             to_worker(scenes, dim, In::Unload(pos));
+            if let Some(scene) = scenes.get_mut(&dim) {
+                scene.wire_power.retain(|site, _| site.cell >> 4 != pos);
+            }
         }
         ToClient::Edits { dim, all, specs } if dim != primary => {
             if let Some(scene) = scenes.get_mut(&dim) {
                 scene.dim.edit_areas(all, specs);
+            }
+        }
+        ToClient::Signals { dim, frame: 0, changes } if dim != primary => {
+            if let Some(scene) = scenes.get_mut(&dim) {
+                for (cell, face, level) in changes {
+                    scene.wire_power.entry(cell).or_insert([0; 6])[face as usize % 6] = level;
+                }
             }
         }
         packet => return Some(packet),

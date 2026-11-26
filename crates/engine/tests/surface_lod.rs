@@ -1,4 +1,4 @@
-//! A display draws the horizon and late saved edits for its own dimension.
+//! The horizon visible in a display must survive promotion to the primary scene.
 #[path = "support/headless_gpu.rs"]
 mod headless_gpu;
 #[path = "support/surface_fixture.rs"]
@@ -170,7 +170,7 @@ fn frame(
 }
 
 #[test]
-fn each_surface_draws_its_destinations_generated_and_saved_horizon() {
+fn first_primary_draw_reuses_the_distant_ground_visible_in_the_display() {
     let (cache, assets) = surface_fixture::load("surface-lod");
     let c = content();
     config::put(config::by_name("core:lod_distance").unwrap(), LOD_RADIUS as f64);
@@ -226,6 +226,7 @@ fn each_surface_draws_its_destinations_generated_and_saved_horizon() {
         });
         if dest != origin {
             server.send(ToClient::SurfaceScene { dim: dest, centers: vec![cube_of(exit.floor().as_ivec3())] });
+            server.send(ToClient::Clock { dim: dest, time: 1000, ticks: 200, weather: 0, rate: 20 });
         }
         let air = Arc::new(Cube::uniform(AIR, 15));
         for (dim, p) in [(origin, start), (dest, exit)] {
@@ -294,6 +295,79 @@ fn each_surface_draws_its_destinations_generated_and_saved_horizon() {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        assert!(!visible.is_empty() && !source.is_empty());
+        // Arrives before the transfer in the same network batch, while the worker still
+        // owns the old view. No replacement snapshot is sent after either crossing.
+        let marker = start.floor().as_ivec3() + IVec3::new(3, 0, 0);
+        server.send(ToClient::Cube { dim: origin, frame: 0, pos: cube_of(marker), cube: air.clone(), edit: true });
+        server.send(ToClient::Blocks { dim: origin, frame: 0, changes: vec![(marker, stone(origin))], extras: vec![] });
+        server.send(ToClient::Transferred {
+            serial: 1,
+            token: 17,
+            dim: dest,
+            pos: exit,
+            velocity: DVec3::ZERO,
+            yaw: 0.,
+            pitch: 0.,
+            frame: None,
+        });
+        let return_eye = start + DVec3::Y * f64::from(game.player.dims().size().eye);
+        if dest != origin {
+            // The reverse display can become visible well after the old aperture TTL.
+            for i in 0..64 {
+                let (_, shown) = frame(&mut game, &mut gpu, &tex, eye, stone(origin));
+                if i == 0 {
+                    assert!(!visible.is_disjoint(&shown), "first confirmed primary draw lost the destination roof");
+                }
+            }
+        }
+        let reverse = holder + 1;
+        server.send(ToClient::Spawn {
+            dim: dest,
+            list: vec![EntityView {
+                id: reverse,
+                kind,
+                has_space: false,
+                pos: exit,
+                yaw: 0.,
+                pitch: 0.,
+                born: 0,
+                body_yaw: 0.,
+                strode: 0.,
+                stride: 0.,
+                rotation: None,
+                hidden_mode: false,
+            }],
+        });
+        let back = SurfaceView { center: (exit + DVec3::new(0., 1.62, -2.)).to_array(), ..display };
+        let link = SceneInterest {
+            dimension: weft_abi::fnv(c.dims[origin as usize].name.as_bytes()),
+            target: return_eye.to_array(),
+            ..Default::default()
+        };
+        server.send(ToClient::SharedComponents {
+            dim: dest,
+            list: vec![
+                (reverse, c.components.id(SurfaceView::COMPONENT).unwrap(), bytes_of(&back)),
+                (reverse, c.components.id(SceneInterest::COMPONENT).unwrap(), bytes_of(&link)),
+            ],
+        });
+        let (back_view, arrived) = frame(&mut game, &mut gpu, &tex, return_eye, stone(origin));
+        assert!(!visible.is_disjoint(&arrived), "first primary draw lost the destination roof");
+        assert!(!source.is_disjoint(&back_view), "first reverse surface draw lost the source roof at {dest}");
+        server.send(ToClient::Transferred {
+            serial: 2,
+            token: 19,
+            dim: origin,
+            pos: start,
+            velocity: DVec3::ZERO,
+            yaw: 0.,
+            pitch: 0.,
+            frame: None,
+        });
+        let (_, returned) = frame(&mut game, &mut gpu, &tex, return_eye, stone(origin));
+        if dest != origin {
+            assert_eq!(game.here.world.block(marker), stone(origin), "lost the authoritative edit on return");
+        }
+        assert!(!source.is_disjoint(&returned), "return transfer lost the reverse surface's roof");
     }
 }

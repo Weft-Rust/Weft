@@ -8,3 +8,5 @@ parts of the distant terrain.
 The client prepares full-resolution chunks around a `SceneInterest` target out to the same
 distance as it does around the player. These chunks show trees, buildings and other block
 details, including in dimensions that render all terrain as blocks.
+
+See [Activating a streamed scene](scene-transition.md) for terrain reuse when the player crosses.
