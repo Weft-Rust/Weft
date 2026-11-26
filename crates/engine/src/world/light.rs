@@ -27,6 +27,7 @@ pub trait CubeMap {
 }
 
 use super::DIRS;
+use super::seam::{Next, Seams};
 pub const SKY_FULL: u8 = 15;
 
 /// The one rule light moves by: from a block at `v` into one taking `op` (its opacity, or the
@@ -47,6 +48,48 @@ pub fn passed(from: &Tight, to: &Tight, dir: usize, v: u8, c: usize) -> u8 {
         return 0;
     }
     step(v, op, c == SKY && dir == 2)
+}
+
+/// `passed` where the light leaves towards `dir` and arrives going `turned` (a seam).
+#[inline]
+pub fn passed_turned(from: &Tight, to: &Tight, dir: usize, turned: usize, down: bool, v: u8, c: usize) -> u8 {
+    if from.seals & (1 << dir) != 0 {
+        return 0;
+    }
+    arrived(to, turned, down, v, c)
+}
+
+/// What of light `v` that already left its block gets into `to`, arriving going `dir`.
+#[inline]
+pub fn arrived(to: &Tight, dir: usize, down: bool, v: u8, c: usize) -> u8 {
+    let op = if c == SKY { to.opacity } else { to.absorb[c - 1] };
+    if (op >= 15 && to.opacity >= 15) || to.seals & (1 << (dir ^ 1)) != 0 {
+        return 0;
+    }
+    step(v, op, c == SKY && down)
+}
+
+/// Light on its way to a cell this lighter cannot reach: one of another space, or of cubes
+/// lit apart. Whoever lights that cell takes it in with `Lighter::receive`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cross {
+    pub space: u32,
+    pub cell: IVec3,
+    /// Direction of arrival.
+    pub dir: u8,
+    pub channel: u8,
+    pub value: u8,
+    pub kind: CrossKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossKind {
+    /// Light of `value` left towards the cell (`down`: full sky going straight down).
+    Add { down: bool },
+    /// The light that gave `value` is gone.
+    Remove { down: bool },
+    /// The sender lost its light: give again what the cell has.
+    Pull,
 }
 
 /// The most light at `v` gives a neighbor (`step` into a clear block).
@@ -122,10 +165,14 @@ pub fn relight<M: CubeMap>(
     c: &crate::content::Content,
     sky: Sky,
     glow: &rustc_hash::FxHashMap<IVec3, [u8; 3]>,
+    seams: Option<(&Seams, u32)>,
+    out: &mut Vec<Cross>,
     pos: IVec3,
     old: Option<u32>,
 ) -> Vec<IVec3> {
-    let mut lighter = Lighter::new(map, c, !matches!(sky, Sky::Dark)).with_extra(glow);
+    let mut lighter = Lighter::new(map, c, !matches!(sky, Sky::Dark))
+        .with_extra(glow)
+        .with_seams(seams.map(|s| s.0), seams.map_or(0, |s| s.1));
     lighter.open_sky = matches!(sky, Sky::Open);
     match old {
         Some(old) => lighter.block_changed(pos, old),
@@ -137,6 +184,27 @@ pub fn relight<M: CubeMap>(
             }
         }
     }
+    out.append(&mut lighter.out);
+    lighter.changed.into_iter().collect()
+}
+
+/// Takes in light other spaces sent to cells of this one (`Lighter::receive`); what it sends
+/// on in turn goes to `out`.
+pub fn receive<M: CubeMap>(
+    map: &mut M,
+    c: &crate::content::Content,
+    sky: Sky,
+    glow: &rustc_hash::FxHashMap<IVec3, [u8; 3]>,
+    seams: Option<(&Seams, u32)>,
+    out: &mut Vec<Cross>,
+    inbox: &[Cross],
+) -> Vec<IVec3> {
+    let mut lighter = Lighter::new(map, c, !matches!(sky, Sky::Dark))
+        .with_extra(glow)
+        .with_seams(seams.map(|s| s.0), seams.map_or(0, |s| s.1));
+    lighter.open_sky = matches!(sky, Sky::Open);
+    lighter.receive(inbox);
+    out.append(&mut lighter.out);
     lighter.changed.into_iter().collect()
 }
 
@@ -165,6 +233,12 @@ pub struct Lighter<'a, M: CubeMap> {
     last_changed: IVec3,
     /// Light from what isn't a block of these cubes: moving bodies going through them.
     extra: Option<&'a rustc_hash::FxHashMap<IVec3, [u8; 3]>>,
+    seams: Option<&'a Seams>,
+    space: u32,
+    /// Last cube asked about seams.
+    seam_cube: Cell<(IVec3, bool)>,
+    /// Light for cells out of reach, for the caller to hand on.
+    pub out: Vec<Cross>,
 }
 
 #[inline]
@@ -185,12 +259,61 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
             cache: Cell::new((IVec3::MAX, std::ptr::null())),
             last_changed: IVec3::MAX,
             extra: None,
+            seams: None,
+            space: 0,
+            seam_cube: Cell::new((IVec3::MAX, false)),
+            out: Vec::new(),
         }
     }
 
     pub fn with_extra(mut self, extra: &'a rustc_hash::FxHashMap<IVec3, [u8; 3]>) -> Self {
         self.extra = Some(extra);
         self
+    }
+
+    /// Light follows the seams of this `space`.
+    pub fn with_seams(mut self, seams: Option<&'a Seams>, space: u32) -> Self {
+        self.seams = seams.filter(|s| !s.is_empty());
+        self.space = space;
+        self
+    }
+
+    /// The seams, where a step from `p` may turn.
+    #[inline]
+    fn seams_at(&self, p: IVec3) -> Option<&'a Seams> {
+        let seams = self.seams?;
+        let cube = p >> 4;
+        let (last, near) = self.seam_cube.get();
+        let near = if last == cube {
+            near
+        } else {
+            let near = seams.near(cube);
+            self.seam_cube.set((cube, near));
+            near
+        };
+        near.then_some(seams)
+    }
+
+    /// A step from `p` towards `d`, where it is not straight.
+    #[inline]
+    fn turn(&self, p: IVec3, d: usize) -> Next {
+        match self.seams_at(p) {
+            Some(seams) => match seams.next(self.space, p, d) {
+                // A cell of this space that this lighter does not hold is as far as another's.
+                Next::Here(n, e) if (n != p + DIRS[d]) && self.lookup(n >> 4).is_none() => Next::There(self.space, n, e),
+                next => next,
+            },
+            None => Next::Here(p + DIRS[d], d),
+        }
+    }
+
+    fn send(&mut self, space: u32, cell: IVec3, dir: usize, c: usize, value: u8, kind: CrossKind) {
+        // Sky of another space is not this one's sky.
+        if c == SKY && space != self.space {
+            return;
+        }
+        self.out
+            .push(Cross { space, cell, dir: dir as u8, channel: c as u8, value, kind });
     }
 
     #[inline]
@@ -274,6 +397,27 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
                 continue;
             }
             let from = self.read(p).map_or(self.c.tight[0], |(s, _)| s);
+            if self.seams_at(p).is_some() {
+                for d in 0..6 {
+                    match self.turn(p, d) {
+                        Next::Here(n, e) => {
+                            let Some((state, light)) = self.read(n) else { continue };
+                            // Full sky keeps its strength only straight down, not through a seam:
+                            // what comes through one stays within a cube of it.
+                            let nv = passed_turned(&from, &state, d, e, d == 2 && n == p + DIRS[2], v, c);
+                            if nv > ch(light, c) && self.put(n, c, nv) {
+                                self.add.push_back((n, nv));
+                                steps += 1;
+                            }
+                        }
+                        Next::There(space, n, e) if from.seals & (1 << d) == 0 => {
+                            self.send(space, n, e, c, v, CrossKind::Add { down: false })
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             for (d, dir) in DIRS.iter().enumerate() {
                 let n = p + *dir;
                 let Some((state, light)) = self.read(n) else { continue };
@@ -289,13 +433,19 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
 
     fn unpropagate(&mut self, c: usize) {
         while let Some((p, v)) = self.remove.pop_front() {
-            for (d, dir) in DIRS.iter().enumerate() {
-                let n = p + *dir;
+            for d in 0..6 {
+                let (n, down) = match self.turn(p, d) {
+                    Next::Here(n, _) => (n, d == 2 && n == p + DIRS[2]),
+                    Next::There(space, n, e) => {
+                        self.send(space, n, e, c, v, CrossKind::Remove { down: false });
+                        continue;
+                    }
+                };
                 let Some(nl) = self.get(n, c) else { continue };
                 if nl == 0 {
                     continue;
                 }
-                let derived = nl <= reach(v, c == SKY && d == 2);
+                let derived = nl <= reach(v, c == SKY && down);
                 if derived {
                     let (state, _) = self.read(n).unwrap();
                     let e = self.emit(n, state, c);
@@ -563,15 +713,86 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
                 self.put(p, c, e);
                 self.add.push_back((p, e));
             }
-            for dir in DIRS {
-                if let Some(v) = self.get(p + dir, c) {
-                    if v > 0 {
-                        self.add.push_back((p + dir, v));
+            for d in 0..6 {
+                match self.turn(p, d) {
+                    Next::Here(n, _) => {
+                        if let Some(v) = self.get(n, c)
+                            && v > 0
+                        {
+                            self.add.push_back((n, v));
+                        }
                     }
+                    Next::There(space, n, e) => self.send(space, n, e, c, 0, CrossKind::Pull),
                 }
             }
             self.propagate(c);
         }
+    }
+
+    /// Takes in what other lighters sent to cells of this one (`out`).
+    pub fn receive(&mut self, inbox: &[Cross]) {
+        for &c in self.channels() {
+            let of = |kind: fn(&CrossKind) -> bool| {
+                inbox
+                    .iter()
+                    .filter(move |m| m.channel as usize == c && kind(&m.kind))
+            };
+            for m in of(|k| matches!(k, CrossKind::Remove { .. })) {
+                let CrossKind::Remove { down } = m.kind else { continue };
+                let Some(nl) = self.get(m.cell, c).filter(|&v| v > 0) else { continue };
+                if nl <= reach(m.value, c == SKY && down) {
+                    let Some((state, _)) = self.read(m.cell) else { continue };
+                    let e = self.emit(m.cell, state, c);
+                    self.put(m.cell, c, e);
+                    self.remove.push_back((m.cell, nl));
+                    if e > 0 {
+                        self.add.push_back((m.cell, e));
+                    }
+                } else {
+                    self.add.push_back((m.cell, nl));
+                }
+            }
+            self.unpropagate(c);
+            for m in of(|k| matches!(k, CrossKind::Pull)) {
+                if let Some(v) = self.get(m.cell, c).filter(|&v| v > 0) {
+                    self.add.push_back((m.cell, v));
+                }
+            }
+            for m in of(|k| matches!(k, CrossKind::Add { .. })) {
+                let CrossKind::Add { down } = m.kind else { continue };
+                let Some((state, light)) = self.read(m.cell) else { continue };
+                let nv = arrived(&state, m.dir as usize, down, m.value, c);
+                if nv > ch(light, c) && self.put(m.cell, c, nv) {
+                    self.add.push_back((m.cell, nv));
+                }
+            }
+            self.propagate(c);
+        }
+    }
+
+    /// Sets right the light around seam cells after they changed, or after light was laid
+    /// across them without regard (a cube lit whole).
+    pub fn mend(&mut self, cells: impl IntoIterator<Item = (IVec3, u8)>) {
+        for (cell, back) in cells {
+            let behind = DIRS[back as usize];
+            for p in [cell, cell + behind, cell - behind] {
+                let Some((state, _)) = self.read(p) else { continue };
+                for &c in self.channels() {
+                    self.relight_at(p, state, c);
+                }
+            }
+        }
+    }
+
+    /// `mend` for the seams touching cube `cp`.
+    pub fn mend_cube(&mut self, cp: IVec3) {
+        let Some(seams) = self.seams else { return };
+        let cells: Vec<_> = seams
+            .around(cp)
+            .iter()
+            .filter_map(|&p| Some((p, seams.get(p)?.back)))
+            .collect();
+        self.mend(cells);
     }
 }
 

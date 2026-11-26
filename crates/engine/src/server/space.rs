@@ -406,7 +406,7 @@ impl Space {
     pub(super) fn relight_at(&mut self, c: &Content, sky_light: bool, pos: IVec3, old: Option<u32>) {
         let sky = Sky::local(self.finite, sky_light);
         self.light_dirty
-            .extend(light::relight(&mut Cubes(&mut self.cubes), c, sky, &self.body_light, pos, old));
+            .extend(light::relight(&mut Cubes(&mut self.cubes), c, sky, &self.body_light, None, &mut Vec::new(), pos, old));
     }
 
     pub(super) fn queue_cell(&mut self, pos: IVec3) {

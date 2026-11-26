@@ -905,7 +905,7 @@ impl ClientWorld {
         use crate::world::light::{self, Sky};
         let c = content();
         let sky = Sky::local(self.bounded, c.dims[self.dim as usize].sky_light);
-        let changed = light::relight(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, pos, old);
+        let changed = light::relight(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, None, &mut Vec::new(), pos, old);
         self.relit(changed);
     }
 

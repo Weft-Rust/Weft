@@ -1,0 +1,245 @@
+//! Light through the cells an opening cuts (`world::seam`), on plain cube maps.
+use glam::{DQuat, DVec3, IVec3};
+use rustc_hash::FxHashMap;
+use std::path::Path;
+use weft_abi::SurfaceView;
+use weft_engine::content::content;
+use weft_engine::world::light::{Cross, CubeMap, Lighter};
+use weft_engine::world::seam::{Link, Next, Seams, guest_sky};
+use weft_engine::world::{Cube, cube_of, local_index};
+
+#[derive(Default)]
+struct Map(FxHashMap<IVec3, Cube>);
+
+impl CubeMap for Map {
+    fn cube(&self, c: IVec3) -> Option<&Cube> {
+        self.0.get(&c)
+    }
+    fn cube_mut(&mut self, c: IVec3) -> Option<&mut Cube> {
+        self.0.get_mut(&c)
+    }
+}
+
+impl Map {
+    fn light(&self, p: IVec3) -> u8 {
+        (self.0[&cube_of(p)].light(local_index(p)) >> 8) as u8
+    }
+}
+
+/// The base mod's content, once for the tests of this file: they all want the same.
+fn load() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(load_base);
+}
+
+fn load_base() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mods = root.join("../../mods");
+    let cache = std::env::temp_dir().join(format!("weft-seam-light-{}", std::process::id()));
+    let disabled = std::fs::read_dir(&mods)
+        .unwrap()
+        .map(|p| p.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|s| s != "base")
+        .collect::<Vec<_>>();
+    std::mem::forget(weft_engine::modloader::load(&[mods], &cache, &cache.join("disabled"), &disabled, &root.join("assets")).unwrap());
+}
+
+/// A stone wall across x = 8 of the cube at `cube`, open at one cell.
+fn walled(cube: IVec3) -> (Cube, IVec3) {
+    let stone = content().parse_state("base:stone").unwrap();
+    let mut c = Cube::uniform(0, 0);
+    let hole = IVec3::splat(8);
+    for y in 0..16 {
+        for z in 0..16 {
+            let p = IVec3::new(8, y, z);
+            if p != hole {
+                c.set(local_index(p), stone);
+            }
+        }
+    }
+    (c, cube * 16 + hole)
+}
+
+fn view(cell: IVec3) -> SurfaceView {
+    SurfaceView { center: (cell.as_dvec3() + DVec3::splat(0.5)).to_array(), half_right: [0., 0., 0.5], half_up: [0., 0.5, 0.] }
+}
+
+type Glow = FxHashMap<IVec3, [u8; 3]>;
+
+/// Lights or puts out a lamp and carries light between the spaces until it settles.
+fn lamp(maps: &mut [Map], seams: &FxHashMap<u32, Seams>, glows: &mut [Glow], space: usize, at: IVec3, on: bool) {
+    if on {
+        glows[space].insert(at, [15, 0, 0]);
+    } else {
+        glows[space].remove(&at);
+    }
+    let c = content();
+    let mut mail: Vec<Cross> = {
+        let mut lighter = Lighter::new(&mut maps[space], c, false)
+            .with_extra(&glows[space])
+            .with_seams(seams.get(&(space as u32)), space as u32);
+        lighter.source_changed(at);
+        lighter.out
+    };
+    let mut rounds = 0;
+    while !mail.is_empty() {
+        rounds += 1;
+        assert!(rounds < 64, "light keeps crossing");
+        let mut next = Vec::new();
+        for space in 0..maps.len() {
+            let inbox: Vec<_> = mail
+                .iter()
+                .copied()
+                .filter(|m| m.space as usize == space && maps[space].0.contains_key(&cube_of(m.cell)))
+                .collect();
+            if inbox.is_empty() {
+                continue;
+            }
+            let mut lighter = Lighter::new(&mut maps[space], c, false)
+                .with_extra(&glows[space])
+                .with_seams(seams.get(&(space as u32)), space as u32);
+            lighter.receive(&inbox);
+            next.append(&mut lighter.out);
+        }
+        mail = next;
+    }
+}
+
+fn rooms(spaces: usize) {
+    load();
+    let far = IVec3::X * usize::from(spaces == 1) as i32;
+    let ((a, hole_a), (b, hole_b)) = (walled(IVec3::ZERO), walled(far));
+    let mut maps: Vec<Map> = (0..spaces).map(|_| Map::default()).collect();
+    maps[0].0.insert(IVec3::ZERO, a);
+    maps[spaces - 1].0.insert(far, b);
+    let other = spaces as u32 - 1;
+    let seams = Seams::build([
+        Link { space: 0, view: view(hole_a), to: other, target: hole_b.as_dvec3() + DVec3::splat(0.5), rotation: DQuat::IDENTITY },
+        Link { space: other, view: view(hole_b), to: 0, target: hole_a.as_dvec3() + DVec3::splat(0.5), rotation: DQuat::IDENTITY },
+    ]);
+    let mut glows = vec![Glow::default(); spaces];
+    let (x, s) = (IVec3::X, spaces - 1);
+
+    // The first opening keeps the half towards +x: that room goes on on the -x side of the other.
+    lamp(&mut maps, &seams, &mut glows, 0, hole_a + x * 2, true);
+    assert_eq!(maps[0].light(hole_a), 13);
+    assert_eq!(maps[s].light(hole_b - x), 12, "out of the back comes out behind the pair");
+    assert_eq!(maps[s].light(hole_b - x * 2), 11);
+    assert_eq!(maps[0].light(hole_a - x), 0, "nothing straight through");
+    assert_eq!(maps[s].light(hole_b), 0, "the other half is another room");
+    assert_eq!(maps[s].light(hole_b + x), 0);
+
+    lamp(&mut maps, &seams, &mut glows, 0, hole_a - x * 3, true);
+    assert_eq!(maps[0].light(hole_a - x), 13);
+    assert_eq!(maps[s].light(hole_b), 12, "the back half is kept by the pair");
+    assert_eq!(maps[s].light(hole_b + x), 11);
+    assert_eq!(maps[0].light(hole_a), 13, "each half its own light");
+
+    lamp(&mut maps, &seams, &mut glows, 0, hole_a + x * 2, false);
+    assert_eq!(maps[0].light(hole_a), 0);
+    assert_eq!(maps[s].light(hole_b - x), 0, "light taken back through the seam");
+    assert_eq!(maps[s].light(hole_b), 12);
+    assert_eq!(maps[s].light(hole_b + x), 11);
+
+    // A lamp on the far side lights back through.
+    lamp(&mut maps, &seams, &mut glows, s, hole_b - x * 2, true);
+    assert_eq!(maps[0].light(hole_a), 13);
+    assert_eq!(maps[0].light(hole_a + x), 12);
+}
+
+#[test]
+fn seam_joins_rooms_in_one_space() {
+    rooms(1);
+}
+
+#[test]
+fn seam_joins_rooms_across_spaces() {
+    rooms(2);
+}
+
+#[test]
+fn mending_takes_back_light_laid_straight_through() {
+    load();
+    let ((a, hole_a), (b, hole_b)) = (walled(IVec3::ZERO), walled(IVec3::X));
+    let mut maps = vec![Map::default()];
+    maps[0].0.insert(IVec3::ZERO, a);
+    maps[0].0.insert(IVec3::X, b);
+    let x = IVec3::X;
+    let mut glows = vec![Glow::default()];
+    lamp(&mut maps, &FxHashMap::default(), &mut glows, 0, hole_a + x * 2, true);
+    assert_eq!(maps[0].light(hole_a - x), 12, "no seam yet");
+    let seams = Seams::build([Link {
+        space: 0,
+        view: view(hole_a),
+        to: 0,
+        target: hole_b.as_dvec3() + DVec3::splat(0.5),
+        rotation: DQuat::IDENTITY,
+    }]);
+    let own = &seams[&0];
+    let mut lighter = Lighter::new(&mut maps[0], content(), false)
+        .with_extra(&glows[0])
+        .with_seams(Some(own), 0);
+    lighter.mend(own.cells().map(|(p, s)| (p, s.back)));
+    assert!(lighter.out.is_empty());
+    assert_eq!(maps[0].light(hole_a - x), 0);
+    assert_eq!(maps[0].light(hole_a), 13);
+    assert_eq!(maps[0].light(hole_b - x), 12);
+}
+
+#[test]
+fn both_ends_agree_when_turned() {
+    let turn = DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2);
+    let (a, b) = (IVec3::new(8, 8, 8), IVec3::new(40, 8, 8));
+    let (pa, pb) = (a.as_dvec3() + DVec3::splat(0.5), b.as_dvec3() + DVec3::splat(0.5));
+    let there = Link { space: 0, view: view(a), to: 1, target: pb, rotation: turn };
+    let turned = SurfaceView { center: pb.to_array(), half_right: (turn * DVec3::Z * 0.5).to_array(), half_up: [0., 0.5, 0.] };
+    let back = Link { space: 1, view: turned, to: 0, target: pa, rotation: turn.inverse() };
+    let one = Seams::build([there]);
+    assert_eq!(one, Seams::build([back]));
+    assert_eq!(one, Seams::build([back, there]));
+    let (sa, sb) = (*one[&0].get(a).unwrap(), *one[&1].get(b).unwrap());
+    assert_eq!(sa.back, 0, "the first end keeps its positive half");
+    assert_eq!(sb.back, sa.peer.turn[0]);
+    // Out of the back of one and in again by the same way.
+    let Next::There(1, cell, dir) = one[&0].next(0, a, 0) else { panic!() };
+    assert_eq!(one[&1].next(1, cell, dir ^ 1), Next::There(0, a, 1));
+    // A slanted opening makes no seam.
+    let slanted = SurfaceView { half_right: [0.5, 0., 0.5], ..view(a) };
+    assert!(Seams::build([Link { view: slanted, ..there }]).is_empty());
+}
+
+#[test]
+fn sky_of_another_space_comes_through_as_a_guest() {
+    load();
+    let ((mut day, hole_a), (night, hole_b)) = (walled(IVec3::ZERO), walled(IVec3::ZERO));
+    // Open sky on the +x side of the first space's wall; the second space has none.
+    for i in 0..4096 {
+        let p = weft_engine::world::cube::offset(i);
+        if p.x > 8 {
+            day.set_light(i, 15);
+        }
+    }
+    day.set_light(local_index(hole_a), 14);
+    let maps = [Map(FxHashMap::from_iter([(IVec3::ZERO, day)])), Map(FxHashMap::from_iter([(IVec3::ZERO, night)]))];
+    let seams = Seams::build([Link {
+        space: 0,
+        view: view(hole_a),
+        to: 1,
+        target: hole_b.as_dvec3() + DVec3::splat(0.5),
+        rotation: DQuat::IDENTITY,
+    }]);
+    let c = content();
+    let read = |space: u32, p: IVec3| {
+        let cube = maps[space as usize].0.get(&cube_of(p))?;
+        Some((cube.light_material(c, local_index(p)), cube.light(local_index(p))))
+    };
+    let x = IVec3::X;
+    // The first space keeps its +x half: that room goes on on the -x side of the second.
+    let guest = guest_sky(&seams[&1], 1, &read);
+    assert_eq!(guest.get(&(hole_b - x)), Some(&(13, 0)), "day behind the second space's opening");
+    assert_eq!(guest.get(&(hole_b - x * 2)), Some(&(12, 0)));
+    assert_eq!(guest.get(&hole_b), None, "the other half faces the first space's dark side");
+    assert_eq!(guest.get(&(hole_b + x)), None);
+    // Nothing of the dark space shows in the lit one.
+    assert!(guest_sky(&seams[&0], 0, &read).is_empty());
+}
