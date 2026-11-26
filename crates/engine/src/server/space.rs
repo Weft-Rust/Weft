@@ -45,6 +45,14 @@ pub struct Space {
     /// Cubes whose light changed this tick, sent whole.
     pub resend: Vec<(IVec3, Arc<Cube>)>,
     pub(super) light_dirty: FxHashSet<IVec3>,
+    /// Where openings join this space to others, and which space it is (Server::carry_light).
+    pub(super) seams: Option<(Arc<crate::world::seam::Seams>, u32)>,
+    /// Sky of other dimensions come through openings (`seam::guest_sky`): its level in each cell
+    /// and whose it is, and every dimension's daylight now, to weigh it by.
+    pub(super) guest: Option<Arc<FxHashMap<IVec3, (u8, u32)>>>,
+    pub(super) guest_day: Arc<[f32]>,
+    /// Light on its way to cells of other regions and dimensions.
+    pub(super) light_out: Vec<light::Cross>,
     /// Cubes changed since the last save. Untouched cubes are never written (regenerating is cheaper).
     pub modified: FxHashSet<IVec3>,
     /// Cubes with block changes since players' sight was last brought up to date (lines of
@@ -405,8 +413,17 @@ impl Space {
 
     pub(super) fn relight_at(&mut self, c: &Content, sky_light: bool, pos: IVec3, old: Option<u32>) {
         let sky = Sky::local(self.finite, sky_light);
-        self.light_dirty
-            .extend(light::relight(&mut Cubes(&mut self.cubes), c, sky, &self.body_light, None, &mut Vec::new(), pos, old));
+        let seams = self.seams.as_ref().map(|(s, id)| (&**s, *id));
+        self.light_dirty.extend(light::relight(
+            &mut Cubes(&mut self.cubes),
+            c,
+            sky,
+            &self.body_light,
+            seams,
+            &mut self.light_out,
+            pos,
+            old,
+        ));
     }
 
     pub(super) fn queue_cell(&mut self, pos: IVec3) {

@@ -1662,7 +1662,7 @@ impl Dim {
         if !lights.is_empty() {
             self.space.body_lights.insert(id, lights);
         }
-        let Space { cubes, body_light, body_lights, body_light_changes, light_dirty, .. } = &mut *self.space;
+        let Space { cubes, body_light, body_lights, body_light_changes, light_dirty, seams, light_out, .. } = &mut *self.space;
         let mut changed = Vec::new();
         for &cell in &touched {
             let all = body_lights
@@ -1682,10 +1682,13 @@ impl Dim {
         }
         let def = &c.dims[self.id as usize];
         let mut map = super::dim::Cubes(cubes);
-        let mut lighter = crate::world::light::Lighter::new(&mut map, c, def.sky_light).with_extra(body_light);
+        let mut lighter = crate::world::light::Lighter::new(&mut map, c, def.sky_light)
+            .with_extra(body_light)
+            .with_seams(seams.as_ref().map(|s| &*s.0), self.id);
         for cell in changed {
             lighter.source_changed(cell);
         }
+        light_out.append(&mut lighter.out);
         let changed = std::mem::take(&mut lighter.changed);
         light_dirty.extend(changed);
     }

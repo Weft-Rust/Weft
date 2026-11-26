@@ -857,13 +857,17 @@ impl Dim {
         for p in lives {
             self.consider(0, c, p, since);
         }
-        let mut map = Cubes(&mut self.space.cubes);
-        let mut lighter = Lighter::new(&mut map, c, def.sky_light);
+        let Space { cubes, seams, light_out, .. } = &mut *self.space;
+        let mut map = Cubes(cubes);
+        let mut lighter = Lighter::new(&mut map, c, def.sky_light).with_seams(seams.as_ref().map(|s| &*s.0), self.id);
         if prelit {
             lighter.light_prelit(pos);
         } else {
             lighter.light_new(pos, open_above);
         }
+        // The cube was lit whole, as if no opening cut its cells.
+        lighter.mend_cube(pos);
+        light_out.append(&mut lighter.out);
         let changed = std::mem::take(&mut lighter.changed);
         changed.into_iter().filter(|&p| p != pos).for_each(|p| {
             self.space.light_dirty.insert(p);
@@ -966,10 +970,24 @@ impl Dim {
     }
 
     pub fn light(&self, space_id: u64, p: IVec3) -> u32 {
-        self.space(space_id)
+        let space = self.space(space_id);
+        let light = space
             .cubes
             .get(&cube_of(p))
-            .map_or(0, |cube| cube.light(local_index(p)))
+            .map_or(0, |cube| cube.light(local_index(p)));
+        // Another dimension's sky is not this one's: what asks sees it as light of its own
+        // strength now, whatever the hour here.
+        match space.guest.as_ref().and_then(|g| g.get(&p)) {
+            Some(&(level, from)) => {
+                let day = space.guest_day.get(from as usize).copied().unwrap_or(0.);
+                let lit = (f32::from(level) * day) as u32;
+                (0..3).fold(light, |l, ch| {
+                    let shift = 8 + ch * 8;
+                    if (l >> shift) & 0xFF < lit { l & !(0xFF << shift) | lit << shift } else { l }
+                })
+            }
+            None => light,
+        }
     }
 
     /// 0..1 strength of the sun.

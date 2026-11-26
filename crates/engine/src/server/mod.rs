@@ -16,6 +16,7 @@ pub mod forced;
 mod gaze;
 mod guard;
 pub mod holder;
+mod light_links;
 mod lightning;
 mod liquid;
 mod load;
@@ -297,6 +298,8 @@ pub struct Server {
     /// Names last sent to clients as the online list.
     online: Vec<crate::net::PlayerListEntry>,
     player_list_text: std::collections::HashMap<String, String>,
+    /// Openings that carry light, as last seen (carry_light).
+    light_links: Vec<crate::world::seam::Link>,
     /// Generated and inserted totals at the last `load` report.
     load_seen: (u64, u64),
     /// World rule values by rule id.
@@ -542,6 +545,7 @@ impl Server {
                 })
                 .unwrap_or_default(),
             cfg,
+            light_links: Vec::new(),
             tick_rate: TPS,
             frozen: false,
             steps: 0,
@@ -767,6 +771,7 @@ impl Server {
         }
         self.finish_joins(c);
         self.request_generation(c);
+        self.carry_light(c);
         lap(3, &self.shared);
         self.sync_players(c);
         lap(4, &self.shared);
