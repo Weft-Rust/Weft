@@ -20,6 +20,7 @@ mod sun_shadow;
 pub mod terrain;
 pub mod terrain_gpu;
 pub mod textures;
+pub mod view_state;
 mod visual_clock;
 pub(crate) mod wake;
 pub mod weather;
@@ -44,6 +45,7 @@ use crate::world::{GameMode, Pose};
 pub use client_dim::ClientDim;
 use entity_render::EntityRenderer;
 use textures::GameTextures;
+pub use view_state::ViewState;
 use world::ClientWorld;
 use world_render::{Camera, WorldRenderer};
 
@@ -611,6 +613,8 @@ pub struct Client {
     pub(crate) local_music: crate::audio::LocalMusic,
     pub render: WorldRenderer,
     pub entity_render: EntityRenderer,
+    /// What the entity, sky and weather renderers keep for the main camera: they draw with it.
+    pub view: ViewState,
     pub player: LocalPlayer,
     pub joined: bool,
     /// The world is available before the player can act. Kept through the welcome
@@ -975,6 +979,7 @@ impl Client {
             local_music: crate::audio::LocalMusic::default(),
             render,
             entity_render,
+            view: ViewState::default(),
             player: LocalPlayer {
                 pos: DVec3::new(0.0, 80.0, 0.0),
                 vel: DVec3::ZERO,
@@ -2233,7 +2238,7 @@ impl Client {
             .map(|e| *e.0)
             .collect();
         let now = self.anim_tick();
-        let models = &self.entity_render.models;
+        let (models, posed) = (&self.entity_render.models, &self.view.actors.models);
         let dir = |yaw: f32, pitch: f32| {
             let ((sy, cy), (sp, cp)) = ((yaw as f64).sin_cos(), (pitch as f64).sin_cos());
             DVec3::new(-sy * cp, sp, -cy * cp)
@@ -2256,15 +2261,15 @@ impl Client {
             };
             if let Some((last_pos, last_body)) = st.last {
                 // Once: the bone its line goes into first, else the one the whole body goes with.
-                if !st.looked && now >= st.seen_at && models.posed(st.host) {
+                if !st.looked && now >= st.seen_at && posed.posed(st.host) {
                     let (p, d) = (last_pos + turn_y(st.at, last_body), dir(last_body + st.yaw, st.pitch));
-                    st.bone = match models.ray_bones(st.host, p - d, d, 2.0) {
+                    st.bone = match models.ray_bones(posed, st.host, p - d, d, 2.0) {
                         // Its tip a little way in: it is drawn about its middle, the tip 0.225 ahead.
-                        Some((kind, part, t)) => models
+                        Some((kind, part, t)) => posed
                             .to_bone(st.host, kind, part, p - d + d * (t - 0.125), d)
                             .map(|b| (kind, part, b.0, b.1)),
-                        None => models.main_bone(st.host).and_then(|(kind, part)| {
-                            models
+                        None => models.main_bone(posed, st.host).and_then(|(kind, part)| {
+                            posed
                                 .to_bone(st.host, kind, part, p, d)
                                 .map(|b| (kind, part, b.0, b.1))
                         }),
@@ -2273,7 +2278,7 @@ impl Client {
                 }
                 if let Some((wp, wd)) = st
                     .bone
-                    .and_then(|(kind, part, p, d)| models.from_bone(st.host, kind, part, p, d))
+                    .and_then(|(kind, part, p, d)| posed.from_bone(st.host, kind, part, p, d))
                 {
                     st.placed = Some((turn_y(wp - last_pos, -last_body), turn_y(wd, -last_body)));
                 }
@@ -3216,7 +3221,7 @@ impl Client {
         let fallen = self
             .dead_for
             .map_or(0.0, |t| 40.0 - 8000.0 / ((t * crate::world::TPS as f32).min(20.0) + 200.0));
-        let (kick, roll, pitch) = self.entity_render.camera_kick;
+        let (kick, roll, pitch) = self.view.actors.camera_kick;
         cam.bob = (
             Vec3::new(f.sin() * g * 0.5, -(f.cos() * g).abs(), 0.0) + kick,
             (f.sin() * g * 3.0 - jolt + fallen).to_radians() + roll,
@@ -3281,6 +3286,7 @@ impl Client {
         }
         self.render.destroy(gpu);
         self.entity_render.destroy(gpu);
+        self.view.destroy(gpu);
         self.particles.destroy(gpu);
         self.wires.destroy(gpu);
         self.weather_render.destroy(gpu);
@@ -3413,6 +3419,8 @@ impl Client {
         animate_lod: bool,
     ) -> bool {
         self.entity_render.local = self.player_id;
+        self.entity_render
+            .advance_blocks(&mut self.here.showing_blocks);
         for (entity, skin) in std::mem::take(&mut self.entity_render.skin_pending) {
             self.entity_render.set_skin(gpu, entity, &skin);
         }
@@ -3597,7 +3605,9 @@ impl Client {
                     .occlusion
                     .capture_buffer(gpu, [frame.width, frame.height])
             });
+        let eye_y = self.camera().pos.y;
         let (cloud, atmosphere) = self.sky.draw(
+            &mut self.view.sky,
             gpu,
             &mut late,
             frame,
@@ -3609,7 +3619,7 @@ impl Client {
             weather,
             self.render.occlusion.has_pyramid(),
             scene.cloud_lod[1].min(environment.cloud_fog_end),
-            self.camera().pos.y,
+            eye_y,
             &self.environment.values,
             &self.here.lightning,
             &self.environment.sky,
@@ -3627,7 +3637,7 @@ impl Client {
             .draw_translucent(&mut late, &cam, atmosphere.as_ref());
         let tick = self.anim_tick();
         self.wake_render
-            .draw(gpu, &mut late, frame.slot, &cam, scene_buf, tick);
+            .draw(&mut self.view.wake, gpu, &mut late, frame.slot, &cam, scene_buf, tick);
         let alive = self.joined && !self.dead && !self.mode.has(crate::tag_bits::game_mode::NO_INTERACT);
         let hand = (alive && self.camera_has(crate::tag_bits::camera::HAND) && !self.hide_gui).then(|| entity_render::Hand {
             lowered: 1.0 - self.hand_height,
@@ -3657,14 +3667,16 @@ impl Client {
             .target
             .filter(|_| !self.hide_gui)
             .map(|h| (h, self.frame_place(h.frame)));
+        let now = self.ticks();
         self.entity_render.draw(
+            &mut self.view.actors,
             gpu,
             list,
             frame,
             &cam,
-            self.ticks(),
+            now,
             &self.here.entities,
-            &mut self.here.showing_blocks,
+            &self.here.showing_blocks,
             body_tick,
             me,
             hand,
@@ -3693,9 +3705,20 @@ impl Client {
                 .record(gpu, early, &mut self.sun_draws, view, 0, near_reuse);
         }
         self.particles.draw(list, &mut late, scene_buf);
-        self.weather_render
-            .draw(gpu, &mut late, frame, &cam, scene_buf, &self.here.world, weather, weather_ticks, self.frame_dt);
-        self.sky.draw_overlay(&mut hand_late, scene_buf);
+        self.weather_render.draw(
+            &mut self.view.weather,
+            gpu,
+            &mut late,
+            frame,
+            &cam,
+            scene_buf,
+            &self.here.world,
+            weather,
+            weather_ticks,
+            self.frame_dt,
+        );
+        self.sky
+            .draw_overlay(&self.view.sky, &mut hand_late, scene_buf);
         after.append(&mut late);
         after.append(&mut hand_late);
         (self.late, self.hand_late) = (late, hand_late);
@@ -3704,7 +3727,7 @@ impl Client {
     }
 
     pub(crate) fn sample_atmosphere(&mut self, list: &mut CommandList) {
-        self.sky.sample_atmosphere(list);
+        self.view.sky.sample_atmosphere(list);
     }
 
     pub fn fog_color(&self) -> [f32; 4] {

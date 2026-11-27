@@ -37,16 +37,77 @@ pub struct Weather {
     pipe: Option<PipelineId>,
     /// Each precipitation's texture and its index.
     pictures: Vec<Option<(TextureId, u32)>>,
+    /// This draw's strips, kept for its room.
+    gpu: Vec<GpuWeather>,
+}
+
+/// What `Weather` keeps for one camera between its frames: the columns looked up around it, and
+/// the buffers a frame's draw reads once the frame is recorded. What is the same whatever the
+/// camera (the pipeline, the pictures) is `Weather`'s.
+#[derive(Default)]
+pub struct WeatherView {
     columns: Vec<Column>,
     /// The camera's column and how long ago they were looked up.
     built: Option<(IVec3, f32)>,
     instances: Vec<(BufferId, u32)>,
-    gpu: Vec<GpuWeather>,
+}
+
+impl WeatherView {
+    pub fn destroy(&mut self, gpu: &mut dyn Backend) {
+        for (b, _) in self.instances.drain(..) {
+            gpu.destroy_buffer(b);
+        }
+    }
+
+    /// The columns open to the sky around `eye`, each from what stops it to the top of its strip.
+    fn look_up(&mut self, eye: IVec3, world: &ClientWorld) {
+        let c = content();
+        self.columns.clear();
+        for dz in -RADIUS..=RADIUS {
+            for dx in -RADIUS..=RADIUS {
+                // Not right in front of the eyes, where a drop would be as wide as a block.
+                if !(9..=RADIUS * RADIUS).contains(&(dx * dx + dz * dz)) {
+                    continue;
+                }
+                let (x, z) = (eye.x + dx, eye.z + dz);
+                let top = eye.y + REACH;
+                // A roof over it, or nothing loaded there.
+                if world
+                    .light_loaded(IVec3::new(x, top, z))
+                    .is_none_or(|l| weft_abi::light::sky(l) < 15)
+                {
+                    continue;
+                }
+                let floor = (eye.y - REACH..top).rev().find(|&y| {
+                    let s = world
+                        .block_or_air(IVec3::new(x, y, z))
+                        .unwrap_or(crate::content::AIR);
+                    c.states[s as usize].flags & (weft_abi::block_flags::SOLID | weft_abi::block_flags::LIQUID) != 0
+                });
+                let bottom = floor.map_or(eye.y - REACH, |y| y + 1);
+                if bottom >= top {
+                    continue;
+                }
+                let cell = IVec3::new(x, bottom, z);
+                let biome = world
+                    .cube(cell >> 4i32)
+                    .map_or(0, |cube| cube.biome((x & 15) as usize, (z & 15) as usize));
+                let kind = c
+                    .biome_precipitation
+                    .get(biome as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let seed = (x.wrapping_mul(3121) ^ z.wrapping_mul(45238971)) as u32;
+                self.columns
+                    .push(Column { x, z, bottom, top, kind, light: world.light(cell), seed: seed.wrapping_mul(0x9E37_79B1) >> 8 });
+            }
+        }
+    }
 }
 
 impl Weather {
     pub fn new(gpu: &mut dyn Backend, assets: &Assets) -> Weather {
-        let mut w = Weather { pipe: None, pictures: Vec::new(), columns: Vec::new(), built: None, instances: Vec::new(), gpu: Vec::new() };
+        let mut w = Weather { pipe: None, pictures: Vec::new(), gpu: Vec::new() };
         w.reload(gpu, assets);
         w
     }
@@ -115,60 +176,13 @@ impl Weather {
             gpu.destroy_pipeline(p);
         }
         self.drop_pictures(gpu);
-        for (b, _) in self.instances.drain(..) {
-            gpu.destroy_buffer(b);
-        }
-    }
-
-    /// The columns open to the sky around `eye`, each from what stops it to the top of its strip.
-    fn look_up(&mut self, eye: IVec3, world: &ClientWorld) {
-        let c = content();
-        self.columns.clear();
-        for dz in -RADIUS..=RADIUS {
-            for dx in -RADIUS..=RADIUS {
-                // Not right in front of the eyes, where a drop would be as wide as a block.
-                if !(9..=RADIUS * RADIUS).contains(&(dx * dx + dz * dz)) {
-                    continue;
-                }
-                let (x, z) = (eye.x + dx, eye.z + dz);
-                let top = eye.y + REACH;
-                // A roof over it, or nothing loaded there.
-                if world
-                    .light_loaded(IVec3::new(x, top, z))
-                    .is_none_or(|l| weft_abi::light::sky(l) < 15)
-                {
-                    continue;
-                }
-                let floor = (eye.y - REACH..top).rev().find(|&y| {
-                    let s = world
-                        .block_or_air(IVec3::new(x, y, z))
-                        .unwrap_or(crate::content::AIR);
-                    c.states[s as usize].flags & (weft_abi::block_flags::SOLID | weft_abi::block_flags::LIQUID) != 0
-                });
-                let bottom = floor.map_or(eye.y - REACH, |y| y + 1);
-                if bottom >= top {
-                    continue;
-                }
-                let cell = IVec3::new(x, bottom, z);
-                let biome = world
-                    .cube(cell >> 4i32)
-                    .map_or(0, |cube| cube.biome((x & 15) as usize, (z & 15) as usize));
-                let kind = c
-                    .biome_precipitation
-                    .get(biome as usize)
-                    .copied()
-                    .unwrap_or(0);
-                let seed = (x.wrapping_mul(3121) ^ z.wrapping_mul(45238971)) as u32;
-                self.columns
-                    .push(Column { x, z, bottom, top, kind, light: world.light(cell), seed: seed.wrapping_mul(0x9E37_79B1) >> 8 });
-            }
-        }
     }
 
     /// `ticks`: elapsed game ticks, with the fraction of one.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
+        view: &mut WeatherView,
         gpu: &mut dyn Backend,
         list: &mut CommandList,
         frame: &FrameInfo,
@@ -185,7 +199,7 @@ impl Weather {
             .forced
             .map_or(field.clouds.is_none(), |id| !content.game.weathers[id as usize].falls())
         {
-            self.built = None;
+            view.built = None;
             return;
         }
         let ceiling = field
@@ -195,16 +209,16 @@ impl Weather {
                 cloud.height + crate::config::by_name("core:cloud_height").map_or(0.0, crate::config::get) as f64
             });
         let eye = cam.pos.floor().as_ivec3();
-        match &mut self.built {
+        match &mut view.built {
             Some((was, since)) if *was == eye && *since + dt < REFRESH => *since += dt,
             _ => {
-                self.look_up(eye, world);
-                self.built = Some((eye, 0.0));
+                view.look_up(eye, world);
+                view.built = Some((eye, 0.0));
             }
         }
         let gust = [(-0.23 - 0.09 * (ticks * 0.027).sin()) as f32, (0.13 + 0.11 * (ticks * 0.016).sin()) as f32];
         self.gpu.clear();
-        for c in &self.columns {
+        for c in &view.columns {
             let xz = DVec2::new(c.x as f64 + 0.5, c.z as f64 + 0.5);
             let weather = &content.game.weathers[field.at(xz) as usize];
             let top_y = (c.top as f64).min(ceiling);
@@ -249,7 +263,7 @@ impl Weather {
         }
         let n = self.gpu.len() as u32;
         let stride = size_of::<GpuWeather>() as u64;
-        let buf = crate::gpu_layout::frame_buffer(gpu, &mut self.instances, frame.slot, n, stride, usage::STORAGE, "weather");
+        let buf = crate::gpu_layout::frame_buffer(gpu, &mut view.instances, frame.slot, n, stride, usage::STORAGE, "weather");
         gpu.mapped(buf)[..self.gpu.len() * stride as usize].copy_from_slice(bytemuck::cast_slice(&self.gpu));
         list.pipeline(pipe);
         list.bind(crate::gpu_layout::bind::weather::COLUMNS, buf);

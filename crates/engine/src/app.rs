@@ -323,7 +323,8 @@ pub(crate) struct Running {
     previews: Vec<ModelPreview>,
     /// Texture holding the rendered inventory figure, drawn by the UI.
     preview_tex: Option<u32>,
-    menu_entities: Option<crate::client::entity_render::EntityRenderer>,
+    /// The menu figure's renderer, and what it keeps for the figure's camera.
+    menu_entities: Option<(crate::client::entity_render::EntityRenderer, crate::client::entity_render::ActorView)>,
     menu_preview_failed: bool,
     shot_path: Option<PathBuf>,
     /// Image id the pending screenshot is stored under for mods.
@@ -1700,7 +1701,7 @@ impl Running {
         if let Some(g) = &mut self.game {
             g.client.set_skin_model(s::slim_skin());
         }
-        if let Some(entities) = &mut self.menu_entities {
+        if let Some((entities, _)) = &mut self.menu_entities {
             entities.set_preview_model(s::slim_skin());
         }
         if relang || now.gui_scale != self.applied.gui_scale || now.advanced_tooltips != self.applied.advanced_tooltips {
@@ -2357,8 +2358,9 @@ fn toggle_keys(r: &mut Running) {
 
 fn reload_assets(r: &mut Running, opts: &Options) {
     r.menu_preview_failed = false;
-    if let Some(mut entities) = r.menu_entities.take() {
+    if let Some((mut entities, mut view)) = r.menu_entities.take() {
         entities.destroy(&mut *r.gpu);
+        view.destroy(&mut *r.gpu);
         r.preview_tex = None;
     }
     r.assets
@@ -2384,14 +2386,18 @@ fn reload_assets(r: &mut Running, opts: &Options) {
             .render
             .reload_shaders(&mut *r.gpu, &r.textures, &r.assets);
         g.client.render.set_textures(&mut *r.gpu, &r.textures);
-        g.client.entity_render.reload(&mut *r.gpu, &r.assets);
+        g.client
+            .entity_render
+            .reload(&mut g.client.view.actors, &mut *r.gpu, &r.assets);
         // Slots may show pictures that are gone now.
         r.quads_dirty = true;
         g.client.particles.reload(&mut *r.gpu, &r.assets);
         g.client.wires.reload(&mut *r.gpu, &r.assets);
         g.client.weather_render.reload(&mut *r.gpu, &r.assets);
         g.client.wake_render.reload(&mut *r.gpu, &r.assets);
-        g.client.sky.reload(&mut *r.gpu, &r.assets);
+        g.client
+            .sky
+            .reload(&mut g.client.view.sky, &mut *r.gpu, &r.assets);
         g.client.here.world.remesh_all();
         g.client.lod.reload();
         g.client
@@ -2903,19 +2909,20 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         r.menu_preview_failed = false;
     }
     if (r.game.is_some() || r.previews.is_empty())
-        && let Some(mut entities) = r.menu_entities.take()
+        && let Some((mut entities, mut view)) = r.menu_entities.take()
     {
         entities.destroy(&mut *r.gpu);
+        view.destroy(&mut *r.gpu);
         r.preview_tex = None;
         r.quads_dirty = true;
     }
     if let Some(g) = &mut r.game {
         g.client
             .entity_render
-            .preload(&mut *r.gpu, &r.assets, &g.client.here.entities, &g.client.me);
+            .preload(&mut g.client.view.actors, &mut *r.gpu, &r.assets, &g.client.here.entities, &g.client.me);
         if g.client
             .entity_render
-            .draw_icons(&mut *r.gpu, &mut r.list, info)
+            .draw_icons(&mut g.client.view.actors, &mut *r.gpu, &mut r.list, info)
         {
             r.quads_dirty = true;
         }
@@ -2932,7 +2939,7 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
                             read_skin(&r.settings.run_dir).as_ref(),
                             read_avatar(&r.settings.run_dir),
                         );
-                        r.menu_entities = Some(entities);
+                        r.menu_entities = Some((entities, Default::default()));
                     }
                     Err(e) => {
                         log::error!("player preview: {e}");
@@ -2941,15 +2948,15 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
                 }
             }
             let renderer = match (&mut r.game, &mut r.menu_entities) {
-                (Some(g), _) => Some((&mut g.client.entity_render, g.client.me.worn.as_slice())),
-                (_, Some(entities)) => Some((entities, &[][..])),
+                (Some(g), _) => Some((&mut g.client.entity_render, &mut g.client.view.actors, g.client.me.worn.as_slice())),
+                (_, Some((entities, view))) => Some((entities, view, &[][..])),
                 _ => None,
             };
-            if let Some((entities, worn)) = renderer {
+            if let Some((entities, view, worn)) = renderer {
                 let size = [w.round() as u32, h.round() as u32];
                 let tex = match preview.kind {
                     PreviewKind::Player => {
-                        entities.draw_preview(&mut *r.gpu, &mut r.list, info, size, r.input.cursor - Vec2::new(x, y), worn)
+                        entities.draw_preview(view, &mut *r.gpu, &mut r.list, info, size, r.input.cursor - Vec2::new(x, y), worn)
                     }
                     PreviewKind::Block(index) => {
                         crate::editor::render_block_preview(entities, &mut *r.gpu, &mut r.list, info, size, &r.textures, index)

@@ -144,16 +144,58 @@ struct Picture {
     size: [u32; 2],
 }
 
+/// What fills the caches of the air around a camera (`SkyView`).
 #[derive(Default)]
 struct AtmosphereCache {
     fill_clouds: Option<PipelineId>,
     dense_cloud_cells: bool,
     fill_rain: Option<PipelineId>,
     rain_media: bool,
+}
+
+/// What `Sky` keeps for one camera between its frames: the caches of the air around it, and the
+/// buffers a frame's draws read once the frame is recorded. What is the same whatever the camera
+/// (pipelines, pictures, colors) is `Sky`'s.
+#[derive(Default)]
+pub struct SkyView {
+    buffers: Vec<(BufferId, u32)>,
     density: Option<(BufferId, u64)>,
     rain: Option<(BufferId, u64)>,
     cover: RainCover,
     cache_key: Option<(usize, u32, u32, [i32; 2])>,
+    /// What fills the caches this frame. It reads the camera's depth, and so is run once that
+    /// is copied.
+    compute: CommandList,
+    /// This frame's buffer and the entries over the screen: where they start, how many.
+    overlay: Option<(BufferId, u32, u32)>,
+}
+
+impl SkyView {
+    /// Frees the caches of the air: they are filled again the next time they are drawn.
+    fn drop_atmosphere(&mut self, gpu: &mut dyn Backend) {
+        for (buffer, _) in [self.density.take(), self.rain.take()]
+            .into_iter()
+            .flatten()
+        {
+            gpu.destroy_buffer(buffer);
+        }
+        for (buffer, _) in std::mem::take(&mut self.cover).buffers {
+            gpu.destroy_buffer(buffer);
+        }
+        self.cache_key = None;
+    }
+
+    pub fn destroy(&mut self, gpu: &mut dyn Backend) {
+        self.drop_atmosphere(gpu);
+        for (b, _) in self.buffers.drain(..) {
+            gpu.destroy_buffer(b);
+        }
+    }
+
+    /// Hands over what fills this frame's caches, to run once the camera's depth is copied.
+    pub(super) fn sample_atmosphere(&mut self, list: &mut CommandList) {
+        list.append(&mut self.compute);
+    }
 }
 
 pub(super) struct AtmosphereFrame {
@@ -256,18 +298,12 @@ impl AtmosphereCache {
         for pipe in [self.fill_clouds, self.fill_rain].into_iter().flatten() {
             gpu.destroy_pipeline(pipe);
         }
-        for (buffer, _) in [self.density, self.rain].into_iter().flatten() {
-            gpu.destroy_buffer(buffer);
-        }
-        for (buffer, _) in self.cover.buffers {
-            gpu.destroy_buffer(buffer);
-        }
     }
 
     fn prepare(
-        &mut self,
+        &self,
+        view: &mut SkyView,
         gpu: &mut dyn Backend,
-        commands: &mut CommandList,
         frame: &FrameInfo,
         cam: &Camera,
         world: &ClientWorld,
@@ -299,12 +335,12 @@ impl AtmosphereCache {
             let side = (2 * radius).next_power_of_two().clamp(128, limit);
             let brick_count = side / CLOUD_BRICK;
             let size = 5 * (side * side + brick_count * brick_count);
-            let density = atmosphere_buffer(&mut self.density, gpu, u64::from(size) * 4, "cloud density");
+            let density = atmosphere_buffer(&mut view.density, gpu, u64::from(size) * 4, "cloud density");
             let origin = [0, 1].map(|axis| {
                 let cells = (s.uv[axis + 2] as i32).wrapping_mul(24) + (s.uv[axis] * 24.0) as i32;
                 (cells - side as i32 / 2).div_euclid(CLOUD_BRICK as i32) * CLOUD_BRICK as i32
             });
-            let previous = self
+            let previous = view
                 .cache_key
                 .filter(|&(dimension, seed, old_side, _)| dimension == dim && seed == s.ids[2] && old_side == side)
                 .map_or([i32::MIN + 1; 2], |(_, _, _, last)| last);
@@ -312,37 +348,40 @@ impl AtmosphereCache {
             out.cloud_origin = [origin[0], origin[1], previous[0], previous[1]];
             out.density = Some(density);
             if previous != origin {
-                commands.pipeline(fill);
-                commands.bind(bind::sky::SCENE, scene);
-                commands.bind(bind::sky::CLOUD_CELLS_OUT, density);
-                commands.push(Cmd::Dispatch { x: brick_count, y: brick_count, z: 5 });
-                commands.push(Cmd::Barrier);
+                view.compute.pipeline(fill);
+                view.compute.bind(bind::sky::SCENE, scene);
+                view.compute.bind(bind::sky::CLOUD_CELLS_OUT, density);
+                view.compute
+                    .push(Cmd::Dispatch { x: brick_count, y: brick_count, z: 5 });
+                view.compute.push(Cmd::Barrier);
             }
-            self.cache_key = Some((dim, s.ids[2], side, origin));
+            view.cache_key = Some((dim, s.ids[2], side, origin));
         }
         let wet = s.ids[0] == u32::MAX && s.axes[0][3].max(s.axes[1][3]) > 0.0;
         if wet && content().dims[dim].sky_light {
-            let (cover, origin) = self.cover.prepare(gpu, frame, cam, world);
+            let (cover, origin) = view.cover.prepare(gpu, frame, cam, world);
             out.cover = Some(cover);
             out.cover_origin = origin;
         }
         if let Some(fill) = self.fill_rain.filter(|_| wet) {
             let rain_grid = [frame.width.div_ceil(RAIN_STRIDE), frame.height.div_ceil(RAIN_STRIDE)];
             let bytes = u64::from(rain_grid[0]) * u64::from(rain_grid[1]) * (RAIN_SLICES + 1) * 8;
-            let rain = atmosphere_buffer(&mut self.rain, gpu, bytes, "rain depth samples");
+            let rain = atmosphere_buffer(&mut view.rain, gpu, bytes, "rain depth samples");
             out.cache[1] = rain_grid[0];
             if self.rain_media {
                 out.cache[3] |= crate::gpu_layout::atmosphere_flags::RAIN_MEDIA;
             }
             out.rain = Some(rain);
-            commands.pipeline(fill);
-            commands.bind(bind::sky::OBJECTS, objects);
-            commands.bind(bind::sky::SCENE, scene);
-            commands.bind(bind::sky::WORLD_DEPTH, depth);
-            commands.bind(bind::sky::RAIN_COVER, out.cover.unwrap_or(scene));
-            commands.bind(bind::sky::RAIN_DEPTH_OUT, rain);
-            commands.push(Cmd::Dispatch { x: rain_grid[0].div_ceil(8), y: rain_grid[1].div_ceil(8), z: 1 });
-            commands.push(Cmd::Barrier);
+            view.compute.pipeline(fill);
+            view.compute.bind(bind::sky::OBJECTS, objects);
+            view.compute.bind(bind::sky::SCENE, scene);
+            view.compute.bind(bind::sky::WORLD_DEPTH, depth);
+            view.compute
+                .bind(bind::sky::RAIN_COVER, out.cover.unwrap_or(scene));
+            view.compute.bind(bind::sky::RAIN_DEPTH_OUT, rain);
+            view.compute
+                .push(Cmd::Dispatch { x: rain_grid[0].div_ceil(8), y: rain_grid[1].div_ceil(8), z: 1 });
+            view.compute.push(Cmd::Barrier);
         }
 
         out
@@ -355,18 +394,14 @@ pub struct Sky {
     atmosphere_pipe: Option<PipelineId>,
     bolt_pipe: Option<PipelineId>,
     atmosphere: AtmosphereCache,
-    atmosphere_compute: CommandList,
     /// Shader slot of each object, per dimension.
     slots: Vec<Vec<u32>>,
-    buffers: Vec<(BufferId, u32)>,
     /// Pictures as they were first drawn, `None` for missing ones.
     pictures: FxHashMap<String, Option<Picture>>,
     assets: Assets,
     list: Vec<GpuSky>,
     /// The fog color of each liquid, linear.
     block_colors: std::cell::RefCell<FxHashMap<u32, Vec3>>,
-    /// This frame's buffer and the entries over the screen: where they start, how many.
-    overlay: Option<(BufferId, u32, u32)>,
 }
 
 /// A picture over the whole screen, drawn last: from inside a liquid, a block or a fire.
@@ -415,21 +450,19 @@ impl Sky {
             atmosphere_pipe: None,
             bolt_pipe: None,
             atmosphere: AtmosphereCache::default(),
-            atmosphere_compute: CommandList::default(),
             slots: Vec::new(),
-            buffers: Vec::new(),
             pictures: FxHashMap::default(),
             assets: assets.clone(),
             list: Vec::new(),
             block_colors: Default::default(),
-            overlay: None,
         };
-        s.reload(gpu, assets);
+        s.reload(&mut SkyView::default(), gpu, assets);
         s
     }
 
     /// Recompiles the shader with the snippets mods and packs have now, and reads pictures anew.
-    pub fn reload(&mut self, gpu: &mut dyn Backend, assets: &Assets) {
+    /// The caches of the air in `view` go with what filled them.
+    pub fn reload(&mut self, view: &mut SkyView, gpu: &mut dyn Backend, assets: &Assets) {
         self.assets = assets.clone();
         self.drop_pictures(gpu);
         self.block_colors.get_mut().clear();
@@ -544,6 +577,7 @@ impl Sky {
                     gpu.destroy_pipeline(old);
                 }
                 std::mem::replace(&mut self.atmosphere, cache).destroy(gpu);
+                view.drop_atmosphere(gpu);
                 self.set_slots(&slots);
             }
             Err(e) => log::error!("sky shader: {e}"),
@@ -552,10 +586,6 @@ impl Sky {
 
     pub(super) fn has_atmosphere(&self) -> bool {
         self.atmosphere_pipe.is_some()
-    }
-
-    pub(super) fn sample_atmosphere(&mut self, list: &mut CommandList) {
-        list.append(&mut self.atmosphere_compute);
     }
 
     pub fn block_color(&self, state: u32) -> Vec3 {
@@ -567,8 +597,8 @@ impl Sky {
     }
 
     /// What goes over the screen, after the hand.
-    pub fn draw_overlay(&self, list: &mut CommandList, scene: BufferId) {
-        let (Some(pipe), Some((buf, first, n))) = (self.pipe, self.overlay) else { return };
+    pub fn draw_overlay(&self, view: &SkyView, list: &mut CommandList, scene: BufferId) {
+        let (Some(pipe), Some((buf, first, n))) = (self.pipe, view.overlay) else { return };
         list.pipeline(pipe);
         list.bind(bind::sky::OBJECTS, buf);
         list.bind(bind::sky::SCENE, scene);
@@ -629,9 +659,6 @@ impl Sky {
             gpu.destroy_pipeline(p);
         }
         std::mem::take(&mut self.atmosphere).destroy(gpu);
-        for (b, _) in self.buffers.drain(..) {
-            gpu.destroy_buffer(b);
-        }
     }
 
     fn picture(&mut self, gpu: &mut dyn Backend, name: &str) -> Option<(u32, [u32; 2])> {
@@ -664,6 +691,7 @@ impl Sky {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
+        view: &mut SkyView,
         gpu: &mut dyn Backend,
         list: &mut CommandList,
         frame: &FrameInfo,
@@ -682,8 +710,8 @@ impl Sky {
         overlays: &[Overlay],
     ) -> (GpuSky, Option<AtmosphereFrame>) {
         let dim = world.dim as usize;
-        self.overlay = None;
-        self.atmosphere_compute.clear();
+        view.overlay = None;
+        view.compute.clear();
         let Some(pipe) = self.pipe else { return (GpuSky::default(), None) };
         let c = content();
         let d = &c.dims[dim];
@@ -693,7 +721,7 @@ impl Sky {
             if n > 0 {
                 let buf = crate::gpu_layout::frame_buffer(
                     gpu,
-                    &mut self.buffers,
+                    &mut view.buffers,
                     frame.slot,
                     n,
                     size_of::<GpuSky>() as u64,
@@ -701,7 +729,7 @@ impl Sky {
                     "sky",
                 );
                 gpu.mapped(buf)[..self.list.len() * size_of::<GpuSky>()].copy_from_slice(bytemuck::cast_slice(&self.list));
-                self.overlay = Some((buf, 0, n));
+                view.overlay = Some((buf, 0, n));
             }
             return (GpuSky::default(), None);
         }
@@ -903,9 +931,9 @@ impl Sky {
         let over = self.overlay_entries(gpu, overlays);
         let n = self.list.len() as u32;
         let stride = size_of::<GpuSky>() as u64;
-        let buf = crate::gpu_layout::frame_buffer(gpu, &mut self.buffers, frame.slot, n, stride, usage::STORAGE, "sky");
+        let buf = crate::gpu_layout::frame_buffer(gpu, &mut view.buffers, frame.slot, n, stride, usage::STORAGE, "sky");
         gpu.mapped(buf)[..self.list.len() * stride as usize].copy_from_slice(bytemuck::cast_slice(&self.list));
-        self.overlay = (over > 0).then_some((buf, over_from, over));
+        view.overlay = (over > 0).then_some((buf, over_from, over));
         list.pipeline(pipe);
         list.bind(bind::sky::OBJECTS, buf);
         list.bind(bind::sky::SCENE, scene);
@@ -915,19 +943,9 @@ impl Sky {
         let (cloud, shared) = if let (Some(first_instance), Some(cloud_pipe)) = (clouds, self.clouds_pipe) {
             let s = self.list[first_instance as usize];
             let shared = if let (Some(depth), Some(pipe)) = (world_depth, self.atmosphere_pipe) {
-                let prepared = self.atmosphere.prepare(
-                    gpu,
-                    &mut self.atmosphere_compute,
-                    frame,
-                    cam,
-                    world,
-                    s,
-                    buf,
-                    scene,
-                    depth,
-                    depth_pyramid,
-                    detailed_range,
-                );
+                let prepared = self
+                    .atmosphere
+                    .prepare(view, gpu, frame, cam, world, s, buf, scene, depth, depth_pyramid, detailed_range);
                 list.pipeline(pipe);
                 list.bind(bind::sky::WORLD_DEPTH, depth);
                 Some(prepared)

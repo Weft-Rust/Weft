@@ -860,7 +860,8 @@ pub unsafe extern "C" fn client_pose_bone(
             scale: glam::Vec3::from_array(*scale),
         };
         g.client
-            .entity_render
+            .view
+            .actors
             .models
             .turned
             .entry(entity)
@@ -972,7 +973,7 @@ pub unsafe extern "C" fn client_bone_position(c: *mut abi::ClientCtx, entity: u6
             .client
             .entity_render
             .models
-            .bone_position(entity, bone.as_str())
+            .bone_position(&g.client.view.actors.models, entity, bone.as_str())
         {
             Some(p) => {
                 *out = p.to_array().into();
