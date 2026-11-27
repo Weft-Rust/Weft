@@ -84,6 +84,7 @@ pub struct ClientWorld {
     /// An opaque state standing in for hidden neighbors.
     filler: u32,
     columns: FxHashMap<IVec2, Column>,
+    pub(super) coverage: super::chunk_coverage::ChunkCoverage,
     /// Columns whose blended biome colors are out of date.
     tints_dirty: FxHashSet<IVec2>,
     /// A moving structure's blocks: cubes that are not there are air (the server sends all of
@@ -100,15 +101,61 @@ pub struct ClientWorld {
     batches: Vec<Batch>,
     /// The batch being collected (`begin_batch` .. `end_batch`).
     open: Option<Batch>,
-    /// Heights the view spans (`terrain::Out::Range`), and columns whose cubes changed what
-    /// is shown since `take_changed_columns`.
+    /// Heights the view spans (`terrain::Out::Range`).
     range: (i32, i32),
     /// The camera's cube height: cubes above it still on their way do not hide a column's ground
     /// (`column_shown`), or rising made loaded ground flicker to distant terrain.
     eye: i32,
-    changed_columns: FxHashSet<IVec2>,
+    changed_columns: ColumnChanges,
 }
 
+/// Columns whose cubes changed what is shown, in the order they did. A reader (the distant
+/// terrain's mask) goes on from where it stopped, also after frames in which it did not read.
+pub(super) struct ColumnChanges {
+    /// Told apart from another world's, and from this one's before it was emptied.
+    id: u64,
+    /// Changed since `finish_frame`: a column is written down once a frame.
+    now: FxHashSet<IVec2>,
+    log: std::collections::VecDeque<IVec2>,
+    /// How many were dropped from the front of `log`.
+    dropped: u64,
+}
+
+impl Default for ColumnChanges {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), now: FxHashSet::default(), log: Default::default(), dropped: 0 }
+    }
+}
+
+impl ColumnChanges {
+    /// A reader that fell further behind than this has to do all of it over.
+    const KEPT: usize = 16384;
+
+    fn insert(&mut self, col: IVec2) {
+        if self.now.insert(col) {
+            self.log.push_back(col);
+        }
+    }
+
+    fn finish_frame(&mut self) {
+        self.now.clear();
+        let extra = self.log.len().saturating_sub(Self::KEPT);
+        self.log.drain(..extra);
+        self.dropped += extra as u64;
+    }
+
+    /// Where a reader that has seen everything stands.
+    pub(super) fn end(&self) -> (u64, u64) {
+        (self.id, self.dropped + self.log.len() as u64)
+    }
+
+    /// The columns changed after `seen` (an earlier `end`); `None` when some of them are gone.
+    pub(super) fn since(&self, seen: Option<(u64, u64)>) -> Option<impl Iterator<Item = IVec2> + '_> {
+        let (id, at) = seen?;
+        (id == self.id && at >= self.dropped && at <= self.end().1).then(|| self.log.range((at - self.dropped) as usize..).copied())
+    }
+}
 struct Batch {
     /// Cubes whose new mesh it still waits for.
     members: FxHashSet<IVec3>,
@@ -277,6 +324,7 @@ impl ClientWorld {
                 .position(|s| s.flags & weft_abi::block_flags::OPAQUE != 0)
                 .unwrap_or(0) as u32,
             columns: FxHashMap::default(),
+            coverage: Default::default(),
             tints_dirty: FxHashSet::default(),
             bounded: false,
             body_glow: FxHashMap::default(),
@@ -286,7 +334,7 @@ impl ClientWorld {
             open: None,
             range: (0, -1),
             eye: 0,
-            changed_columns: FxHashSet::default(),
+            changed_columns: ColumnChanges::default(),
         }
     }
 
@@ -321,24 +369,22 @@ impl ClientWorld {
 
     /// Heights the view spans now.
     pub fn set_range(&mut self, lo: i32, hi: i32) {
-        if (lo, hi) != self.range {
-            self.range = (lo, hi);
-            self.changed_columns.extend(self.columns.keys().copied());
-        }
+        self.range = (lo, hi);
     }
 
+    /// The cube height `column_shown` looks from. The distant terrain's mask follows its own
+    /// camera and is made again when that changes height.
     pub fn set_eye(&mut self, y: i32) {
-        if y != self.eye {
-            self.eye = y;
-            self.changed_columns.extend(self.columns.keys().copied());
-        }
+        self.eye = y;
     }
 
     /// A mesh of `pos` was drawn.
     pub fn mark_shown(&mut self, pos: IVec3) {
         if let Some(s) = self.cubes.get_mut(&pos).filter(|s| !s.shown) {
             s.shown = true;
-            self.changed_columns.insert(IVec2::new(pos.x, pos.z));
+            let col = IVec2::new(pos.x, pos.z);
+            self.coverage.publish(pos);
+            self.changed_columns.insert(col);
         }
     }
 
@@ -350,7 +396,11 @@ impl ClientWorld {
     /// `through`: what can be seen through (a sea, glass) counts as air, so a sea shows its ground
     /// only once its floor is drawn too, never when it is deeper than the view reaches.
     pub fn column_shown(&self, col: IVec2, seed: u64, through: bool) -> bool {
-        let lo = self.range.0;
+        self.column_shown_in(col, seed, through, self.range, self.eye)
+    }
+
+    pub(super) fn column_shown_in(&self, col: IVec2, seed: u64, through: bool, range: (i32, i32), eye: i32) -> bool {
+        let lo = range.0;
         let c = crate::content::content();
         let def = &c.dims[self.dim as usize];
         let land_below = || {
@@ -364,20 +414,29 @@ impl ClientWorld {
             Some(state) => see(state),
             None => through && s.cube.palette().iter().all(|&p| see(p)),
         };
-        shows_ground(self.range, self.eye, land_below, |y| {
+        shows_ground(range, eye, land_below, |y| {
             self.cubes
                 .get(&IVec3::new(col.x, y, col.y))
                 .map(|s| (s.shown, clear(s), s.sky & ABOVE != 0))
         })
     }
 
-    pub(super) fn lod_range(&self) -> (i32, i32) {
-        self.range
+    /// Whether nothing column `col` waits for can change what it shows: every cube from the
+    /// camera down is here and drawn. A sea deeper than the view reaches is like that without
+    /// ever showing its ground.
+    pub(super) fn column_settled_in(&self, col: IVec2, range: (i32, i32), eye: i32) -> bool {
+        settled(range, eye, |y| {
+            self.cubes
+                .get(&IVec3::new(col.x, y, col.y))
+                .map(|s| (s.shown, s.sky & ABOVE != 0))
+        })
     }
 
-    /// Columns whose `column_shown` may have changed since the last call.
-    pub fn take_changed_columns(&mut self) -> Vec<IVec2> {
-        self.changed_columns.drain().collect()
+    pub(super) fn changed_columns(&self) -> &ColumnChanges {
+        &self.changed_columns
+    }
+    pub(super) fn finish_lod_frame(&mut self) {
+        self.changed_columns.finish_frame();
     }
 
     pub fn len(&self) -> usize {
@@ -458,8 +517,9 @@ impl ClientWorld {
         self.cubes.clear();
         self.exhaust.clear();
         self.ready.clear();
-        self.changed_columns.clear();
+        self.changed_columns = ColumnChanges::default();
         self.columns.clear();
+        self.coverage = Default::default();
         self.tints_dirty.clear();
         self.batches.clear();
         self.body_glow.clear();
@@ -610,8 +670,10 @@ impl ClientWorld {
                 s.stamp = self.next_rev;
                 if !s.cube.same_blocks(&old) {
                     s.rev = self.next_rev;
+                    self.changed_columns.insert(col);
                 }
                 if fresh_hidden {
+                    self.changed_columns.insert(col);
                     self.touch(pos, ALL_AROUND);
                 } else if let Some(b) = &mut self.open {
                     b.update = true;
@@ -677,6 +739,7 @@ impl ClientWorld {
             self.wire_dirty.insert(pos);
         }
         if let Some(slot) = self.cubes.remove(&pos) {
+            self.coverage.remove(pos);
             self.unloaded.push(slot);
             let col = IVec2::new(pos.x, pos.z);
             if let Some(c) = self.columns.get_mut(&col) {
@@ -731,6 +794,7 @@ impl ClientWorld {
         }
         let Some(slot) = self.cubes.get_mut(&cp) else { return };
         let was = Arc::make_mut(&mut slot.cube).set(local_index(p), state);
+        self.changed_columns.insert(IVec2::new(cp.x, cp.z));
         self.next_rev += 1;
         (slot.rev, slot.stamp) = (self.next_rev, self.next_rev);
         if let Some(b) = &mut self.open {
@@ -1271,6 +1335,12 @@ fn shows_ground(range: (i32, i32), eye: i32, land_below: impl FnOnce() -> bool, 
     hi >= lo && !gap && !land_below()
 }
 
+/// `column_settled_in` over a column's cubes by height: (drawn, nothing but sky above it for
+/// now), `None` when not here.
+fn settled(range: (i32, i32), eye: i32, cube: impl Fn(i32) -> Option<(bool, bool)>) -> bool {
+    shows_ground(range, eye, || false, |y| cube(y).map(|(shown, sky)| (shown, true, sky)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,6 +1372,17 @@ mod tests {
         let air = |_: i32| Some((true, true, true));
         assert!(!shows_ground((60, 70), 65, || true, air), "land under what the view reaches");
         assert!(shows_ground((60, 70), 65, || false, air), "dug out, or nothing there");
+    }
+
+    /// A sea whose floor lies under the view never shows its ground and waits for nothing; a
+    /// column whose cubes have not come, or are not drawn yet, does.
+    #[test]
+    fn column_settles_without_showing_ground() {
+        let sea = |y: i32| (0..=2).contains(&y).then_some((true, false));
+        assert!(!shows_ground((0, 4), 2, || true, |y| sea(y).map(|(shown, sky)| (shown, true, sky))), "its floor is not drawn");
+        assert!(settled((0, 4), 2, sea), "all of it under the camera is drawn");
+        assert!(!settled((0, 4), 2, |y| sea(y).filter(|_| y != 1)), "a cube under the camera has not come");
+        assert!(!settled((0, 4), 2, |y| sea(y).map(|(shown, sky)| (shown && y != 0, sky))), "a cube is not drawn yet");
     }
 
     /// The whole-cube copy gives what reading every block does.

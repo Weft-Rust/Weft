@@ -571,14 +571,11 @@ impl Terrain {
                 .collect();
             self.offsets.sort_by_key(|o| o.length_squared());
         }
-        let air = (1..=View::air_probe(radius))
-            .take_while(|&d| {
-                self.cubes
-                    .get(&(center - IVec3::Y * d))
-                    .is_some_and(|c| c.uniform_state() == Some(crate::content::AIR))
-            })
-            .count() as i32;
-        let view = View::around(center, radius, air);
+        let view = View::over_terrain(center, radius, |p| {
+            self.cubes
+                .get(&p)
+                .is_some_and(|c| c.uniform_state() == Some(crate::content::AIR))
+        });
         let (lo, hi) = view.loaded_y(def);
         let range_moved = (lo, hi) != (self.lo, self.hi) || radius != self.view.radius;
         if (lo, hi) != (self.lo, self.hi) {

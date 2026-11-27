@@ -317,6 +317,10 @@ pub mod terrain {
 ",
             "struct Params {
     cubes: u32,
+    far_x: i32,
+    far_z: i32,
+    far_level: u32,
+    far_palette: u32,
 }
 ",
             "var<immediate> params: Params;
@@ -1071,6 +1075,7 @@ bindings! {
         RAIN_DEPTH "rain_depth": "array<vec2<u32>>",
         RAIN_COVER "rain_cover": "array<i32>",
         SUN_DEPTH "sun_depth": "array<f32>",
+        READY_CHUNKS "ready_chunks": "array<vec4<u32>>",
     }
     // `item_boxes`: item models in their own space, kept between frames
     // (`EntityRenderer::item_model`); an item instance is a box in `boxes` whose rows place

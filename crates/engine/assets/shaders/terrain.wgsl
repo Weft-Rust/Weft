@@ -101,13 +101,11 @@ fn far_wall(x: u32, z: u32, dir: u32, lo: i32, hi: i32, color: u32) {
 
 @compute @workgroup_size(256)
 fn lod_far(@builtin(local_invocation_index) t: u32) {
-    let job = params.cubes * 4u;
-    let step = 1 << u32(jobs[job + 2u]);
-    let palette = u32(jobs[job + 3u]);
+    let step = 1 << params.far_level;
     for (var k = t; k < FAR_LOD_SAMPLES; k += 256u) {
-        let x = jobs[job] + (i32(k % FAR_LOD_SIDE) - 1) * step;
-        let z = jobs[job + 1u] + (i32(k / FAR_LOD_SIDE) - 1) * step;
-        let sample = far_corner(x, z, palette);
+        let x = params.far_x + (i32(k % FAR_LOD_SIDE) - 1) * step;
+        let z = params.far_z + (i32(k / FAR_LOD_SIDE) - 1) * step;
+        let sample = far_corner(x, z, params.far_palette);
         let at = FAR_LOD_SCRATCH + k * 3u;
         outp[at] = bitcast<u32>(sample.y);
         outp[at + 1u] = sample.land;

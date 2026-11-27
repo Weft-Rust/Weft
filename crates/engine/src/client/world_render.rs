@@ -16,6 +16,8 @@ use crate::content::Content;
 pub use crate::gpu_layout::Globals;
 
 pub(super) mod far_lod;
+mod lod_draw;
+pub use lod_draw::LodGpu;
 
 const FACE_WORDS: u32 = 4;
 const QUAD_WORDS: u32 = 8;
@@ -371,17 +373,13 @@ pub struct WorldRenderer {
     sun_animated: FxHashSet<IVec3>,
     lod_coverage_flag: bool,
     pub(super) far_lod: far_lod::FarLod,
-    forest_textures: Vec<(TextureId, u32)>,
-    /// Distant terrain tiles (`lod`): their quads (in `faces`, four words like a face), count
-    /// and the heights they span; the ones to draw this frame; and the columns whose cubes show
-    /// their ground (`Lod::mask`, half its width), where their pixels are left to the cubes.
-    lod: FxHashMap<super::lod::TileKey, (Alloc, super::lod::Counts, (i32, i32), i32)>,
-    lod_quads: usize,
-    pub lod_draw: Vec<(super::lod::TileKey, f32)>,
-    pub(super) lod_shadow_tiles: Vec<(super::lod::TileKey, f32)>,
-    pub(super) lod_shadow_hole: i32,
-    pub lod_half: u32,
-    lod_mask: (BufferId, usize),
+    /// The distant terrain of the camera's view.
+    pub lod: LodGpu,
+    /// Bound where a view has no mask, or a dimension no table of drawn cubes, yet.
+    empty_lod_mask: BufferId,
+    /// The cubes drawn (`ChunkCoverage`), by dimension, and the dimension the camera is in.
+    pub(super) coverage: FxHashMap<u32, super::chunk_coverage::CoverageBuffer>,
+    pub(super) primary_dimension: u32,
     faces: Pool,
     quads: Pool,
     /// Index into its region's meshes by key. A frame culls the regions, then goes through the
@@ -527,6 +525,8 @@ impl WorldRenderer {
         let quad_index = gpu.create_buffer((indices.len() * 4) as u64, usage::INDEX, "quad indices");
         gpu.write_buffer(quad_index, 0, bytemuck::cast_slice(&indices));
 
+        let empty_lod_mask = gpu.create_buffer(16, usage::STORAGE, "empty lod mask");
+        gpu.write_buffer(empty_lod_mask, 0, &[0; 16]);
         let frames = gpu.frames_in_flight();
         let globals = (0..frames)
             .map(|_| gpu.create_buffer(size_of::<Globals>() as u64, usage::STORAGE | usage::HOST, "globals"))
@@ -548,14 +548,10 @@ impl WorldRenderer {
             sun_animated: FxHashSet::default(),
             lod_coverage_flag: uses_lod_coverage_flag(&shader),
             far_lod,
-            forest_textures: Vec::new(),
-            lod: FxHashMap::default(),
-            lod_quads: 0,
-            lod_draw: Vec::new(),
-            lod_shadow_tiles: Vec::new(),
-            lod_shadow_hole: 0,
-            lod_half: 0,
-            lod_mask: (gpu.create_buffer(4, usage::STORAGE, "lod mask"), 1),
+            lod: LodGpu::default(),
+            empty_lod_mask,
+            coverage: Default::default(),
+            primary_dimension: 0,
             faces: Pool { words: FACE_WORDS, pages: Vec::new(), label: "face page" },
             quads: Pool { words: QUAD_WORDS, pages: Vec::new(), label: "quad page" },
             meshes: FxHashMap::default(),
@@ -830,14 +826,17 @@ impl WorldRenderer {
     }
 
     pub fn destroy(&mut self, gpu: &mut dyn Backend) {
+        for (_, mut table) in self.coverage.drain() {
+            table.release(gpu);
+        }
         self.meshes.clear();
         self.regions.clear();
         self.table_only.clear();
         self.set_forest(gpu, Vec::new());
         self.table.destroy(gpu);
-        self.lod.clear();
+        let lod = std::mem::take(&mut self.lod);
+        self.release_lod(gpu, lod);
         self.far_lod.destroy(gpu);
-        self.lod_quads = 0;
         for (b, _) in self
             .faces
             .pages
@@ -853,7 +852,7 @@ impl WorldRenderer {
             self.anim,
             self.quad_index,
             self.tex_shader,
-            self.lod_mask.0,
+            self.empty_lod_mask,
             self.solid.buf,
         ]) {
             gpu.destroy_buffer(b);
@@ -947,9 +946,8 @@ impl WorldRenderer {
     }
 
     pub(super) fn set_forest(&mut self, gpu: &mut dyn Backend, atlases: Vec<Vec<Vec<u8>>>) {
-        for (tex, _) in self.forest_textures.drain(..) {
-            gpu.destroy_texture(tex);
-        }
+        self.lod.release_forest(gpu);
+        let mut textures = Vec::with_capacity(atlases.len());
         for mips in atlases {
             let size = crate::gpu_layout::forest::VIEWS * crate::gpu_layout::forest::FRAME;
             let tex = gpu.create_texture(
@@ -965,113 +963,9 @@ impl WorldRenderer {
             for (level, pixels) in mips.iter().enumerate() {
                 gpu.write_texture(tex, level as u32, pixels);
             }
-            self.forest_textures.push((tex, gpu.texture_index(tex)));
+            textures.push((tex, gpu.texture_index(tex)));
         }
-    }
-
-    /// A distant terrain tile's quads (`lod::mesh`), spanning heights `y`.
-    pub fn upload_lod(
-        &mut self,
-        gpu: &mut dyn Backend,
-        textures: &GameTextures,
-        key: super::lod::TileKey,
-        quads: &[[u32; 4]],
-        counts: super::lod::Counts,
-        y: (i32, i32),
-    ) -> bool {
-        if quads.is_empty() {
-            self.remove_lod(key);
-            return true;
-        }
-        if self.lod_bytes_except(key) + quads.len() * (FACE_WORDS as usize * 4) > LOD_FACE_BYTES {
-            return false;
-        }
-        let Some(a) = self.faces.try_alloc(gpu, quads.len() as u32) else { return false };
-        self.remove_lod(key);
-        let n = quads.len() - counts[super::lod::FOREST][0] as usize;
-        let (land, forest) = quads.split_at(n);
-        textures.ensure_blocks(
-            gpu,
-            land.iter()
-                .flat_map(|q| std::iter::once(q[1] & crate::gpu_layout::face::TEX_MASK).chain(crate::gpu_layout::lod_cover_pattern(q))),
-        );
-        let buf = self.faces.buffer(a.page);
-        if !land.is_empty() {
-            gpu.write_buffer(buf, a.offset as u64 * 16, bytemuck::cast_slice(land));
-        }
-        if !forest.is_empty() {
-            // Disk tiles store stable prototype numbers. Bindless handles belong to this device.
-            let records: Vec<_> = forest
-                .iter()
-                .map(|&[xz, y, radius, id]| [xz, y, radius, self.forest_textures[id as usize].1])
-                .collect();
-            gpu.write_buffer(buf, (a.offset as u64 + n as u64) * 16, bytemuck::cast_slice(&records));
-        }
-        use crate::gpu_layout::lod_face as l;
-        let fine_spill = if key.level == 0 {
-            land.iter()
-                .flat_map(|q| [q[0], q[0] >> l::Z_SHIFT])
-                .map(|v| (v & l::POS_MASK) as i32 - l::DETAIL_PAD as i32)
-                .map(|v| (-v).max(v + 1 - key.size()))
-                .max()
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let spill = forest
-            .iter()
-            .map(|r| (2.0 * f32::from_bits(r[2])).ceil() as i32)
-            .max()
-            .unwrap_or(0)
-            .max(fine_spill);
-        self.lod.insert(key, (a, counts, y, spill));
-        self.lod_quads += quads.len();
-        true
-    }
-
-    pub(super) fn release_empty_pages(&mut self, gpu: &mut dyn Backend) {
-        self.faces.release_empty(gpu);
-        self.quads.release_empty(gpu);
-    }
-
-    /// The columns shown by cubes (`Lod::mask`).
-    pub fn set_lod_mask(&mut self, gpu: &mut dyn Backend, mask: &[u32]) {
-        if self.lod_mask.1 < mask.len() {
-            gpu.destroy_buffer(self.lod_mask.0);
-            self.lod_mask = (gpu.create_buffer((mask.len() * 4) as u64, usage::STORAGE, "lod mask"), mask.len());
-        }
-        gpu.write_buffer(self.lod_mask.0, 0, bytemuck::cast_slice(mask));
-    }
-
-    /// Distant terrain tiles held and their quads.
-    pub fn lod_counts(&self) -> (usize, usize) {
-        (self.lod.len() + self.far_lod.len(), self.lod_quads)
-    }
-
-    fn lod_bytes_except(&self, key: super::lod::TileKey) -> usize {
-        let old = self.lod.get(&key).map_or(0, |(a, _, _, _)| a.len as usize);
-        (self.lod_quads - old) * (FACE_WORDS as usize * 4) + self.far_lod.bytes_except(key)
-    }
-
-    pub(super) fn upload_far_lod(&mut self, gpu: &mut dyn Backend, key: super::lod::TileKey) -> bool {
-        if self.lod_bytes_except(key) + far_lod::TILE_BYTES as usize > LOD_FACE_BYTES || !self.far_lod.add(gpu, key) {
-            return false;
-        }
-        self.remove_cpu_lod(key);
-        true
-    }
-
-    pub fn remove_lod(&mut self, key: super::lod::TileKey) {
-        self.far_lod.remove(key);
-        self.remove_cpu_lod(key);
-    }
-
-    fn remove_cpu_lod(&mut self, key: super::lod::TileKey) {
-        if let Some((a, _, _, _)) = self.lod.remove(&key) {
-            self.invalidate_lod_sun();
-            self.lod_quads -= a.len as usize;
-            self.faces.free(a);
-        }
+        self.lod.forest_textures = textures.into();
     }
 
     /// Every cube of structure `frame` goes (it left).
@@ -1236,7 +1130,7 @@ impl WorldRenderer {
             cam_frac: [cam_frac.x, cam_frac.y, cam_frac.z, 0.0],
             ids: [0, 0, (self.biome_table.len() / crate::content::content().tint_kinds.len()) as u32, self.tint_tiles],
             cam_cube: cam_cube.extend(0).to_array(),
-            extra: [0, 0, crate::content::content().tint_kinds.len() as u32, self.lod_half],
+            extra: [0, 0, crate::content::content().tint_kinds.len() as u32, self.lod.half],
         };
         let gbuf = self.globals[frame.slot];
         gpu.mapped(gbuf)[..size_of::<Globals>()].copy_from_slice(bytemuck::bytes_of(&globals));
@@ -1366,63 +1260,14 @@ impl WorldRenderer {
         // Of a tile only its sides that may face the camera, and what is beside a neighbor as
         // high only where the neighbor's pixels may give way to cubes (`lod_mask`).
         let mut lod: Vec<(DrawRecord, [i32; 6])> = Vec::new();
-        self.lod_drawn = 0;
-        let masked = [-(self.lod_half as i32) * 16, (self.lod_half as i32 + 1) * 16];
-        for &(key, fade) in &self.lod_draw {
-            let Some(&(a, counts, (y0, y1), spill)) = self.lod.get(&key) else { continue };
-            let o = key.origin();
-            let half = Vec3::new(key.size() as f32, (y1 - y0) as f32, key.size() as f32) / 2.0;
-            let center = (glam::DVec3::new(o.x as f64, y0 as f64, o.y as f64) - cam.pos).as_vec3() + half;
-            if !planes
-                .iter()
-                .all(|pl| pl.dot(center.extend(1.0)) > -(half + Vec3::new(spill as f32, 0.0, spill as f32)).length())
-            {
-                continue;
-            }
-            let lo = [o.x - cam_cube.x * 16, y0 - cam_cube.y * 16, o.y - cam_cube.z * 16];
-            let size = key.size() as i32;
-            let bounds = [lo[0] - spill, lo[1], lo[2] - spill, lo[0] + size + spill, lo[1] + (y1 - y0), lo[2] + size + spill];
-            let near_cubes = [0, 2]
-                .iter()
-                .all(|&k| bounds[k] < masked[1] && bounds[k + 3] > masked[0]);
-            let covered = near_cubes && self.lod_coverage_flag && terrain.ground_covered(key, (y0, y1), spill, cam_cube);
-            // A block of margin: the tiles are drawn a little lower than their records say.
-            let extent = half + Vec3::ONE + Vec3::new(spill as f32, 0.0, spill as f32);
-            let seen = seen_sides(center - extent, center + extent);
-            let pad = if key.level == 0 { crate::gpu_layout::lod_face::DETAIL_PAD as i32 / 16 } else { 0 };
-            let origin =
-                [o.x / 16 - cam_cube.x - pad, -cam_cube.y, o.y / 16 - cam_cube.z - pad, crate::gpu_layout::lod_draw_data(key.level, fade)];
-            use super::lod::{ALWAYS, BESIDE_CUBES, FOREST, PLANTS, SURFACE};
-            let mut draw = |layer: u8, s: u32, len: u32| {
-                self.lod_drawn += len as u64;
-                let mut origin = origin;
-                if layer == 0 && covered {
-                    origin[3] |= 1 << crate::gpu_layout::lod_draw::COVERED_SHIFT;
-                }
-                let args =
-                    DrawIndexedArgs { indices: len * 6, instances: 1, first_index: 0, vertex_offset: (s * 4) as i32, first_instance: 0 };
-                lod.push(((3, layer, a.page, args, origin, center), bounds));
-            };
-            let groups = counts[ALWAYS].iter().zip(seen).chain(
-                counts[BESIDE_CUBES]
-                    .iter()
-                    .zip(seen.map(|s| s && near_cubes)),
-            );
-            runs(a.offset, groups, |s, len| draw(0, s, len));
-            let surface_at = a.offset
-                + counts[ALWAYS]
-                    .iter()
-                    .chain(&counts[BESIDE_CUBES])
-                    .sum::<u32>();
-            runs(surface_at, counts[SURFACE].iter().zip(seen), |s, len| draw(2, s, len));
-            let plants_at = surface_at + counts[SURFACE].iter().sum::<u32>();
-            if counts[PLANTS][0] > 0 {
-                draw(0, plants_at, counts[PLANTS][0]);
-            }
-            if counts[FOREST][0] > 0 {
-                draw(1, plants_at + counts[PLANTS][0], counts[FOREST][0]);
-            }
-        }
+        let coverage_flag = self.lod_coverage_flag;
+        self.lod_drawn = self.lod.records(
+            cam,
+            cam_cube,
+            &planes,
+            |key, heights, spill| coverage_flag && terrain.ground_covered(key, heights, spill, cam_cube),
+            |draw, bounds| lod.push((draw, bounds)),
+        );
         // What is opaque first; see-through surfaces after all of it, in `draw_translucent`.
         lod.sort_by_key(|d| (d.0.1, d.0.2, d.0.5.length_squared().to_bits()));
         let (lod, lod_bounds): (Vec<DrawRecord>, Vec<[i32; 6]>) = lod.into_iter().unzip();
@@ -1580,7 +1425,7 @@ impl WorldRenderer {
         }
         self.emit(list, 0..self.translucent);
         self.far_lod
-            .draw(list, &self.lod_draw, cam_cube, false, |list, pipe, records| self.bind_run(list, pipe, records, obuf));
+            .draw(list, &self.lod.far, &self.lod.draw, cam_cube, false, |list, pipe, records| self.bind_run(list, pipe, records, obuf));
     }
 
     fn invalidate_sun_at(&mut self, cube: IVec3) {
@@ -1628,7 +1473,7 @@ impl WorldRenderer {
             .filter(|_| far_scene.is_some() && self.cache_sun);
         if far_scene.is_some() {
             // The coarse map uses the ready LOD outside the hole reserved for loaded blocks.
-            let radius = if lod_pipes.is_some() && !self.lod_shadow_tiles.is_empty() { (self.lod_shadow_hole / 16 + 2).max(5) } else { 9 };
+            let radius = if lod_pipes.is_some() && !self.lod.shadow_tiles.is_empty() { (self.lod.shadow_hole / 16 + 2).max(5) } else { 9 };
             let extent = IVec3::new(radius, 12, radius);
             lo = lo.max(camera_cube - extent);
             hi = hi.min(camera_cube + extent);
@@ -1674,8 +1519,9 @@ impl WorldRenderer {
             use super::lod::{ALWAYS, BESIDE_CUBES, FOREST, PLANTS, SURFACE};
             let d = view.direction;
             let seen = [d.x > 0.0, d.y > 0.0, d.z > 0.0, d.x < 0.0, d.y < 0.0, d.z < 0.0];
-            for &(key, _) in &self.lod_shadow_tiles {
-                let Some(&(alloc, counts, (y0, y1), spill)) = self.lod.get(&key) else { continue };
+            for &(key, _) in &self.lod.shadow_tiles {
+                let Some(mesh) = self.lod.tiles.get(&key) else { continue };
+                let (alloc, counts, (y0, y1), spill) = (mesh.allocation, mesh.counts, mesh.heights, mesh.spill);
                 let o = key.origin();
                 let half = Vec3::new(key.size() as f32, (y1 - y0) as f32, key.size() as f32) * 0.5;
                 let center = (DVec3::new(o.x as f64, y0 as f64, o.y as f64) - camera).as_vec3() + half;
@@ -1714,19 +1560,20 @@ impl WorldRenderer {
             }
         }
         if let (Some(pipes), Some(scene)) = (lod_pipes, far_scene)
-            && self.far_lod.len() > 0
+            && !self.lod.far.is_empty()
         {
             let eye = glam::DVec2::new(camera.x, camera.z);
             let on_map: Vec<_> = self
-                .lod_shadow_tiles
+                .lod
+                .shadow_tiles
                 .iter()
                 .copied()
                 .filter(|(key, _)| key.distance(eye).0 < 640.0)
                 .collect();
             if !on_map.is_empty() {
                 self.far_lod
-                    .draw_with(list, &on_map, camera_cube, false, pipes[2], |list, pipe, records| {
-                        self.bind_run(list, pipe, records, self.lod_mask.0);
+                    .draw_with(list, &self.lod.far, &on_map, camera_cube, false, pipes[2], |list, pipe, records| {
+                        self.bind_run(list, pipe, records, self.lod.mask(self.empty_lod_mask));
                         list.bind(crate::gpu_layout::bind::world::SCENE, scene);
                     });
             }
@@ -1778,7 +1625,9 @@ impl WorldRenderer {
             list.bind(crate::gpu_layout::bind::world::RAIN_COVER, atmosphere.and_then(|a| a.cover).unwrap_or(dry));
             let cam_cube = crate::world::cube_of(camera.pos.floor().as_ivec3());
             self.far_lod
-                .draw(list, &self.lod_draw, cam_cube, true, |list, pipe, records| self.bind_run(list, pipe, records, origins));
+                .draw(list, &self.lod.far, &self.lod.draw, cam_cube, true, |list, pipe, records| {
+                    self.bind_run(list, pipe, records, origins)
+                });
         }
         let n = self.runs.len();
         if self.buffers.is_some() && self.translucent < n {
@@ -1824,7 +1673,13 @@ impl WorldRenderer {
         list.bind(b::GLOW_MAP, self.glow);
         list.bind(b::TEX_SHADER, self.tex_shader);
         list.bind(b::SCENE, scene);
-        list.bind(b::LOD_MASK, self.lod_mask.0);
+        let ready = self
+            .coverage
+            .get(&self.primary_dimension)
+            .and_then(|c| c.buffer)
+            .map_or(self.empty_lod_mask, |(id, _)| id);
+        list.bind(b::READY_CHUNKS, ready);
+        list.bind(b::LOD_MASK, self.lod.mask(self.empty_lod_mask));
         list.bind(b::SOLID, self.solid.buf);
         list.bind(b::SUN_DEPTH, self.sun_depth.unwrap_or(scene));
     }

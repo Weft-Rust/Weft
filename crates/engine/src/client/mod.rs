@@ -1,5 +1,6 @@
 mod acoustics;
 pub mod camera;
+pub mod chunk_coverage;
 mod client_dim;
 pub mod ctm;
 pub mod entity_render;
@@ -1209,7 +1210,7 @@ impl Client {
     /// Distant terrain: tiles shown, made, their quads, asked for and not back.
     pub fn lod_stats(&self) -> (usize, usize, usize, usize) {
         let (made, quads) = self.render.lod_counts();
-        (self.render.lod_draw.len(), made, quads, self.lod.pending())
+        (self.render.lod.draw.len(), made, quads, self.lod.pending())
     }
 
     /// Light around the player made again from nothing, as far as the view reaches.
@@ -3418,6 +3419,7 @@ impl Client {
         signs: &[crate::gpu_layout::GpuBox],
         animate_lod: bool,
     ) -> bool {
+        self.render.far_lod.begin_frame(gpu);
         self.entity_render.local = self.player_id;
         self.entity_render
             .advance_blocks(&mut self.here.showing_blocks);
@@ -3425,6 +3427,23 @@ impl Client {
             self.entity_render.set_skin(gpu, entity, &skin);
         }
         let cam = self.render_camera();
+        if lod::Lod::distance() > 0 {
+            // The worlds drawn this frame: the one the camera is in.
+            let mut worlds = [&mut self.here.world];
+            self.render.coverage.retain(|id, table| {
+                let live = worlds.iter().any(|world| world.dim == *id);
+                if !live {
+                    table.release(gpu);
+                }
+                live
+            });
+            for world in &mut worlds {
+                world
+                    .coverage
+                    .sync(gpu, self.render.coverage.entry(world.dim).or_default());
+            }
+        }
+        self.render.primary_dimension = self.here.world.dim;
         if self.has_world() {
             let remaining = (self.budget * 2).saturating_sub(std::time::Duration::from_secs_f64(self.spent));
             let normal_fov = self.base_camera_fov() * self.player.zoom.max(1.0);
@@ -3432,7 +3451,7 @@ impl Client {
             self.lod.update(
                 gpu,
                 &mut self.render,
-                &mut self.here.world,
+                &self.here.world,
                 textures,
                 self.seed,
                 &lod_cam,
@@ -3704,6 +3723,7 @@ impl Client {
                 .unwrap()
                 .record(gpu, early, &mut self.sun_draws, view, 0, near_reuse);
         }
+        self.here.world.finish_lod_frame();
         self.particles.draw(list, &mut late, scene_buf);
         self.weather_render.draw(
             &mut self.view.weather,

@@ -21,6 +21,14 @@ impl View {
         View { center, radius, up: radius, down: radius.max(air + 8) }
     }
 
+    /// `around`, its `air` counted from the cubes that are here under the center.
+    pub fn over_terrain(center: IVec3, radius: i32, mut is_air: impl FnMut(IVec3) -> bool) -> Self {
+        let air = (1..=Self::air_probe(radius))
+            .take_while(|&d| is_air(center - IVec3::Y * d))
+            .count() as i32;
+        Self::around(center, radius, air)
+    }
+
     /// How many cubes under the center to look at for `around`'s `air`.
     pub fn air_probe(radius: i32) -> i32 {
         2 * radius

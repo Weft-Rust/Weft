@@ -613,24 +613,44 @@ fn shown_by_cubes(pos: vec3<f32>, part: u32) -> bool {
     let half = i32(g.extra.w);
     let col = vec2<i32>(floor(pos.xz / 16.0));
     let d = col - g.cam_cube.xz;
-    if abs(d.x) > half || abs(d.y) > half {
+    let distance = max(abs(d.x), abs(d.y));
+    if distance <= half {
+        let w = 2 * half + 1;
+        let i = u32(((col.y % w) + w) % w * w + ((col.x % w) + w) % w);
+        let words = (u32(w * w) + 31u) / 32u;
+        if (lod_mask[part * words + i / 32u] & (1u << (i % 32u))) != 0u {
+            let header = 2u * words;
+            let layer = i32(floor(pos.y / 16.0)) - bitcast<i32>(lod_mask[header]);
+            let stride = lod_mask[header + 1u];
+            if layer >= 0 && u32(layer) / 32u < stride {
+                let bit = u32(layer);
+                if ((lod_mask[header + 2u + i * stride + bit / 32u] >> (bit % 32u)) & 1u) != 0u {
+                    return true;
+                }
+            }
+        }
+    }
+    // A column that is only partly here holds both cubes that are drawn and cubes still to
+    // come: the tile gives way to exactly the drawn ones.
+    let y = i32(floor(pos.y / 16.0));
+    let group = vec3<i32>(col.x, y >> 5u, col.y);
+    if arrayLength(&ready_chunks) < 3u || any(group < bitcast<vec3<i32>>(ready_chunks[0].xyz)) || any(group > bitcast<vec3<i32>>(ready_chunks[1].xyz)) {
         return false;
     }
-    let w = 2 * half + 1;
-    let i = u32(((col.y % w) + w) % w * w + ((col.x % w) + w) % w);
-    let words = (u32(w * w) + 31u) / 32u;
-    let shown = ((lod_mask[i / 32u + part * words] >> (i % 32u)) & 1u) != 0u;
-    if !shown {
-        return false;
+    let key = bitcast<vec3<u32>>(group);
+    let last = arrayLength(&ready_chunks) - 3u;
+    var i = ((key.x * 73856093u) ^ (key.y * 19349663u) ^ (key.z * 83492791u)) & last;
+    loop {
+        let slot = ready_chunks[2u + i];
+        if slot.w == 0u {
+            return false;
+        }
+        if all(slot.xyz == key) {
+            return (slot.w & (1u << (u32(y) & 31u))) != 0u;
+        }
+        i = (i + 1u) & last;
     }
-    let mask_header = 2u * words;
-    let layer = i32(floor(pos.y / 16.0)) - bitcast<i32>(lod_mask[mask_header]);
-    let stride = lod_mask[mask_header + 1u];
-    if layer < 0 || u32(layer) / 32u >= stride {
-        return false;
-    }
-    let bit = u32(layer);
-    return ((lod_mask[mask_header + 2u + i * stride + bit / 32u] >> (bit % 32u)) & 1u) != 0u;
+    return false;
 }
 
 fn lod_fade_visible(fade: f32, pixel: vec2<f32>) -> bool {

@@ -5450,6 +5450,7 @@ dependencies = [
 name = "weft"
 version = "26.11.8"
 dependencies = [
+ "bytemuck",
  "log",
  "png",
  "rustc-hash 2.1.3",
@@ -5457,6 +5458,7 @@ dependencies = [
  "weft_render",
  "weft_vulkan",
  "weft_wgpu",
+ "winit",
  "winresource",
 ]
 
