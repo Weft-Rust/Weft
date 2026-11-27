@@ -101,10 +101,21 @@ impl Server {
             for &id in &r.entities.surface_holders {
                 let comp = |key| r.entities.comps.get(&(id, key));
                 let Some(view) = comp(surface).and_then(|b| abi::SurfaceView::from_bytes(b)) else { continue };
-                let Some(opening) = comp(light).and_then(|b| crate::opening::Opening::new(c, view, b, abi::through::LIGHT)) else {
+                let Some(link) = comp(light).and_then(|b| crate::opening::linked(b, abi::through::LIGHT)) else { continue };
+                let Some(to) = c.dim_by_key(link.target.dimension) else { continue };
+                // Light goes by cells, so by the grids as the holder says them, whatever their
+                // pose. A structure's space is lit by itself: only the world's own grid has seams.
+                let frame = r.entities.blocks.get(&id).map_or(0, |block| block.frame);
+                if frame != 0 || link.target.frame != 0 {
                     continue;
-                };
-                links.push(Link { space: r.id, view, to: opening.dimension, target: opening.target, rotation: opening.rotation });
+                }
+                links.push(Link {
+                    space: r.id,
+                    view,
+                    to,
+                    target: link.target.position.into(),
+                    rotation: glam::DQuat::from_array(link.rotation).normalize(),
+                });
             }
         }
         // Regions come in no lasting order.

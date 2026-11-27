@@ -1,4 +1,6 @@
-/// A finite planar display. Axes extend from its center to the right and top edges.
+/// A finite planar display. Axes extend from its center to the right and top edges. All three
+/// are in the grid of the holder: the world's, or that of the structure a holding block is part
+/// of, so that a surface on a structure moves and turns with it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SurfaceView {
@@ -167,9 +169,13 @@ impl ViewPose {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SurfaceOutput {
+    /// Asked about a surface, a mod is given the viewer in the grid of the surface's holder, and
+    /// answers in the grid of `frame` in `dimension`: as its `SurfaceLink` has the two sides.
     pub pose: ViewPose,
     pub dimension: u64,
-    /// World-space plane keeping dot(normal, point) + d >= 0. Zero disables clipping.
+    /// The grid `pose` and `clip_plane` are in: the world's own (0), or a structure's.
+    pub frame: u64,
+    /// Plane keeping dot(normal, point) + d >= 0. Zero disables clipping.
     pub clip_plane: [f64; 4],
     pub mapping: u32,
     pub mirror_x: u32,
@@ -194,6 +200,7 @@ impl SurfaceOutput {
 pub struct SurfaceCameraArgs {
     pub client: *mut crate::ClientCtx,
     pub holder: u64,
+    /// The rectangle as the holder has it, and the camera looking at it, in the holder's grid.
     pub surface: SurfaceView,
     pub viewer: ViewPose,
     pub output: SurfaceOutput,

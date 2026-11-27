@@ -18,7 +18,40 @@ enum Aim {
     Menu(DVec3),
 }
 
+impl Dim {
+    /// The rectangle `id` holds, in the grid of its holder, and where that grid stands.
+    pub(super) fn surface(&self, c: &Content, id: u64) -> Option<(abi::SurfaceView, crate::physics::Transform)> {
+        let view = abi::SurfaceView::from_bytes(self.entities.comps.get(&(id, c.ids.surface_view?))?)?;
+        Some((view, self.entities.holder_place(id)?.1))
+    }
+
+    /// The surface `id` holds as an opening for a reader of `through`, in the world: the one
+    /// place the server turns what a holder says in its grid into world coordinates. `far`: where
+    /// the grid of the link's target stands, by dimension and frame (`Server::frame_pose`).
+    pub(super) fn opening(
+        &self,
+        c: &Content,
+        id: u64,
+        through: u32,
+        far: impl FnOnce(u32, u64) -> Option<crate::physics::Transform>,
+    ) -> Option<Opening> {
+        let (view, here) = self.surface(c, id)?;
+        Opening::new(c, view, self.entities.comps.get(&(id, c.ids.surface_link?))?, through, here, far)
+    }
+}
+
 impl Server {
+    /// Where the grid of `frame` stands in dimension `dim`, whichever region its structure is in.
+    pub(super) fn frame_pose(&self, dim: u32, frame: u64) -> Option<crate::physics::Transform> {
+        if frame == 0 {
+            return Some(crate::physics::Transform::default());
+        }
+        self.dims
+            .get(dim as usize)?
+            .entity(frame)
+            .map(Entity::body_place)
+    }
+
     /// Runs `work` in the region holding `pos` of dimension `dim` with player `pi` there for the
     /// while, standing where the opening shows them. What a block or an entity there asks about
     /// who acts on it (who they ride, what they may do, what it costs them) is asked of the
@@ -85,6 +118,12 @@ impl Server {
         if p.pending_transfer.is_some() {
             return None;
         }
+        // Where the far side stands is asked before the player's region is taken.
+        let far = {
+            let src = self.dims[p.dim as usize].entity_region_ref(p.entity)?;
+            let link = crate::opening::linked(src.entities.comps.get(&(via, c.ids.surface_link?))?, abi::through::INTERACTION)?;
+            self.frame_pose(c.dim_by_key(link.target.dimension)?, link.target.frame)?
+        };
         let src = self.dims[p.dim as usize].entity_region(p.entity)?;
         let reach = if matches!(aim, Aim::Actor) {
             src.attribute(0, c, p.entity, crate::registry::attr::ENTITY_REACH, false) + super::ENTITY_SLACK
@@ -96,13 +135,7 @@ impl Server {
             return None;
         }
         let eye = player.pos + DVec3::Y * player.eye(c);
-        let key = c.ids.surface_link?;
-        let surface_key = c.ids.surface_view?;
-        let opening = |id: u64| {
-            let view = abi::SurfaceView::from_bytes(src.entities.comps.get(&(id, surface_key))?)?;
-            Opening::new(c, view, src.entities.comps.get(&(id, key))?, abi::through::INTERACTION)
-        };
-        let link = opening(via)?;
+        let link = src.opening(c, via, abi::through::INTERACTION, |_, _| Some(far))?;
         if link.dimension != dimension {
             return None;
         }
@@ -120,14 +153,20 @@ impl Server {
         if matches!(aim, Aim::Actor) && nearest_actor(src, c, Some(p.entity), eye, look, dist).is_some() {
             return None;
         }
-        for &id in &src.entities.surface_holders {
-            if id != via
-                && opening(id)
-                    .and_then(|o| o.map_ray(eye, look, dist))
-                    .is_some()
-            {
-                return None;
-            }
+        // Another opening hands can go through, nearer along the look: where it leads is not asked.
+        let key = c.ids.surface_link?;
+        let nearer = |id: u64| {
+            let (view, here) = src.surface(c, id)?;
+            crate::opening::linked(src.entities.comps.get(&(id, key))?, abi::through::INTERACTION)?;
+            crate::opening::ray_through(&crate::opening::placed(view, here), eye, look, dist)
+        };
+        if src
+            .entities
+            .surface_holders
+            .iter()
+            .any(|&id| id != via && nearer(id).is_some())
+        {
+            return None;
         }
         Some((link, exit, dir, reach - dist))
     }

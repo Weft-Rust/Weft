@@ -1064,6 +1064,8 @@ impl Client {
                 shown: Vec::new(),
                 seams: FxHashMap::default(),
                 views: FxHashMap::default(),
+                placed: FxHashMap::default(),
+                framed: FxHashMap::default(),
             },
             prediction: None,
             last_transfer_serial: None,
@@ -1771,20 +1773,17 @@ impl Client {
         }
         self.surfaces.target = None;
         self.surfaces.actor = None;
+        // The look goes through openings where they are drawn, as it does to a structure's blocks.
+        self.place_surfaces();
         if !spectator {
             let entity_reach = self.attribute(ENTITY_REACH) as f64;
             let limit = block_dist.min(reach.max(entity_reach));
-
             let opening = self
                 .surfaces
-                .views
-                .iter()
-                .filter_map(|(&id, &view)| {
-                    let bytes = self
-                        .here
-                        .entity_components
-                        .get(&(id, c.ids.surface_link?))?;
-                    let link = crate::opening::Opening::new(c, view, bytes, weft_abi::through::INTERACTION)?;
+                .placed
+                .keys()
+                .filter_map(|&id| {
+                    let link = self.opening(self.here.world.dim, id, weft_abi::through::INTERACTION)?;
                     let ray = link.map_ray(eye, look, limit)?;
                     Some((id, link, ray))
                 })
@@ -3430,6 +3429,7 @@ impl Client {
         recorded: &mut Recorded,
     ) {
         self.begin_frame(gpu);
+        self.place_surfaces();
         let lens = Lens::of(self.render_camera(), frame);
         self.update_lod(gpu, early, frame, textures, lens.cam, animate_lod);
         let mut scene = self.scene(&lens, frame);

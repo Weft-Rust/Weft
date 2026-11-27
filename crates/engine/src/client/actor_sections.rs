@@ -3,7 +3,6 @@ use super::{Client, ClientEntity, remote_scene::RemoteScene};
 use crate::content::content;
 use glam::{DQuat, DVec3};
 use rustc_hash::FxHashMap;
-use weft_abi::SurfaceView;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Half {
@@ -116,12 +115,14 @@ impl Client {
     pub(super) fn actor_sections(&self) -> Sections {
         let mut result = Sections::default();
         let c = content();
-        let Some(key) = c.ids.surface_link else { return result };
-        let mut collect = |dim,
-                           surfaces: &FxHashMap<u64, SurfaceView>,
-                           components: &FxHashMap<(u64, u32), Vec<u8>>,
-                           entities: &FxHashMap<u64, ClientEntity>| {
-            if surfaces.is_empty() {
+        if c.ids.surface_link.is_none() {
+            return result;
+        }
+        let mut collect = |dim, holders: &mut dyn Iterator<Item = u64>, entities: &FxHashMap<u64, ClientEntity>| {
+            let openings: Vec<_> = holders
+                .filter_map(|holder| Some((holder, self.opening(dim, holder, weft_abi::through::BODIES)?)))
+                .collect();
+            if openings.is_empty() {
                 return;
             }
             let actors: Vec<_> = entities
@@ -131,13 +132,8 @@ impl Client {
                 .chain((dim == self.here.world.dim && self.joined).then_some((self.player_id, &self.me)))
                 .map(|(id, e)| (id, e, self.entity_render.section_extents(id, e)))
                 .collect();
-            for (&holder, view) in surfaces {
-                let Some(opening) = components
-                    .get(&(holder, key))
-                    .and_then(|bytes| crate::opening::Opening::new(c, *view, bytes, weft_abi::through::BODIES))
-                else {
-                    continue;
-                };
+            for (holder, opening) in openings {
+                let view = &opening.view;
                 let center = DVec3::from_array(view.center);
                 let r = DVec3::from_array(view.half_right);
                 let u = DVec3::from_array(view.half_up);
@@ -212,10 +208,10 @@ impl Client {
                 }
             }
         };
-        collect(self.here.world.dim, &self.surfaces.views, &self.here.entity_components, &self.here.entities);
+        collect(self.here.world.dim, &mut self.surfaces.placed.keys().copied(), &self.here.entities);
         for (&dim, scene) in &self.surfaces.scenes {
             if dim != self.here.world.dim {
-                collect(dim, &scene.surfaces, &scene.entity_components, &scene.entities);
+                collect(dim, &mut scene.surfaces.keys().copied(), &scene.entities);
             }
         }
         for cuts in result.crossings.values_mut() {

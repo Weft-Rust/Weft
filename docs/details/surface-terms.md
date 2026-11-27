@@ -7,6 +7,8 @@ keeps to them.
 |---|---|---|
 | surface | The rectangle a mod puts in the world with a `SurfaceView` component, and what the mod says about it: what it shows, where it leads. | `weft_abi::surface`, `surface_*` modules |
 | holder | The entity or placed block that carries the surface's components. A surface is known by its holder's id. | `SurfaceView`, view paths |
+| grid, frame | The cells positions are counted in: the world's own, or those a moving structure carries. A frame names a grid: 0 for the world's, else the structure's entity. A surface is said in the grid of its holder. | `weft_abi::Place`, `crate::opening` |
+| place | A position in one grid of one dimension. A link's target is a place. | `weft_abi::Place` |
 | aperture | The surface as the camera sees it: its polygon on the screen after clipping. Only the renderer speaks of apertures. | `world_render::projection`, stencil scopes |
 | opening | The surface as a passage: its rectangle together with the rigid mapping to the other side. Interaction, light and transfer go through openings. | `crate::opening`, `server::opening` |
 | seam | The cells an opening's plane cuts, where the light of its two sides meets. | `world::seam` |

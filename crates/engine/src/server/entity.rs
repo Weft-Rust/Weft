@@ -893,13 +893,27 @@ impl Entities {
         }
     }
 
-    /// Where something that holds components is: an entity, or a block of the world itself.
+    /// Where the grid of `frame` stands: the world's own as it is, a structure's by its entity.
+    /// `None` when the structure is not in this region.
+    pub fn frame_pose(&self, frame: u64) -> Option<physics::Transform> {
+        if frame == 0 {
+            return Some(physics::Transform::default());
+        }
+        self.get(frame).map(Entity::body_place)
+    }
+
+    /// The grid what a holder says of its surface is in, and where that grid stands: of the
+    /// structure a block is part of, the world's own for an entity and for a block of the world.
+    pub fn holder_place(&self, id: u64) -> Option<(u64, physics::Transform)> {
+        let frame = if self.get(id).is_some() { 0 } else { self.blocks.get(&id)?.frame };
+        Some((frame, self.frame_pose(frame)?))
+    }
+
+    /// Where something that holds components is in the world: an entity, or a block.
     pub fn holder_pos(&self, id: u64) -> Option<DVec3> {
         self.get(id).map(|e| e.pos).or_else(|| {
-            self.blocks
-                .get(&id)
-                .filter(|block| block.frame == 0)
-                .map(|block| block.center())
+            let block = self.blocks.get(&id)?;
+            Some(self.frame_pose(block.frame)?.to_world(block.center()))
         })
     }
 

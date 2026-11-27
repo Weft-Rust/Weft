@@ -125,6 +125,17 @@ impl Client {
             None => None,
         };
         let cameras = if own.is_some() { own.as_slice() } else { content.surface_cameras.as_slice() };
+        // A mod is asked in the grid of the holder, as it wrote the rectangle and its link, and
+        // answers in the grid of where it shows: the engine alone knows where the grids stand.
+        let framed = self
+            .surfaces
+            .framed
+            .get(&holder)
+            .filter(|_| client.scene_dimension.is_none());
+        let (surface, viewer) = match (framed, self.surfaces.views.get(&holder)) {
+            (Some(&(_, place)), Some(&held)) => (held, crate::opening::pose_in(viewer, place)),
+            _ => (surface, viewer),
+        };
         let mut args = SurfaceCameraArgs { client: client.raw(), holder, surface, viewer, output: SurfaceOutput::default(), has_output: 0 };
         for &(owner, cb) in cameras {
             crate::host::invoke(owner, cb, &mut args);
@@ -134,14 +145,19 @@ impl Client {
         }
         let enabled = args.has_output != 0 && args.output.valid();
         log::trace!(target:"surface_trace", "frame={} event=output holder={holder} enabled={enabled} target_key={} clip={:?}", self.surfaces.frame, args.output.dimension, args.output.clip_plane);
-        enabled.then_some(args.output)
+        let output = enabled.then_some(args.output)?;
+        if output.frame == 0 {
+            return Some(output);
+        }
+        let place = self.frame_drawn(content.dim_by_key(output.dimension)?, output.frame)?;
+        Some(crate::opening::output_from(output, place))
     }
 
     /// Keep at most one directly reachable, offscreen aperture warm.
     pub(super) fn nearby_offscreen_surface(&self, visible: &[VisibleSurface]) -> Option<u64> {
         let eye = self.render_camera().pos;
         self.surfaces
-            .views
+            .placed
             .iter()
             .filter_map(|(&holder, surface)| {
                 let extent = DVec3::from_array(surface.half_right).abs() + DVec3::from_array(surface.half_up).abs();
@@ -158,7 +174,7 @@ impl Client {
         let output = self.surface_output(
             &mut ClientView::new(Some(self)),
             holder,
-            *self.surfaces.views.get(&holder)?,
+            *self.surfaces.placed.get(&holder)?,
             self.render_camera().view_pose(),
         )?;
         if output.mapping != SurfaceOutput::PROJECTIVE {
@@ -184,7 +200,7 @@ impl Client {
             .scenes
             .get(&dim)
             .filter(|_| dim != self.here.world.dim);
-        let surfaces = remote.map_or(&self.surfaces.views, |s| &s.surfaces);
+        let surfaces = remote.map_or(&self.surfaces.placed, |s| &s.surfaces);
         if surfaces.is_empty() {
             return Vec::new();
         }

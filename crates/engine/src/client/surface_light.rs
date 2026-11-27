@@ -167,13 +167,31 @@ impl Client {
         );
         for (dim, surfaces, components) in sources {
             for (&id, &view) in surfaces {
-                let Some(opening) = components
+                let Some(link) = components
                     .get(&(id, key))
-                    .and_then(|b| crate::opening::Opening::new(c, view, b, weft_abi::through::LIGHT))
+                    .and_then(|b| crate::opening::linked(b, weft_abi::through::LIGHT))
                 else {
                     continue;
                 };
-                links.push(Link { space: dim, view, to: opening.dimension, target: opening.target, rotation: opening.rotation });
+                let Some(to) = c.dim_by_key(link.target.dimension) else { continue };
+                // By cells, so by the grids as the holder says them. A structure's space is lit by
+                // itself, as on the server: only the world's own grid has seams.
+                let frame = self
+                    .here
+                    .showing_blocks
+                    .get(&id)
+                    .filter(|_| dim == self.here.world.dim)
+                    .map_or(0, |block| block.view.frame);
+                if frame != 0 || link.target.frame != 0 {
+                    continue;
+                }
+                links.push(Link {
+                    space: dim,
+                    view,
+                    to,
+                    target: link.target.position.into(),
+                    rotation: glam::DQuat::from_array(link.rotation).normalize(),
+                });
             }
         }
         links.sort_by(|a, b| {
