@@ -15,6 +15,7 @@ use winit::keyboard::{KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::assets::Assets;
+use crate::client::record::{self, Recorded, ViewTarget};
 use crate::client::textures::GameTextures;
 use crate::client::{Client, DragPreview};
 use crate::content::content;
@@ -253,10 +254,8 @@ pub(crate) struct Running {
     list: CommandList,
     /// The button clicked last and when, for double clicks.
     last_button: Option<(String, Instant)>,
-    /// What goes in the world's pass this frame, while it is being made.
-    world_list: CommandList,
-    /// What is drawn over the world after its depth was taken (`Client::render`).
-    after_list: CommandList,
+    /// The world as recorded this frame (`Client::render`), until it is put in its passes.
+    recorded: Recorded,
     input: Input,
     touches: crate::touch::Touches,
     /// The phone's keyboard is up (`soft_keyboard`).
@@ -536,8 +535,7 @@ impl App {
             depth,
             list: CommandList::default(),
             last_button: None,
-            world_list: CommandList::default(),
-            after_list: CommandList::default(),
+            recorded: Recorded::default(),
             input,
             touches: Default::default(),
             keyboard: false,
@@ -2969,10 +2967,6 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
             }
         }
     }
-    let clear = r
-        .game
-        .as_ref()
-        .map_or([0.02, 0.02, 0.03, 1.0], |g| g.client.fog_color());
     // Screen effects need the world in an image they can read, and so does stretching it.
     r.post.active = r
         .game
@@ -2981,7 +2975,11 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         .map_or(Vec::new(), |g| g.client.environment.post.clone());
     let world = world_frame(r, info);
     let post = r.game.is_some() && (r.post.on() || (world.width, world.height) != (info.width, info.height));
-    let world_target = if post { Target::Texture(r.post.scene_target(&mut *r.gpu, world.width, world.height)) } else { Target::Surface };
+    let world_target = ViewTarget {
+        color: if post { Target::Texture(r.post.scene_target(&mut *r.gpu, world.width, world.height)) } else { Target::Surface },
+        depth: r.depth.0,
+        size: [r.depth.1, r.depth.2],
+    };
     if let Some(g) = &mut r.game {
         g.client
             .gpu_terrain
@@ -2993,38 +2991,15 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         g.client.update_wires(&mut *r.gpu, &r.textures);
     }
     // What the world's draws go by has to be done before its pass, and is known only making them.
-    let (mut world_list, mut after) = (std::mem::take(&mut r.world_list), std::mem::take(&mut r.after_list));
-    world_list.clear();
-    after.clear();
-    let atmosphere = if let Some(g) = &mut r.game {
+    if let Some(g) = &mut r.game {
         let signs = crate::sign_text::boxes(&g.client, &mut r.ui, &mut *r.gpu, &r.assets, &r.lang, &r.textures);
         g.client
-            .render(&mut *r.gpu, &mut world_list, &mut after, &mut r.list, &world, &r.textures, &signs, r.entering.is_none())
+            .render(&mut *r.gpu, &mut r.list, &world, &r.textures, &signs, r.entering.is_none(), &mut r.recorded);
     } else {
-        false
-    };
-    r.list
-        .push(Cmd::BeginPass { color: Some((world_target, Some(clear))), depth: Some((r.depth.0, Some(0.0))) });
-    r.list.append(&mut world_list);
-    r.list.push(Cmd::EndPass);
-    // Between passes: a tiled GPU (phones) draws a pass all at once, so a mark inside one tells
-    // nothing there.
-    r.list.push(Cmd::Mark);
-    // The solid world's depth: clouds and the hand would hide chunks behind them in the next frame.
-    if let Some(g) = &mut r.game {
-        g.client
-            .render
-            .occlusion
-            .take_depth(&mut *r.gpu, &mut r.list, r.depth.0, [r.depth.1, r.depth.2], atmosphere);
-        g.client.sample_atmosphere(&mut r.list);
+        r.recorded.clear = [0.02, 0.02, 0.03, 1.0];
     }
-    if !after.cmds.is_empty() {
-        r.list
-            .push(Cmd::BeginPass { color: Some((world_target, None)), depth: Some((r.depth.0, None)) });
-        r.list.append(&mut after);
-        r.list.push(Cmd::EndPass);
-    }
-    (r.world_list, r.after_list) = (world_list, after);
+    let occlusion = r.game.as_mut().map(|g| &mut g.client.render.occlusion);
+    record::play(&mut r.list, &mut *r.gpu, occlusion, &world_target, &mut r.recorded);
     if post {
         r.post.apply(&mut *r.gpu, &mut r.list, info);
     } else {

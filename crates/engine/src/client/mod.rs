@@ -15,6 +15,7 @@ pub mod models;
 pub mod modui;
 pub mod particles;
 mod receive;
+pub mod record;
 pub mod sky;
 mod structure_effects;
 mod sun_shadow;
@@ -45,6 +46,8 @@ use crate::ui::text::{Arg, Msg};
 use crate::world::{GameMode, Pose};
 pub use client_dim::ClientDim;
 use entity_render::EntityRenderer;
+use record::Recorded;
+use sun_shadow::SunFit;
 use textures::GameTextures;
 pub use view_state::ViewState;
 use world::ClientWorld;
@@ -3404,21 +3407,29 @@ impl Client {
         [a.cos() as f32, a.sin() as f32, 0.0, 0.0]
     }
 
-    /// `list` goes in the world's pass, `early` before it.
-    /// The world into `list`; into `after` what is drawn over it once the depth of the solid world
-    /// has been taken for the next frame's occlusion culling: the sky, clouds, translucent
-    /// things, particles, weather and the hand, none of which hide what is behind them for good.
+    /// A frame of the world into `recorded` (`record::play` puts it in its passes), `early` before
+    /// them: what a frame does once, then the world as the camera sees it.
     pub fn render(
         &mut self,
         gpu: &mut dyn Backend,
-        list: &mut CommandList,
-        after: &mut CommandList,
         early: &mut CommandList,
         frame: &FrameInfo,
         textures: &GameTextures,
         signs: &[crate::gpu_layout::GpuBox],
         animate_lod: bool,
-    ) -> bool {
+        recorded: &mut Recorded,
+    ) {
+        self.begin_frame(gpu);
+        let cam = self.render_camera();
+        self.update_lod(gpu, early, frame, textures, cam, animate_lod);
+        let mut scene = self.scene(&cam, frame);
+        let sun = self.fit_sun(gpu, &cam, &mut scene);
+        self.record_world(gpu, early, frame, textures, cam, scene, sun, signs, recorded);
+        self.here.world.finish_lod_frame();
+    }
+
+    /// What a frame starts with, whatever is drawn in it.
+    fn begin_frame(&mut self, gpu: &mut dyn Backend) {
         self.render.far_lod.begin_frame(gpu);
         self.entity_render.local = self.player_id;
         self.entity_render
@@ -3426,7 +3437,6 @@ impl Client {
         for (entity, skin) in std::mem::take(&mut self.entity_render.skin_pending) {
             self.entity_render.set_skin(gpu, entity, &skin);
         }
-        let cam = self.render_camera();
         if lod::Lod::distance() > 0 {
             // The worlds drawn this frame: the one the camera is in.
             let mut worlds = [&mut self.here.world];
@@ -3444,6 +3454,18 @@ impl Client {
             }
         }
         self.render.primary_dimension = self.here.world.dim;
+    }
+
+    /// Brings the distant terrain around `cam` up to date.
+    fn update_lod(
+        &mut self,
+        gpu: &mut dyn Backend,
+        early: &mut CommandList,
+        frame: &FrameInfo,
+        textures: &GameTextures,
+        cam: Camera,
+        animate_lod: bool,
+    ) {
         if self.has_world() {
             let remaining = (self.budget * 2).saturating_sub(std::time::Duration::from_secs_f64(self.spent));
             let normal_fov = self.base_camera_fov() * self.player.zoom.max(1.0);
@@ -3464,7 +3486,11 @@ impl Client {
                 animate_lod,
             );
         }
-        let mut scene = self.scene(&cam, frame);
+    }
+
+    /// Fits the sun's maps around `cam` and sets them in `scene`; decides which of them this
+    /// frame draws again.
+    fn fit_sun(&mut self, gpu: &mut dyn Backend, cam: &Camera, scene: &mut Scene) -> SunFit {
         let cached = self.render.cache_sun;
         if self
             .sun_shadow
@@ -3525,6 +3551,79 @@ impl Client {
             && (self.dead || self.mode.has(crate::tag_bits::game_mode::NO_INTERACT));
         let near_update =
             sun.filter(|&view| !near_reuse || !self.render.sun_cache_valid(0) || self.sun_shadow.as_ref().unwrap().needs_map(view, 0));
+        SunFit { sun, far_sun, depth, near_reuse, near_update }
+    }
+
+    /// What the terrain casts on the sun's maps: on the far ones into `early`, on the near one
+    /// into `sun_draws`, recorded once the actors have added what they cast.
+    /// After `WorldRenderer::draw`: it binds what that left.
+    fn cast_sun(
+        &mut self,
+        gpu: &mut dyn Backend,
+        early: &mut CommandList,
+        frame: &FrameInfo,
+        cam: Camera,
+        scene: Scene,
+        near_update: Option<sun_shadow::SunView>,
+        far_sun: Option<[sun_shadow::SunView; 2]>,
+        frames: &[(u64, physics::Transform)],
+    ) {
+        self.sun_draws.clear();
+        if let Some(view) = near_update {
+            self.render
+                .draw_sun(gpu, &mut self.sun_draws, frame.slot, cam.pos, view, frames, None);
+        }
+        if let Some(views) = far_sun {
+            let shadows = self.sun_shadow.as_mut().unwrap();
+            for (slot, view) in views.into_iter().enumerate() {
+                if slot == 1 && views[0].direction == view.direction {
+                    continue;
+                }
+                let map = slot + 1;
+                let reusable = self.render.sun_cacheable(view.range);
+                if reusable && self.render.sun_cache_valid(map) && !shadows.needs_map(view, map) {
+                    continue;
+                }
+                let far_scene = crate::gpu_layout::frame_buffer(
+                    gpu,
+                    &mut self.sun_far_views[slot],
+                    frame.slot,
+                    1,
+                    size_of::<Scene>() as u64,
+                    weft_render::usage::STORAGE,
+                    "far sun view",
+                );
+                let caster = Scene { sun_view: view.matrix.to_cols_array_2d(), ..scene };
+                gpu.mapped(far_scene)[..size_of::<Scene>()].copy_from_slice(bytemuck::bytes_of(&caster));
+                self.sun_far_draws.clear();
+                self.render
+                    .draw_sun(gpu, &mut self.sun_far_draws, frame.slot, cam.pos, view, &[], Some((map, far_scene)));
+                shadows.record(gpu, early, &mut self.sun_far_draws, view, map, reusable);
+            }
+        }
+    }
+
+    /// The world as `cam` sees it, `scene` what its passes go by.
+    /// Its solid part is `list`; `after` is what is drawn over it once the depth of the solid world
+    /// has been taken for the next frame's occlusion culling: the sky, clouds, translucent
+    /// things, particles, weather and the hand, none of which hide what is behind them for good.
+    fn record_world(
+        &mut self,
+        gpu: &mut dyn Backend,
+        early: &mut CommandList,
+        frame: &FrameInfo,
+        textures: &GameTextures,
+        cam: Camera,
+        mut scene: Scene,
+        sun: SunFit,
+        signs: &[crate::gpu_layout::GpuBox],
+        recorded: &mut Recorded,
+    ) {
+        let Recorded { clear, opaque: list, air, over: after, wants_depth } = recorded;
+        list.clear();
+        after.clear();
+        *clear = self.fog_color();
+        let SunFit { sun, far_sun, depth, near_reuse, near_update } = sun;
         while self.scene_bufs.len() < gpu.frames_in_flight() {
             self.scene_bufs.push(gpu.create_buffer(
                 size_of::<Scene>() as u64,
@@ -3557,39 +3656,7 @@ impl Client {
             .collect();
         self.render
             .draw(gpu, list, early, frame, &cam, scene_buf, &self.lod, &frames, &lights, &dry, depth);
-        self.sun_draws.clear();
-        if let Some(view) = near_update {
-            self.render
-                .draw_sun(gpu, &mut self.sun_draws, frame.slot, cam.pos, view, &frames, None);
-        }
-        if let Some(views) = far_sun {
-            let shadows = self.sun_shadow.as_mut().unwrap();
-            for (slot, view) in views.into_iter().enumerate() {
-                if slot == 1 && views[0].direction == view.direction {
-                    continue;
-                }
-                let map = slot + 1;
-                let reusable = self.render.sun_cacheable(view.range);
-                if reusable && self.render.sun_cache_valid(map) && !shadows.needs_map(view, map) {
-                    continue;
-                }
-                let far_scene = crate::gpu_layout::frame_buffer(
-                    gpu,
-                    &mut self.sun_far_views[slot],
-                    frame.slot,
-                    1,
-                    size_of::<Scene>() as u64,
-                    weft_render::usage::STORAGE,
-                    "far sun view",
-                );
-                let caster = Scene { sun_view: view.matrix.to_cols_array_2d(), ..scene };
-                gpu.mapped(far_scene)[..size_of::<Scene>()].copy_from_slice(bytemuck::bytes_of(&caster));
-                self.sun_far_draws.clear();
-                self.render
-                    .draw_sun(gpu, &mut self.sun_far_draws, frame.slot, cam.pos, view, &[], Some((map, far_scene)));
-                shadows.record(gpu, early, &mut self.sun_far_draws, view, map, reusable);
-            }
-        }
+        self.cast_sun(gpu, early, frame, cam, scene, near_update, far_sun, &frames);
         let lit: Vec<u32> = frames
             .iter()
             .map(|(id, _)| {
@@ -3723,7 +3790,6 @@ impl Client {
                 .unwrap()
                 .record(gpu, early, &mut self.sun_draws, view, 0, near_reuse);
         }
-        self.here.world.finish_lod_frame();
         self.particles.draw(list, &mut late, scene_buf);
         self.weather_render.draw(
             &mut self.view.weather,
@@ -3743,11 +3809,8 @@ impl Client {
         after.append(&mut hand_late);
         (self.late, self.hand_late) = (late, hand_late);
         after.push(weft_render::Cmd::Mark);
-        world_depth.is_some()
-    }
-
-    pub(crate) fn sample_atmosphere(&mut self, list: &mut CommandList) {
-        self.view.sky.sample_atmosphere(list);
+        *wants_depth = world_depth.is_some();
+        self.view.sky.sample_atmosphere(air);
     }
 
     pub fn fog_color(&self) -> [f32; 4] {

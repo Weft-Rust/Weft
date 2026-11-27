@@ -41,6 +41,19 @@ pub(super) struct SunView {
     key: SunKey,
 }
 
+/// The sun's maps as fitted for a frame (`Client::fit_sun`).
+pub(super) struct SunFit {
+    /// The near map's view, where the sun casts shadows at all.
+    pub sun: Option<SunView>,
+    pub far_sun: Option<[SunView; 2]>,
+    /// The maps' samples, for what is drawn to read.
+    pub depth: Option<BufferId>,
+    /// The near map may be kept for a later frame.
+    pub near_reuse: bool,
+    /// The near map's view when it is drawn again this frame.
+    pub near_update: Option<SunView>,
+}
+
 impl SunView {
     pub fn direction(sun: [f32; 4]) -> Option<Vec3> {
         let direction = Vec3::from_array([sun[0], sun[1], sun[2]]);
