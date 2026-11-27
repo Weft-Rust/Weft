@@ -3,7 +3,7 @@
 //! only the pixels no block covers pay for it; stars are made in the vertex shader from their
 //! number and need no buffer at all.
 
-use glam::{IVec3, Mat3, Vec3};
+use glam::{IVec3, Mat3, Vec3, Vec4Swizzles};
 use rustc_hash::FxHashMap;
 use weft_abi::entry_kind as ek;
 use weft_abi::sky_kind;
@@ -130,12 +130,18 @@ pub fn warmed_by_glows(dim: usize, d: &DimensionDef, time: f64, fog: Vec3, forwa
 
 /// Directions through the screen's middle and one screen unit right and up of it. From the eye:
 /// bobbing moves the camera by more than the near plane is away from it.
-pub(crate) fn screen_rays(lens: &Lens) -> (Vec3, Vec3, Vec3) {
-    let view = lens.cam.view();
-    let inverse = (lens.projection * view).inverse();
-    let eye = view.inverse().w_axis.truncate();
-    // Reversed depth: any point on the near plane gives the ray through a screen position.
-    let ray = |x: f32, y: f32| inverse.project_point3(Vec3::new(x, y, 1.0)) - eye;
+/// A ray through the screen at (x, y) is their sum weighted by x and y: the three are laid out
+/// so that this holds. Where a direction falls on the screen goes by the x, y and w rows of the
+/// projection alone, and they are solved from those. The depth row has no say: a lens whose
+/// near plane is tilted to end the picture at an opening (a view through a surface) has the
+/// rays of the same lens uncut, and one cropped to a part of the picture has those of its part.
+/// Points of a tilted near plane, which the rays were once drawn through, are not laid out so.
+pub fn screen_rays(lens: &Lens) -> (Vec3, Vec3, Vec3) {
+    let m = lens.projection * lens.cam.view();
+    // Of a direction d: where it falls is (row x · d, row y · d) / (row w · d).
+    let rows = Mat3::from_cols(m.x_axis.xyw(), m.y_axis.xyw(), m.z_axis.xyw());
+    let rays = rows.inverse();
+    let ray = |x: f32, y: f32| rays * Vec3::new(x, y, 1.0);
     (ray(0.0, 0.0), ray(1.0, 0.0), ray(0.0, 1.0))
 }
 
