@@ -167,12 +167,48 @@ pub trait Message {
     fn kind(&self) -> usize;
 }
 
+/// What a message is about, for when server and client are not in the same world: the server
+/// has moved the player and the client has not heard yet, or the other way round. Written before
+/// each variant in `messages!`, in lower case.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    /// The world of the dimension id in the message: right for that world whenever it arrives.
+    Dim,
+    /// The world the client shows as the message is sent, which the message does not name.
+    World,
+    /// The player's own body: how it moves and where it looks.
+    Body,
+    /// Where the player is altogether: entering the game, a teleport, death.
+    Session,
+    /// No world: chat, menus, inventories, settings, who is online.
+    Global,
+}
+
+/// The `Scope` a word before a variant stands for.
+macro_rules! scope {
+    (dim) => {
+        Scope::Dim
+    };
+    (world) => {
+        Scope::World
+    };
+    (body) => {
+        Scope::Body
+    };
+    (session) => {
+        Scope::Session
+    };
+    (global) => {
+        Scope::Global
+    };
+}
+
 /// A message enum and everything that follows from its variants: the wire tag of each (its
-/// position), names in traffic counters, the encoding. Variants are a unit, one value or named
-/// fields.
+/// position), names in traffic counters, the encoding, what it is about. Variants are a unit, one
+/// value or named fields, each after its scope (`scope!`): there is no default.
 macro_rules! messages {
     ($(#[$em:meta])* pub enum $msg:ident: $tag:ident, to_server = $to_server:expr; {
-        $($(#[$vm:meta])* $v:ident $(($t:ty))? $({ $($f:ident: $ft:ty),* $(,)? })?),* $(,)?
+        $($(#[$vm:meta])* $s:ident $v:ident $(($t:ty))? $({ $($f:ident: $ft:ty),* $(,)? })?),* $(,)?
     }) => {
         $(#[$em])*
         pub enum $msg {
@@ -186,6 +222,20 @@ macro_rules! messages {
 
         impl $tag {
             pub const ALL: &'static [$tag] = &[$($tag::$v),*];
+
+            pub const fn scope(self) -> Scope {
+                match self {
+                    $($tag::$v => scope!($s),)*
+                }
+            }
+        }
+
+        impl $msg {
+            pub fn scope(&self) -> Scope {
+                match self {
+                    $($msg::$v { .. } => scope!($s),)*
+                }
+            }
         }
 
         impl Message for $msg {
@@ -428,122 +478,123 @@ messages! {
     #[derive(Clone)]
     pub enum ToClient: ClientTag, to_server = false; {
         /// Where to stream and draw the world while the player is still absent.
-        PrepareJoin { dim: u32, pos: DVec3, seed: u64, look: [f32; 2] },
+        session PrepareJoin { dim: u32, pos: DVec3, seed: u64, look: [f32; 2] },
         /// The player has entered the prepared world and can now act.
-        Welcome { player: u64, vel: DVec3, selected: u32, flying: bool },
+        session Welcome { player: u64, vel: DVec3, selected: u32, flying: bool },
         /// `edit`: sent again because blocks in it changed (shown whole, at once), not loading.
         /// `frame`: the body it is a cube of, in that body's coordinates; 0 for the world.
-        Cube { dim: u32, frame: u64, pos: IVec3, cube: Arc<Cube>, edit: bool },
-        Unload { dim: u32, pos: IVec3 },
+        dim Cube { dim: u32, frame: u64, pos: IVec3, cube: Arc<Cube>, edit: bool },
+        dim Unload { dim: u32, pos: IVec3 },
         /// Cubes in view that differ from generation (saved, or changed while loaded): the
         /// client does not generate them and waits for them to be sent.
-        Saved { dim: u32, cubes: Vec<IVec3> },
+        dim Saved { dim: u32, cubes: Vec<IVec3> },
         /// Area edits of the dimension (`AreaFill::spec`): `all` replaces what the client has,
         /// otherwise they come after it. Clients make them on what they generate.
-        Edits { dim: u32, specs: Vec<String>, all: bool },
+        dim Edits { dim: u32, specs: Vec<String>, all: bool },
         /// Columns of dimension `dim` that differ from the terrain, for distant terrain (`top`
         /// `u32::MAX` for one that doesn't any more); `all`: every one there is.
-        LodColumns { dim: u32, all: bool, cols: Vec<LodColumn> },
+        dim LodColumns { dim: u32, all: bool, cols: Vec<LodColumn> },
         /// Of the world, or of body `frame`.
         /// `extras`: what else is in cells, after `changes` (which take it away).
-        Blocks { dim: u32, frame: u64, changes: Vec<(IVec3, u32)>, extras: Vec<(IVec3, crate::world::placement::CellLayout)> },
+        dim Blocks { dim: u32, frame: u64, changes: Vec<(IVec3, u32)>, extras: Vec<(IVec3, crate::world::placement::CellLayout)> },
         /// What moving bodies' lights give cells of the world besides what is there, for a client
         /// to work out light as the server would: (cell, its light), none taking it away.
-        BodyGlow { dim: u32, cells: Vec<(IVec3, [u8; 3])> },
+        dim BodyGlow { dim: u32, cells: Vec<(IVec3, [u8; 3])> },
         /// The world's light on body `frame`, by its cubes.
-        BodyLight { frame: u64, lights: Vec<(IVec3, u32)> },
+        world BodyLight { frame: u64, lights: Vec<(IVec3, u32)> },
         /// Dry sections of a body's hull, as local half-open box bounds.
-        BodyAir { frame: u64, boxes: Vec<(IVec3, IVec3)> },
+        world BodyAir { frame: u64, boxes: Vec<(IVec3, IVec3)> },
         /// Power of pieces of wire: (cell, face, level), of the world or of body `frame`.
-        Signals { dim: u32, frame: u64, changes: Vec<(crate::wire::Site, u8, u8)> },
+        dim Signals { dim: u32, frame: u64, changes: Vec<(crate::wire::Site, u8, u8)> },
         /// The dimension's time of day, the ticks it ran (what entity effects end by, unlike the time
         /// `/time set` moves), its weather (`registry::WeatherDef` by id) and the ticks a second the
-        /// server runs at.
-        Clock { dim: u32, time: u64, ticks: u64, weather: u32, rate: u32 },
+        /// server runs at. The rate is the server's, the same in every `Clock`: a client takes it
+        /// whichever dimension the rest is of, so it is right whenever it comes too.
+        dim Clock { dim: u32, time: u64, ticks: u64, weather: u32, rate: u32 },
         /// `frame`: the solid body it was put on and the position relative to that body (clients
         /// draw bodies ahead of the server, so only the relative position is right for them).
-        Teleport { dim: u32, pos: DVec3, frame: Option<(u64, DVec3)> },
-        Spawn(Vec<EntityView>),
+        session Teleport { dim: u32, pos: DVec3, frame: Option<(u64, DVec3)> },
+        world Spawn(Vec<EntityView>),
         /// Moves of one server tick (its number: clients time the moves by it, not by when they
         /// arrive).
-        Moves { tick: u64, moves: Vec<Move> },
+        world Moves { tick: u64, moves: Vec<Move> },
         /// Entities out of sight, and whether they were killed (they play the death animation).
-        Despawn(Vec<(u64, bool)>),
-        BlockViews { dim: u32, changed: Vec<BlockView>, removed: Vec<u64> },
-        SpaceLanded { dim: u32, frame: u64, destination: u64, cubes: Vec<IVec3> },
+        world Despawn(Vec<(u64, bool)>),
+        dim BlockViews { dim: u32, changed: Vec<BlockView>, removed: Vec<u64> },
+        dim SpaceLanded { dim: u32, frame: u64, destination: u64, cubes: Vec<IVec3> },
         /// Items picked up: (item entity, who took it). They fly to the taker before going.
-        Taken(Vec<(u64, u64)>),
+        world Taken(Vec<(u64, u64)>),
         /// A use (right click) did something: the arm swings, and dips if the held item was used.
-        Swing { used_item: bool, off_hand: bool },
+        global Swing { used_item: bool, off_hand: bool },
         /// Everyone online, sent when someone joins or leaves.
-        Players(Vec<PlayerListEntry>),
+        global Players(Vec<PlayerListEntry>),
         /// Own inventory: (slot, stack) for changed slots.
-        Inventory(Vec<(u32, ItemStack)>),
+        global Inventory(Vec<(u32, ItemStack)>),
         /// Own synced components: (component id, bytes).
-        Components(Vec<(u32, Vec<u8>)>),
+        global Components(Vec<(u32, Vec<u8>)>),
         /// A hit knocks the player back, `away` being flat and of length 1 (`physics::knock`).
-        Knock { push: [f32; 3] },
+        body Knock { push: [f32; 3] },
         /// Velocity change in blocks per tick (a mod's push, a sprinting hit).
-        Velocity { add: [f32; 3] },
+        body Velocity { add: [f32; 3] },
         /// A mod set the player's velocity, in blocks per tick.
-        SetVelocity([f32; 3]),
+        body SetVelocity([f32; 3]),
         /// A mod turned the player: yaw and pitch in radians.
-        Look([f32; 2]),
+        body Look([f32; 2]),
         /// A mod made the player fly or stop.
-        Flying(bool),
+        body Flying(bool),
         /// A mod put this hotbar slot in the player's hand.
-        Selected(u32),
+        global Selected(u32),
         /// Mining that block is not allowed (`action::BREAK_BLOCK`).
-        BreakRefused { frame: u64, pos: IVec3 },
+        world BreakRefused { frame: u64, pos: IVec3 },
         /// Holding the use button started on an item that takes this many ticks, or it ended.
         /// Ticks it takes, and whether in the other hand.
-        Using(Option<(u32, bool)>),
+        global Using(Option<(u32, bool)>),
 
 
         /// Someone else's arm swings: a hit, a use, mining.
         /// Who, and whether with the other hand.
-        EntitySwing { id: u64, off: bool },
+        world EntitySwing { id: u64, off: bool },
         /// Who is mining what, besides this player.
-        Cracks(Vec<Crack>),
+        world Cracks(Vec<Crack>),
         /// A sprinting hit landed, which ends the sprint.
-        StopSprint,
+        body StopSprint,
         /// Camera mode `mode` (`u32::MAX`: the player's own again), `locked` till told; the
         /// change over `transition` seconds (NaN: the mode's).
-        Camera { mode: u32, locked: bool, transition: f32, easing: u32 },
+        global Camera { mode: u32, locked: bool, transition: f32, easing: u32 },
         /// `block`: the state it was opened on (0: none), `name`: what it belongs to is called.
-        OpenMenu { kind: u32, window: u32, slots: u32, owner: u64, block: u32, name: String },
-        MenuSlots(Vec<(u32, ItemStack)>),
+        global OpenMenu { kind: u32, window: u32, slots: u32, owner: u64, block: u32, name: String },
+        global MenuSlots(Vec<(u32, ItemStack)>),
         /// The held stack and how many of it can go into each menu slot.
-        Cursor { stack: ItemStack, targets: Vec<DragSlot> },
-        CloseMenu,
-        Died,
+        global Cursor { stack: ItemStack, targets: Vec<DragSlot> },
+        global CloseMenu,
+        session Died,
         /// Formatted by the client in its own language.
-        Show(Shown),
+        global Show(Shown),
         /// The answer to `ToServer::Command` `id`, for whoever ran it rather than the chat.
-        CommandReply { id: u32, lines: Vec<crate::ui::text::Msg> },
-        Disconnect(String),
-        Gizmos(Vec<GizmoShape>),
+        global CommandReply { id: u32, lines: Vec<crate::ui::text::Msg> },
+        global Disconnect(String),
+        world Gizmos(Vec<GizmoShape>),
         /// Mod channel message (`Host::reg_packet`).
-        Packet { channel: u32, data: Vec<u8> },
+        global Packet { channel: u32, data: Vec<u8> },
         /// Components of other entities: (entity, component id, bytes).
-        SharedComponents(Vec<(u64, u32, Vec<u8>)>),
-        Particles(Vec<weft_abi::ParticleBurst>),
+        world SharedComponents(Vec<(u64, u32, Vec<u8>)>),
+        world Particles(Vec<weft_abi::ParticleBurst>),
         /// The server's values of `SYNCED` settings: (config id, value).
-        Configs(Vec<(u32, f64)>),
+        global Configs(Vec<(u32, f64)>),
         /// Sound events: (event, position, volume, pitch or 0).
-        Sounds(Vec<(u32, Option<DVec3>, f32, f32)>),
+        world Sounds(Vec<(u32, Option<DVec3>, f32, f32)>),
         /// Keyframe animations started on entities: (entity, name, looping); empty name = none.
-        PlayAction(Vec<(u64, String, bool)>),
+        world PlayAction(Vec<(u64, String, bool)>),
         /// A player's own skin (PNG), for their entity.
-        Skin { entity: u64, skin: Skin },
+        global Skin { entity: u64, skin: Skin },
         /// A player's own model, for their entity.
-        Avatar { entity: u64, avatar: AvatarData },
+        global Avatar { entity: u64, avatar: AvatarData },
         /// That player left: what they brought can go.
-        PlayerGone { entity: u64 },
-        ControllerEdit { controller: u64, face: u8, data: Vec<u8> },
-        HelmProfile { mount: u64, controller: u64, data: Vec<u8> },
-        BodyGrab(Option<u64>),
-        Lightning(Lightning),
+        global PlayerGone { entity: u64 },
+        world ControllerEdit { controller: u64, face: u8, data: Vec<u8> },
+        world HelmProfile { mount: u64, controller: u64, data: Vec<u8> },
+        world BodyGrab(Option<u64>),
+        dim Lightning(Lightning),
     }
 }
 
@@ -551,77 +602,80 @@ messages! {
     #[derive(Clone)]
     pub enum ToServer: ServerTag, to_server = true; {
         /// `key`: the player's public key, their identity across sessions and addresses.
-        Join { name: String, key: String },
+        global Join { name: String, key: String },
         /// The scene is ready and controls can be given to the player.
-        Ready,
+        global Ready,
         /// `frame`: the body it rides and its position relative to that body as the client shows it
         /// (the client shows bodies behind the server; only the relative position agrees).
         /// `jumped`: it jumped since the last one.
-        Move { pos: DVec3, vel: DVec3, yaw: f32, pitch: f32, on_ground: bool, pose: crate::world::Pose, sprint: bool, flying: bool, jumped: bool, frame: Option<(u64, DVec3)> },
+        world Move { pos: DVec3, vel: DVec3, yaw: f32, pitch: f32, on_ground: bool, pose: crate::world::Pose, sprint: bool, flying: bool, jumped: bool, frame: Option<(u64, DVec3)> },
         /// Where the mount the player steers went this tick (its client moves it).
-        MountMove { pos: DVec3, yaw: f32, vel: DVec3, on_ground: bool },
+        world MountMove { pos: DVec3, yaw: f32, vel: DVec3, on_ground: bool },
         /// Off what the player rides (`core:dismount`).
-        Dismount,
+        world Dismount,
         /// May it turn on camera mode `mode` (`camera_flags::ASK`)? Answered with `Camera`.
-        Camera(u32),
+        global Camera(u32),
         /// Started mining this block (`frame` and `part` like `Break`'s).
-        StartBreak { pos: IVec3, part: Part, frame: u64 },
+        world StartBreak { pos: IVec3, part: Part, frame: u64 },
         /// Stopped mining without finishing.
-        StopBreak,
-        /// Actions (key ids) that went down and up since the last.
-        Keys { down: Vec<u32>, up: Vec<u32> },
-        HelmHeld { mount: u64, controller: u64, held: u64 },
-        ControllerSave { controller: u64, data: Vec<u8> },
+        world StopBreak,
+        /// Actions (key ids) that went down and up since the last. What is held is the player's,
+        /// kept with its entity wherever that is: a release not taken would leave the key down
+        /// there (a bow drawn for good), so it is taken in any world, and ends the use where the
+        /// player now is.
+        global Keys { down: Vec<u32>, up: Vec<u32> },
+        world HelmHeld { mount: u64, controller: u64, held: u64 },
+        world ControllerSave { controller: u64, data: Vec<u8> },
         /// The main hand's item goes to the other hand and back.
-        SwapHands,
+        global SwapHands,
         /// `frame`: the structure (entity) the block is part of, its position in the structure's
         /// coordinates; 0 for the world. `face`: of its selection that was hit.
         /// `part`: which of what is in the cell; `hit`: where on it, from its corner (`Use`'s).
-        Break { pos: IVec3, part: Part, face: u8, hit: [f32; 3], frame: u64 },
+        world Break { pos: IVec3, part: Part, face: u8, hit: [f32; 3], frame: u64 },
         /// Right click on a block: the block reacts first (chests), otherwise the held item is used or
         /// placed against the clicked face. `frame` like `Break`'s; `look` in world space.
         /// `hit`: where on the block, from its corner. `placed`: the cell the client already
         /// shows the held block in, sent back as it really is whatever happens.
-        Use { pos: IVec3, part: Part, face: u8, look: [f32; 3], hit: [f32; 3], sneak: bool, by_face: bool, frame: u64, placed: Option<IVec3> },
-        UseItem,
-        Select(u32),
-        Attack(u64),
+        world Use { pos: IVec3, part: Part, face: u8, look: [f32; 3], hit: [f32; 3], sneak: bool, by_face: bool, frame: u64, placed: Option<IVec3> },
+        world UseItem,
+        global Select(u32),
+        world Attack(u64),
         /// A swing that spends its charge, whatever it hit, sent after any `Attack` of that swing.
-        Swing,
-        Interact(u64),
-        OpenInventory,
-        Click { slot: u32, button: u8, shift: bool },
+        world Swing,
+        world Interact(u64),
+        global OpenInventory,
+        global Click { slot: u32, button: u8, shift: bool },
         /// Apply one batch of exact-count moves to the menu that was open when it was made.
-        MenuMove { window: u32, moves: Vec<weft_abi::ItemMove<u32>> },
+        global MenuMove { window: u32, moves: Vec<weft_abi::ItemMove<u32>> },
         /// Creative inventory: a full stack of this item onto the menu cursor.
         /// Click on a creative entry: 0 left (stack), 1 right (one), `menu::HOTBAR_SWAP + n` a
         /// number key (a stack into that hotbar slot).
-        CreativeTake { item: u32, button: u8 },
+        global CreativeTake { item: u32, button: u8 },
         /// Middle click on a block whose item is not in the hotbar: bring it into the selected slot
         /// from the inventory, or in creative make one.
-        Pick { item: u32 },
+        global Pick { item: u32 },
         /// The cursor stack spread over these slots by dragging (button 0 evenly, 1 one each).
-        Drag { slots: Vec<u32>, button: u8 },
-        CloseMenu,
-        Drop { all: bool },
-        Respawn,
-        Chat(String),
+        global Drag { slots: Vec<u32>, button: u8 },
+        global CloseMenu,
+        world Drop { all: bool },
+        global Respawn,
+        global Chat(String),
         /// A command run from code (`client_op::RUN_COMMAND`), answered with `CommandReply`.
-        Command { id: u32, line: String },
-        Leave,
+        global Command { id: u32, line: String },
+        global Leave,
         /// Gizmo groups this player shows; the server only sends shapes of these.
-        Gizmos(Vec<String>),
-        Packet { channel: u32, data: Vec<u8> },
+        global Gizmos(Vec<String>),
+        global Packet { channel: u32, data: Vec<u8> },
         /// The player's skin (PNG, 64 x 64 or 64 x 32).
-        Skin(Skin),
+        global Skin(Skin),
         /// The player's own model.
-        Avatar(AvatarData),
+        global Avatar(AvatarData),
         /// The client's view distance in cubes: what the server announces edited cubes in.
-        View(u32),
-        GrabBody,
-        ReleaseBody,
-        TurnGrab([f32; 2]),
-        WriteSign { window: u32, lines: Vec<String> },
+        global View(u32),
+        world GrabBody,
+        world ReleaseBody,
+        world TurnGrab([f32; 2]),
+        global WriteSign { window: u32, lines: Vec<String> },
     }
 }
 

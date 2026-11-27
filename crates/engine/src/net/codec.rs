@@ -460,6 +460,50 @@ mod tests {
     }
 
     #[test]
+    fn messages_say_what_they_are_about() {
+        use crate::net::{ClientTag, Scope, ServerTag};
+        for (tag, scope) in [
+            (ClientTag::Cube, Scope::Dim),
+            (ClientTag::Clock, Scope::Dim),
+            (ClientTag::Lightning, Scope::Dim),
+            (ClientTag::Moves, Scope::World),
+            (ClientTag::BodyLight, Scope::World),
+            (ClientTag::Sounds, Scope::World),
+            (ClientTag::Knock, Scope::Body),
+            (ClientTag::Look, Scope::Body),
+            (ClientTag::Teleport, Scope::Session),
+            (ClientTag::Died, Scope::Session),
+            (ClientTag::Show, Scope::Global),
+            (ClientTag::MenuSlots, Scope::Global),
+        ] {
+            assert_eq!(tag.scope(), scope, "{tag:?}");
+        }
+        assert_eq!(ToClient::Despawn(vec![(4, true)]).scope(), Scope::World);
+        assert_eq!(ToClient::Unload { dim: 1, pos: IVec3::ZERO }.scope(), Scope::Dim);
+        // A command is at the world its client showed, or at none.
+        for &tag in ServerTag::ALL {
+            assert!(matches!(tag.scope(), Scope::World | Scope::Global), "{tag:?}");
+        }
+        for (tag, scope) in [
+            (ServerTag::Move, Scope::World),
+            (ServerTag::Break, Scope::World),
+            (ServerTag::Attack, Scope::World),
+            (ServerTag::Drop, Scope::World),
+            (ServerTag::Chat, Scope::Global),
+            (ServerTag::Click, Scope::Global),
+            (ServerTag::View, Scope::Global),
+        ] {
+            assert_eq!(tag.scope(), scope, "{tag:?}");
+        }
+        // Decided by reading what the server does with them (`Server::allowed`).
+        for (tag, scope) in [(ServerTag::Keys, Scope::Global)] {
+            assert_eq!(tag.scope(), scope, "{tag:?}");
+        }
+        assert_eq!(ToServer::Interact(3).scope(), Scope::World);
+        assert_eq!(ToServer::Leave.scope(), Scope::Global);
+    }
+
+    #[test]
     fn truncated_messages_fail() {
         let bytes = encode_server(&ToServer::Command { id: 5, line: "/time set 0".into() });
         for n in 0..bytes.len() {
