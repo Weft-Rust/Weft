@@ -46,7 +46,7 @@ use crate::ui::text::{Arg, Msg};
 use crate::world::{GameMode, Pose};
 pub use client_dim::ClientDim;
 use entity_render::EntityRenderer;
-use record::{Lens, Recorded};
+use record::{Lens, Marks, Recorded, Stages, WorldView};
 use sun_shadow::SunFit;
 use textures::GameTextures;
 pub use view_state::ViewState;
@@ -648,8 +648,6 @@ pub struct Client {
     tick_rate: f64,
     /// Particle kind per block state shown around the player (`ambient`), `u32::MAX` none.
     ambient_kinds: Option<Vec<(Vec<u32>, Option<u32>)>>,
-    /// The frame's `Scene`, one buffer per frame in flight.
-    scene_bufs: Vec<BufferId>,
     sun_shadow: Option<sun_shadow::SunShadow>,
     sun_draws: CommandList,
     sun_far_draws: CommandList,
@@ -1031,7 +1029,6 @@ impl Client {
             start: Instant::now(),
             tick_rate: crate::world::TPS as f64,
             ambient_kinds: None,
-            scene_bufs: Vec::new(),
             sun_shadow: None,
             sun_draws: CommandList::default(),
             sun_far_draws: CommandList::default(),
@@ -1212,8 +1209,8 @@ impl Client {
     /// Starts the terrain over for dimension `dim` (joined, or moved to another dimension).
     /// Distant terrain: tiles shown, made, their quads, asked for and not back.
     pub fn lod_stats(&self) -> (usize, usize, usize, usize) {
-        let (made, quads) = self.render.lod_counts();
-        (self.render.lod.draw.len(), made, quads, self.lod.pending())
+        let (made, quads) = self.view.terrain.lod.counts();
+        (self.view.terrain.lod.draw.len(), made, quads, self.lod.pending())
     }
 
     /// Light around the player made again from nothing, as far as the view reaches.
@@ -3275,9 +3272,6 @@ impl Client {
 
     pub fn destroy(&mut self, gpu: &mut dyn Backend) {
         self.lod.save_view();
-        for b in self.scene_bufs.drain(..) {
-            gpu.destroy_buffer(b);
-        }
         for (buffer, _) in self
             .sun_far_views
             .iter_mut()
@@ -3288,6 +3282,7 @@ impl Client {
         if let Some(shadow) = self.sun_shadow.take() {
             shadow.destroy(gpu);
         }
+        self.render.release_view(gpu, &mut self.view.terrain);
         self.render.destroy(gpu);
         self.entity_render.destroy(gpu);
         self.view.destroy(gpu);
@@ -3424,8 +3419,29 @@ impl Client {
         self.update_lod(gpu, early, frame, textures, lens.cam, animate_lod);
         let mut scene = self.scene(&lens, frame);
         let sun = self.fit_sun(gpu, &lens.cam, &mut scene);
-        self.record_world(gpu, early, frame, textures, &lens, scene, sun, signs, recorded);
+        let marks = Some(self.marks(signs));
+        self.with_main_view(|client, state| {
+            client.record_world(
+                gpu,
+                early,
+                frame,
+                textures,
+                WorldView { lens: &lens, state, scene, sun, stages: Stages::MAIN, marks },
+                recorded,
+            );
+        });
         self.here.world.finish_lod_frame();
+    }
+
+    /// Runs `record` with the main camera's state (`view`) apart from the rest of the client:
+    /// recording a world borrows the client whole and the camera's state beside it. Only inside
+    /// is `self.view` not in place, an empty one stands there; what `record` does has to reach
+    /// the state through its argument.
+    fn with_main_view<R>(&mut self, record: impl FnOnce(&mut Self, &mut ViewState) -> R) -> R {
+        let mut view = std::mem::take(&mut self.view);
+        let result = record(self, &mut view);
+        self.view = view;
+        result
     }
 
     /// What a frame starts with, whatever is drawn in it.
@@ -3473,6 +3489,7 @@ impl Client {
             self.lod.update(
                 gpu,
                 &mut self.render,
+                &mut self.view.terrain.lod,
                 &self.here.world,
                 textures,
                 self.seed,
@@ -3556,9 +3573,10 @@ impl Client {
 
     /// What the terrain casts on the sun's maps: on the far ones into `early`, on the near one
     /// into `sun_draws`, recorded once the actors have added what they cast.
-    /// After `WorldRenderer::draw`: it binds what that left.
+    /// After `WorldRenderer::draw`: it binds what that left in `terrain`.
     fn cast_sun(
         &mut self,
+        terrain: &world_render::TerrainView,
         gpu: &mut dyn Backend,
         early: &mut CommandList,
         frame: &FrameInfo,
@@ -3571,7 +3589,7 @@ impl Client {
         self.sun_draws.clear();
         if let Some(view) = near_update {
             self.render
-                .draw_sun(gpu, &mut self.sun_draws, frame.slot, cam.pos, view, frames, None);
+                .draw_sun(terrain, gpu, &mut self.sun_draws, frame.slot, cam.pos, view, frames, None);
         }
         if let Some(views) = far_sun {
             let shadows = self.sun_shadow.as_mut().unwrap();
@@ -3597,13 +3615,13 @@ impl Client {
                 gpu.mapped(far_scene)[..size_of::<Scene>()].copy_from_slice(bytemuck::bytes_of(&caster));
                 self.sun_far_draws.clear();
                 self.render
-                    .draw_sun(gpu, &mut self.sun_far_draws, frame.slot, cam.pos, view, &[], Some((map, far_scene)));
+                    .draw_sun(terrain, gpu, &mut self.sun_far_draws, frame.slot, cam.pos, view, &[], Some((map, far_scene)));
                 shadows.record(gpu, early, &mut self.sun_far_draws, view, map, reusable);
             }
         }
     }
 
-    /// The world as `lens` sees it, `scene` what its passes go by.
+    /// The world as `view` sees it, the stages it names.
     /// Its solid part is `list`; `after` is what is drawn over it once the depth of the solid world
     /// has been taken for the next frame's occlusion culling: the sky, clouds, translucent
     /// things, particles, weather and the hand, none of which hide what is behind them for good.
@@ -3613,33 +3631,31 @@ impl Client {
         early: &mut CommandList,
         frame: &FrameInfo,
         textures: &GameTextures,
-        lens: &Lens,
-        mut scene: Scene,
-        sun: SunFit,
-        signs: &[crate::gpu_layout::GpuBox],
+        view: WorldView,
         recorded: &mut Recorded,
     ) {
+        let WorldView { lens, state, mut scene, sun, stages, marks } = view;
         let Recorded { clear, opaque: list, air, over: after, wants_depth } = recorded;
         list.clear();
         after.clear();
         *clear = self.fog_color();
         let SunFit { sun, far_sun, depth, near_reuse, near_update } = sun;
         let cam = lens.cam;
-        while self.scene_bufs.len() < gpu.frames_in_flight() {
-            self.scene_bufs.push(gpu.create_buffer(
+        while state.scene_bufs.len() < gpu.frames_in_flight() {
+            state.scene_bufs.push(gpu.create_buffer(
                 size_of::<Scene>() as u64,
                 weft_render::usage::STORAGE | weft_render::usage::HOST,
                 "scene",
             ));
         }
-        let scene_buf = self.scene_bufs[frame.slot];
+        let scene_buf = state.scene_bufs[frame.slot];
         // Opaque blocks, then entities and cutout particles, then what is seen through:
         // translucent blocks, cracks and gizmo fills, blended particles, and the hand.
         let frames: Vec<(u64, physics::Transform)> = self
             .here
             .entities
             .iter()
-            .filter(|(_, e)| e.structure.is_some())
+            .filter(|(_, e)| stages.has(Stages::STRUCTURES) && e.structure.is_some())
             .map(|(&id, e)| (id, e.place_at(self.anim_tick())))
             .collect();
         // The world's light on each, as the server worked it out when it got there.
@@ -3655,9 +3671,18 @@ impl Client {
                 (!e.dry_boxes.is_empty()).then_some((*place, e.dry_boxes.as_slice()))
             })
             .collect();
-        self.render
-            .draw(gpu, list, early, frame, lens, scene_buf, &self.lod, &frames, &lights, &dry, depth);
-        self.cast_sun(gpu, early, frame, cam, scene, near_update, far_sun, &frames);
+        if stages.has(Stages::TERRAIN) {
+            self.render
+                .draw(&mut state.terrain, gpu, list, early, frame, lens, scene_buf, &self.lod, &frames, &lights, &dry, depth);
+        }
+        if stages.has(Stages::SUN_CAST) {
+            // The distant terrain the maps were drawn from has changed. Only the camera that
+            // casts into them has this to say: another camera's tiles are not in the maps.
+            if std::mem::take(&mut state.terrain.lod.sun_stale) {
+                self.render.invalidate_lod_sun();
+            }
+            self.cast_sun(&state.terrain, gpu, early, frame, cam, scene, near_update, far_sun, &frames);
+        }
         let lit: Vec<u32> = frames
             .iter()
             .map(|(id, _)| {
@@ -3673,46 +3698,53 @@ impl Client {
                     })
             })
             .collect();
-        self.wires.draw(list, &cam, scene_buf, &frames, &lit);
+        if stages.has(Stages::WIRES) {
+            self.wires.draw(list, &cam, scene_buf, &frames, &lit);
+        }
         let mut late = std::mem::take(&mut self.late);
         late.clear();
         // The sky fills what the opaque world left, and translucent things are seen against it.
-        let overlays = self.overlays(textures);
+        let overlays = if stages.has(Stages::OVERLAY) { self.overlays(textures) } else { Vec::new() };
         let ticks = self.smooth_time();
         let weather_ticks = ticks - self.here.world.time as f64 + self.here.world.ticks as f64;
         let weather = self.weather_field(weather_ticks);
         let environment = &self.environment.values;
-        let world_depth = (self.sky.has_atmosphere()
+        let world_depth = (stages.has(Stages::SKY)
+            && self.sky.has_atmosphere()
             && weather.clouds.is_some()
             && environment.cloud_opacity > 0.0
             && environment.sky_opacity > 0.0
             && environment.cloud_fog_end > 0.0)
             .then(|| {
-                self.render
-                    .occlusion
+                state
+                    .terrain
                     .capture_buffer(gpu, [frame.width, frame.height])
             });
         let eye_y = self.camera().pos.y;
-        let (cloud, atmosphere) = self.sky.draw(
-            &mut self.view.sky,
-            gpu,
-            &mut late,
-            frame,
-            lens,
-            scene_buf,
-            world_depth,
-            &self.here.world,
-            ticks,
-            weather,
-            self.render.occlusion.has_pyramid(),
-            scene.cloud_lod[1].min(environment.cloud_fog_end),
-            eye_y,
-            &self.environment.values,
-            &self.here.lightning,
-            &self.environment.sky,
-            &overlays,
-        );
-        scene.cloud = cloud;
+        let mut atmosphere = None;
+        if stages.has(Stages::SKY) {
+            let (cloud, laid) = self.sky.draw(
+                &mut state.sky,
+                gpu,
+                &mut late,
+                frame,
+                lens,
+                scene_buf,
+                world_depth,
+                &self.here.world,
+                ticks,
+                weather,
+                self.render.occlusion.has_pyramid(),
+                scene.cloud_lod[1].min(environment.cloud_fog_end),
+                eye_y,
+                &self.environment.values,
+                &self.here.lightning,
+                &self.environment.sky,
+                &overlays,
+            );
+            scene.cloud = cloud;
+            atmosphere = laid;
+        }
         if let Some(ref atmosphere) = atmosphere {
             scene.atmosphere_extent = [frame.width, frame.height, 0, 0];
             scene.atmosphere_cache = atmosphere.cache;
@@ -3720,18 +3752,18 @@ impl Client {
             scene.rain_cover = atmosphere.cover_origin;
         }
         gpu.mapped(scene_buf)[..size_of::<Scene>()].copy_from_slice(bytemuck::bytes_of(&scene));
-        self.render
-            .draw_translucent(&mut late, &cam, atmosphere.as_ref());
-        let tick = self.anim_tick();
-        self.wake_render
-            .draw(&mut self.view.wake, gpu, &mut late, frame.slot, &cam, scene_buf, tick);
-        let alive = self.joined && !self.dead && !self.mode.has(crate::tag_bits::game_mode::NO_INTERACT);
-        let hand = (alive && self.camera_has(crate::tag_bits::camera::HAND) && !self.hide_gui).then(|| entity_render::Hand {
-            lowered: 1.0 - self.hand_height,
-            lag: (self.player.pitch - self.hand_view.0, angle_diff(self.player.yaw, self.hand_view.1)),
-            bob: self.hand_bob(),
-            body: self.first_person_model,
-        });
+        if stages.has(Stages::TERRAIN) {
+            self.render
+                .draw_translucent(&state.terrain, &mut late, &cam, atmosphere.as_ref());
+        }
+        if stages.has(Stages::WAKE) {
+            let tick = self.anim_tick();
+            self.wake_render
+                .draw(&mut state.wake, gpu, &mut late, frame.slot, &cam, scene_buf, tick);
+        }
+        let (gizmo_lines, gizmo_fills) = if marks.is_some() { (&self.gizmo_lines[..], &self.gizmo_fills[..]) } else { (&[][..], &[][..]) };
+        let Marks { hand, target, placement, cracks, signs } = marks.unwrap_or_default();
+        let alive = self.alive();
         let has_body = self.camera_has(crate::tag_bits::camera::BODY);
         let own_shadow = alive && sun.is_some() && self.camera_has(crate::tag_bits::camera::HAND);
         let me = (alive && (has_body || hand.is_some() || own_shadow)).then_some(&self.me);
@@ -3739,6 +3771,89 @@ impl Client {
         let light = |p: IVec3| world.light_shown(p);
         let mut hand_late = std::mem::take(&mut self.hand_late);
         hand_late.clear();
+        let body_tick = self.anim_tick();
+        let now = self.ticks();
+        if stages.has(Stages::ACTORS) {
+            self.entity_render.draw(
+                &mut state.actors,
+                gpu,
+                list,
+                frame,
+                lens,
+                now,
+                &self.here.entities,
+                &self.here.showing_blocks,
+                body_tick,
+                me,
+                hand,
+                textures,
+                &light,
+                &|p: IVec3| self.here.world.biome_at(p),
+                &scene,
+                scene_buf,
+                target,
+                placement,
+                &cracks,
+                gizmo_lines,
+                gizmo_fills,
+                signs,
+                &mut hand_late,
+                sun.zip(depth)
+                    .filter(|_| stages.has(Stages::SUN_CAST))
+                    .map(|(view, depth)| (view, depth, &mut self.sun_draws)),
+                own_shadow && !has_body,
+            );
+        }
+        if let Some(view) = near_update.filter(|_| stages.has(Stages::SUN_CAST)) {
+            self.sun_shadow
+                .as_mut()
+                .unwrap()
+                .record(gpu, early, &mut self.sun_draws, view, 0, near_reuse);
+        }
+        if stages.has(Stages::PARTICLES) {
+            self.particles.draw(list, &mut late, scene_buf);
+        }
+        if stages.has(Stages::PRECIPITATION) {
+            self.weather_render.draw(
+                &mut state.weather,
+                gpu,
+                &mut late,
+                frame,
+                &cam,
+                scene_buf,
+                &self.here.world,
+                weather,
+                weather_ticks,
+                self.frame_dt,
+            );
+        }
+        if stages.has(Stages::SKY) {
+            self.sky.draw_overlay(&state.sky, &mut hand_late, scene_buf);
+        }
+        after.append(&mut late);
+        after.append(&mut hand_late);
+        (self.late, self.hand_late) = (late, hand_late);
+        after.push(weft_render::Cmd::Mark);
+        *wants_depth = world_depth.is_some();
+        if stages.has(Stages::SKY) {
+            state.sky.sample_atmosphere(air);
+        }
+    }
+
+    /// Joined, alive and in a mode that acts on the world.
+    fn alive(&self) -> bool {
+        self.joined && !self.dead && !self.mode.has(crate::tag_bits::game_mode::NO_INTERACT)
+    }
+
+    /// What the player's own look adds to the world this frame, `signs` among it.
+    fn marks<'a>(&self, signs: &'a [crate::gpu_layout::GpuBox]) -> Marks<'a> {
+        let alive = self.alive();
+        let hand = (alive && self.camera_has(crate::tag_bits::camera::HAND) && !self.hide_gui).then(|| entity_render::Hand {
+            lowered: 1.0 - self.hand_height,
+            lag: (self.player.pitch - self.hand_view.0, angle_diff(self.player.yaw, self.hand_view.1)),
+            bob: self.hand_bob(),
+            body: self.first_person_model,
+        });
         let mut cracks: Vec<entity_render::Crack> = self
             .here
             .others_mining
@@ -3749,69 +3864,15 @@ impl Client {
             self.breaking
                 .map(|(f, pos, progress)| entity_render::Crack { pos, progress, place: self.frame_place(f), part: self.breaking_part }),
         );
-        let body_tick = self.anim_tick();
         let target = self
             .target
             .filter(|_| !self.hide_gui)
             .map(|h| (h, self.frame_place(h.frame)));
-        let now = self.ticks();
-        self.entity_render.draw(
-            &mut self.view.actors,
-            gpu,
-            list,
-            frame,
-            lens,
-            now,
-            &self.here.entities,
-            &self.here.showing_blocks,
-            body_tick,
-            me,
-            hand,
-            textures,
-            &light,
-            &|p: IVec3| self.here.world.biome_at(p),
-            &scene,
-            scene_buf,
-            target,
-            self.placement_preview
-                .filter(|(frame, _, _)| self.target.is_some_and(|hit| hit.frame == *frame))
-                .map(|(_, p, part)| (p, part)),
-            &cracks,
-            &self.gizmo_lines,
-            &self.gizmo_fills,
-            signs,
-            &mut hand_late,
-            sun.zip(depth)
-                .map(|(view, depth)| (view, depth, &mut self.sun_draws)),
-            own_shadow && !has_body,
-        );
-        if let Some(view) = near_update {
-            self.sun_shadow
-                .as_mut()
-                .unwrap()
-                .record(gpu, early, &mut self.sun_draws, view, 0, near_reuse);
-        }
-        self.particles.draw(list, &mut late, scene_buf);
-        self.weather_render.draw(
-            &mut self.view.weather,
-            gpu,
-            &mut late,
-            frame,
-            &cam,
-            scene_buf,
-            &self.here.world,
-            weather,
-            weather_ticks,
-            self.frame_dt,
-        );
-        self.sky
-            .draw_overlay(&self.view.sky, &mut hand_late, scene_buf);
-        after.append(&mut late);
-        after.append(&mut hand_late);
-        (self.late, self.hand_late) = (late, hand_late);
-        after.push(weft_render::Cmd::Mark);
-        *wants_depth = world_depth.is_some();
-        self.view.sky.sample_atmosphere(air);
+        let placement = self
+            .placement_preview
+            .filter(|(frame, _, _)| self.target.is_some_and(|hit| hit.frame == *frame))
+            .map(|(_, p, part)| (p, part));
+        Marks { hand, target, placement, cracks, signs }
     }
 
     pub fn fog_color(&self) -> [f32; 4] {

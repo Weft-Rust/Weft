@@ -18,6 +18,10 @@ pub struct LodGpu {
     /// The tiles the sun's coarse map draws, and the hole in them left to loaded blocks.
     pub(in crate::client) shadow_tiles: Vec<(TileKey, f32)>,
     pub(in crate::client) shadow_hole: i32,
+    /// Its tiles have changed since the sun's coarse maps were last asked about them. It is
+    /// for the camera that casts into the maps to take up (`Client::record_world`): they are
+    /// drawn from its tiles alone, and those of a view through a surface change nothing in them.
+    pub(in crate::client) sun_stale: bool,
 }
 
 pub(super) struct TileMesh {
@@ -34,6 +38,21 @@ impl LodGpu {
                 gpu.destroy_texture(texture);
             }
         }
+    }
+
+    /// What the view's distant terrain holds but `key`, in bytes.
+    pub(super) fn bytes_except(&self, key: TileKey) -> usize {
+        let old = self
+            .tiles
+            .get(&key)
+            .map_or(0, |mesh| mesh.allocation.len as usize);
+        let far = self.far.len() - usize::from(self.far.contains_key(&key));
+        (self.quads - old) * (FACE_WORDS as usize * 4) + far * far_lod::TILE_BYTES as usize
+    }
+
+    /// Distant terrain tiles held and their quads.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.tiles.len() + self.far.len(), self.quads)
     }
 
     pub(super) fn mask(&self, empty: BufferId) -> BufferId {
@@ -128,10 +147,11 @@ impl WorldRenderer {
         }
     }
 
-    /// A distant terrain tile's quads (`lod::mesh`), spanning heights `y`.
+    /// A distant terrain tile's quads (`lod::mesh`), spanning heights `y`, into the view `lod`.
     pub fn upload_lod(
         &mut self,
         gpu: &mut dyn Backend,
+        lod: &mut LodGpu,
         textures: &GameTextures,
         key: TileKey,
         quads: &[[u32; 4]],
@@ -139,14 +159,14 @@ impl WorldRenderer {
         y: (i32, i32),
     ) -> bool {
         if quads.is_empty() {
-            self.remove_lod(key);
+            self.remove_lod(lod, key);
             return true;
         }
-        if self.lod_bytes_except(key) + quads.len() * (FACE_WORDS as usize * 4) > LOD_FACE_BYTES {
+        if lod.bytes_except(key) + quads.len() * (FACE_WORDS as usize * 4) > LOD_FACE_BYTES {
             return false;
         }
         let Some(a) = self.faces.try_alloc(gpu, quads.len() as u32) else { return false };
-        self.remove_lod(key);
+        self.remove_lod(lod, key);
         let n = quads.len() - counts[crate::client::lod::FOREST][0] as usize;
         let (land, forest) = quads.split_at(n);
         textures.ensure_blocks(
@@ -162,7 +182,7 @@ impl WorldRenderer {
             // Disk tiles store stable prototype numbers. Bindless handles belong to this device.
             let records: Vec<_> = forest
                 .iter()
-                .map(|&[xz, y, radius, id]| [xz, y, radius, self.lod.forest_textures[id as usize].1])
+                .map(|&[xz, y, radius, id]| [xz, y, radius, lod.forest_textures[id as usize].1])
                 .collect();
             gpu.write_buffer(buf, (a.offset as u64 + n as u64) * 16, bytemuck::cast_slice(&records));
         }
@@ -183,10 +203,9 @@ impl WorldRenderer {
             .max()
             .unwrap_or(0)
             .max(fine_spill);
-        self.lod
-            .tiles
+        lod.tiles
             .insert(key, Arc::new(TileMesh { allocation: a, counts, heights: y, spill }));
-        self.lod.quads += quads.len();
+        lod.quads += quads.len();
         true
     }
 
@@ -195,47 +214,27 @@ impl WorldRenderer {
         self.quads.release_empty(gpu);
     }
 
-    /// What the view's distant terrain holds but `key`, in bytes.
-    pub(super) fn lod_bytes_except(&self, key: TileKey) -> usize {
-        let old = self
-            .lod
-            .tiles
-            .get(&key)
-            .map_or(0, |mesh| mesh.allocation.len as usize);
-        let far = self.lod.far.len() - usize::from(self.lod.far.contains_key(&key));
-        (self.lod.quads - old) * (FACE_WORDS as usize * 4) + far * far_lod::TILE_BYTES as usize
-    }
-
     /// The columns shown by cubes (`Lod::mask`).
-    pub fn set_lod_mask(&mut self, gpu: &mut dyn Backend, mask: &[u32]) {
+    pub fn set_lod_mask(&mut self, gpu: &mut dyn Backend, lod: &mut LodGpu, mask: &[u32]) {
         if mask.is_empty() {
             return;
         }
-        if self
-            .lod
-            .mask
-            .is_none_or(|(_, capacity)| capacity < mask.len())
-        {
-            if let Some((old, _)) = self.lod.mask.take() {
+        if lod.mask.is_none_or(|(_, capacity)| capacity < mask.len()) {
+            if let Some((old, _)) = lod.mask.take() {
                 gpu.destroy_buffer(old);
             }
-            self.lod.mask = Some((gpu.create_buffer((mask.len() * 4) as u64, usage::STORAGE, "lod mask"), mask.len()));
+            lod.mask = Some((gpu.create_buffer((mask.len() * 4) as u64, usage::STORAGE, "lod mask"), mask.len()));
         }
-        gpu.write_buffer(self.lod.mask(self.empty_lod_mask), 0, bytemuck::cast_slice(mask));
+        gpu.write_buffer(lod.mask(self.empty_lod_mask), 0, bytemuck::cast_slice(mask));
     }
 
-    /// Distant terrain tiles held and their quads.
-    pub fn lod_counts(&self) -> (usize, usize) {
-        (self.lod.tiles.len() + self.lod.far.len(), self.lod.quads)
-    }
-
-    pub fn remove_lod(&mut self, key: TileKey) {
-        if let Some(tile) = self.lod.far.remove(&key) {
+    pub fn remove_lod(&mut self, lod: &mut LodGpu, key: TileKey) {
+        if let Some(tile) = lod.far.remove(&key) {
             self.far_lod.release(key, tile);
         }
-        if let Some(mesh) = self.lod.tiles.remove(&key) {
-            self.invalidate_lod_sun();
-            self.lod.quads -= mesh.allocation.len as usize;
+        if let Some(mesh) = lod.tiles.remove(&key) {
+            lod.sun_stale = true;
+            lod.quads -= mesh.allocation.len as usize;
             if let Some(tile) = Arc::into_inner(mesh) {
                 self.faces.free(tile.allocation);
             }

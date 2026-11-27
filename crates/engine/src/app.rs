@@ -2998,7 +2998,10 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
     } else {
         r.recorded.clear = [0.02, 0.02, 0.03, 1.0];
     }
-    let occlusion = r.game.as_mut().map(|g| &mut g.client.render.occlusion);
+    let occlusion = r
+        .game
+        .as_mut()
+        .map(|g| (&g.client.render.occlusion, &mut g.client.view.terrain));
     record::play(&mut r.list, &mut *r.gpu, occlusion, &world_target, &mut r.recorded);
     if post {
         r.post.apply(&mut *r.gpu, &mut r.list, info);
@@ -3036,11 +3039,11 @@ fn report_frame(r: &mut Running, dt: f64) {
                     g.client.player.pos.y,
                     g.client.player.pos.z,
                     g.client.here.world.len(),
-                    g.client.render.drawn,
-                    g.client.render.faces_drawn / 1000,
+                    g.client.view.terrain.drawn,
+                    g.client.view.terrain.faces_drawn / 1000,
                     g.client.lod_stats().0,
                     g.client.lod_stats().2 / 1000,
-                    g.client.render.lod_drawn / 1000,
+                    g.client.view.terrain.lod_drawn / 1000,
                     g.client.here.entities.len(),
                     g.server.as_ref().map_or(0, |s| s.regions())
                 ),

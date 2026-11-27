@@ -210,17 +210,18 @@ impl super::WorldRenderer {
     pub(in crate::client) fn acquire_far_tile(
         &mut self,
         gpu: &mut dyn Backend,
+        lod: &mut super::LodGpu,
         early: &mut CommandList,
         compute: PipelineId,
         terrain: &FarTerrain,
         key: TileKey,
     ) -> Option<bool> {
-        if self.lod_bytes_except(key) + TILE_BYTES as usize > super::LOD_FACE_BYTES {
+        if lod.bytes_except(key) + TILE_BYTES as usize > super::LOD_FACE_BYTES {
             return None;
         }
         let (tile, created) = self.far_lod.acquire(gpu, early, compute, terrain, key)?;
-        self.remove_lod(key);
-        self.lod.far.insert(key, tile);
+        self.remove_lod(lod, key);
+        lod.far.insert(key, tile);
         Some(created)
     }
 }

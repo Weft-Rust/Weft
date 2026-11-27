@@ -3,7 +3,78 @@
 use glam::Mat4;
 use weft_render::{Backend, Cmd, CommandList, FrameInfo, Target, TextureId};
 
-use super::world_render::{Camera, Occlusion};
+use super::entity_render::{Crack, Hand};
+use super::sun_shadow::SunFit;
+use super::view_state::ViewState;
+use super::world_render::{Camera, Occlusion, TerrainView};
+use crate::gpu_layout::{GpuBox, Scene};
+use crate::physics::{Hit, Transform};
+use crate::world::placement::Part;
+
+/// The parts of recording a world from a camera (`Client::record_world`). A camera names the
+/// ones it has: what it lacks is a stage left out, not a call that happens to be missing.
+#[derive(Clone, Copy)]
+pub struct Stages(u16);
+
+impl Stages {
+    /// Cubes and distant terrain, what is opaque of them and what is translucent.
+    pub const TERRAIN: Self = Self(1 << 0);
+    /// The moving structures among the terrain.
+    pub const STRUCTURES: Self = Self(1 << 1);
+    /// What the terrain and the actors cast on the sun's maps. It goes by what `TERRAIN` left.
+    pub const SUN_CAST: Self = Self(1 << 2);
+    pub const WIRES: Self = Self(1 << 3);
+    /// The sky, the clouds and the air between.
+    pub const SKY: Self = Self(1 << 4);
+    pub const WAKE: Self = Self(1 << 5);
+    pub const ACTORS: Self = Self(1 << 6);
+    pub const PARTICLES: Self = Self(1 << 7);
+    pub const PRECIPITATION: Self = Self(1 << 8);
+    /// What the environment lays over the screen. Its entries are made with the sky's.
+    pub const OVERLAY: Self = Self(1 << 9);
+
+    /// All of them: the camera the player looks through.
+    pub const MAIN: Self = Self(
+        Self::TERRAIN.0
+            | Self::STRUCTURES.0
+            | Self::SUN_CAST.0
+            | Self::WIRES.0
+            | Self::SKY.0
+            | Self::WAKE.0
+            | Self::ACTORS.0
+            | Self::PARTICLES.0
+            | Self::PRECIPITATION.0
+            | Self::OVERLAY.0,
+    );
+
+    pub fn has(self, stage: Self) -> bool {
+        self.0 & stage.0 != 0
+    }
+}
+
+/// What the player's own look at the world adds to it: the hand, what is aimed at, where a block
+/// would go, the cracks of mining and the text of signs, laid out for this camera. Gizmos go
+/// with them.
+#[derive(Default)]
+pub(super) struct Marks<'a> {
+    pub hand: Option<Hand>,
+    pub target: Option<(Hit, Transform)>,
+    pub placement: Option<(glam::IVec3, Part)>,
+    pub cracks: Vec<Crack>,
+    pub signs: &'a [GpuBox],
+}
+
+/// One camera's look at a world: what `Client::record_world` records.
+pub(super) struct WorldView<'a> {
+    pub lens: &'a Lens,
+    /// What the renderers keep for this camera.
+    pub state: &'a mut ViewState,
+    /// What its passes go by. The fields of the clouds and the air are set recording it.
+    pub scene: Scene,
+    pub sun: SunFit,
+    pub stages: Stages,
+    pub marks: Option<Marks<'a>>,
+}
 
 /// A camera and the projection its world is drawn by. What draws and what culls take the
 /// projection from here, so they cannot come to differ.
@@ -47,12 +118,12 @@ pub struct Recorded {
 }
 
 /// The two passes of a camera's world into `target`, and between them the copy of the depth the
-/// first one left. `occlusion` keeps that depth for the next frame's culling; without one (no
-/// world is shown) none is taken.
+/// first one left. `occlusion` keeps that depth with the camera's state for its next frame's
+/// culling; without one (no world is shown) none is taken.
 pub fn play(
     list: &mut CommandList,
     gpu: &mut dyn Backend,
-    occlusion: Option<&mut Occlusion>,
+    occlusion: Option<(&Occlusion, &mut TerrainView)>,
     target: &ViewTarget,
     recorded: &mut Recorded,
 ) {
@@ -63,8 +134,8 @@ pub fn play(
     // nothing there.
     list.push(Cmd::Mark);
     // The solid world's depth: clouds and the hand would hide chunks behind them in the next frame.
-    if let Some(occlusion) = occlusion {
-        occlusion.take_depth(gpu, list, target.depth, target.size, recorded.wants_depth);
+    if let Some((occlusion, state)) = occlusion {
+        occlusion.take_depth(state, gpu, list, target.depth, target.size, recorded.wants_depth);
     }
     list.append(&mut recorded.air);
     if !recorded.over.cmds.is_empty() {

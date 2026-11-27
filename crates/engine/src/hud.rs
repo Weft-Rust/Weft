@@ -1166,7 +1166,7 @@ const WORLD: &[DebugLine] = &[
     ("hud.debug.draws", |c| {
         c.client.as_ref().map_or_else(
             || vec![Arg::Int(0); 2],
-            |cl| vec![Arg::Int(cl.render.drawn as i64), Arg::Int((cl.render.faces_drawn / 1000) as i64)],
+            |cl| vec![Arg::Int(cl.view.terrain.drawn as i64), Arg::Int((cl.view.terrain.faces_drawn / 1000) as i64)],
         )
     }),
     ("hud.debug.lod", |c| {

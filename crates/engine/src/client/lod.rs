@@ -1577,12 +1577,14 @@ impl Lod {
             * 16
     }
 
-    /// Picks, asks for and hands the renderer this frame's tiles. `view`: the view radius in
-    /// cubes (inside it the real cubes are drawn).
+    /// Picks, asks for and hands the renderer this frame's tiles, into `gpu_lod`, what the
+    /// camera's view holds of them. `view`: the view radius in cubes (inside it the real cubes
+    /// are drawn).
     pub fn update(
         &mut self,
         gpu: &mut dyn weft_render::Backend,
         render: &mut super::world_render::WorldRenderer,
+        gpu_lod: &mut super::world_render::LodGpu,
         world: &super::world::ClientWorld,
         textures: &super::textures::GameTextures,
         seed: u64,
@@ -1609,7 +1611,7 @@ impl Lod {
             self.memory_ease = None;
             self.memory_wait = MEMORY_WAIT.0;
             for (key, _) in self.ready.drain() {
-                render.remove_lod(key);
+                render.remove_lod(gpu_lod, key);
             }
             self.pending.clear();
             self.done = unbounded();
@@ -1624,10 +1626,10 @@ impl Lod {
             self.zooming = false;
             self.ground = None;
             self.mask.clear();
-            render.lod.draw.clear();
-            render.lod.shadow_tiles.clear();
-            render.invalidate_lod_sun();
-            render.set_forest(gpu, Vec::new());
+            gpu_lod.draw.clear();
+            gpu_lod.shadow_tiles.clear();
+            gpu_lod.sun_stale = true;
+            render.set_forest(gpu, gpu_lod, Vec::new());
         }
         if reach == 0 {
             self.dim = u32::MAX;
@@ -1647,14 +1649,14 @@ impl Lod {
             }
         }
         if let Some(images) = self.baking.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            render.set_forest(gpu, images);
+            render.set_forest(gpu, gpu_lod, images);
             self.baking = None;
         }
         if self.terrain.is_none() {
             return;
         }
 
-        self.update_mask(gpu, render, world, seed, cam, view);
+        self.update_mask(gpu, render, gpu_lod, world, seed, cam, view);
         let land = self.land_height(c, cam);
         let hidden = land.is_some_and(|h| cam.y < (h - UNDERGROUND) as f64);
         // Above the loaded cubes the tiles also fill the middle of the view.
@@ -1666,7 +1668,7 @@ impl Lod {
         let above = land.is_some_and(|h| cam.y > (h + view * 8) as f64);
         let hide = if above { 0 } else { (self.covered_radius - spill).max(0) };
         let fill = if above { 0 } else { (view / 2 * 16 - spill).max(0) };
-        render.lod.shadow_hole = hide;
+        gpu_lod.shadow_hole = hide;
         let upload_start = Instant::now();
         // An eased FOV can settle a few float steps below its target at high frame rates.
         let zooming = camera.fov < normal_fov - 0.01;
@@ -1695,8 +1697,8 @@ impl Lod {
             }
             let tile = match result {
                 Ok(BuiltTile::Meshed(m)) => {
-                    if !render.upload_lod(gpu, textures, m.key, &m.quads, m.counts, m.y)
-                        && !(self.make_room(render) && render.upload_lod(gpu, textures, m.key, &m.quads, m.counts, m.y))
+                    if !render.upload_lod(gpu, gpu_lod, textures, m.key, &m.quads, m.counts, m.y)
+                        && !(self.make_room(render, gpu_lod) && render.upload_lod(gpu, gpu_lod, textures, m.key, &m.quads, m.counts, m.y))
                     {
                         self.memory_pressure(key);
                         break;
@@ -1709,10 +1711,10 @@ impl Lod {
                         FarTerrain::new(dim, seed, terrain.signature, terrain.description.len(), terrain.far_description(c, dim, textures))
                     });
                     let acquired = render
-                        .acquire_far_tile(gpu, early, compute, data, key)
+                        .acquire_far_tile(gpu, gpu_lod, early, compute, data, key)
                         .or_else(|| {
-                            self.make_room(render)
-                                .then(|| render.acquire_far_tile(gpu, early, compute, data, key))
+                            self.make_room(render, gpu_lod)
+                                .then(|| render.acquire_far_tile(gpu, gpu_lod, early, compute, data, key))
                                 .flatten()
                         });
                     match acquired {
@@ -1793,7 +1795,7 @@ impl Lod {
             }
             let mut needed = self.pick(selection, heights, normal);
             if released {
-                self.release_zoom(|key| render.remove_lod(key));
+                self.release_zoom(|key| render.remove_lod(gpu_lod, key));
             }
             let mut next = Vec::new();
             for &root in needed.iter().filter(|k| k.level == self.max_level) {
@@ -1815,7 +1817,7 @@ impl Lod {
                 needed.insert(parent);
                 needed.extend(&fade.fine);
             }
-            self.trim(&needed, render);
+            self.trim(&needed, render, gpu_lod);
             self.needed = needed;
             self.request(far_compute.is_some());
             log::debug!(target: "load", "lod fov {:.2}, range {}, hole {} of {}, tiles {}, levels {}..{}, shown {} (finest {:?}), zoom-only resident {}, far GPU {}",
@@ -1824,11 +1826,10 @@ impl Lod {
                 self.frontier.iter().filter(|key| self.ready.get(key).is_some_and(|t| t.far)).count());
         }
         if changed || self.hidden != hidden {
-            render.invalidate_lod_sun();
-            render.lod.shadow_tiles.clear();
+            gpu_lod.sun_stale = true;
+            gpu_lod.shadow_tiles.clear();
             if !hidden {
-                render
-                    .lod
+                gpu_lod
                     .shadow_tiles
                     .extend(self.frontier.iter().map(|&tile| (tile, 1.0)));
             }
@@ -1838,9 +1839,9 @@ impl Lod {
             if self.transitions.values().all(|f| now - f.start >= LOD_FADE) {
                 self.transitions.clear();
             }
-            render.lod.draw.clear();
+            gpu_lod.draw.clear();
             if !hidden {
-                self.draw_frontier(now, &mut render.lod.draw);
+                self.draw_frontier(now, &mut gpu_lod.draw);
             }
         }
         render.release_empty_pages(gpu);
@@ -1864,7 +1865,7 @@ impl Lod {
     /// Turning gathers them from all around, and they count against the same memory: without
     /// this the tile that did not fit was taken for memory run short (`memory_pressure`) while
     /// most of what was held was not on screen. False when there was nothing to let go.
-    fn make_room(&mut self, render: &mut super::world_render::WorldRenderer) -> bool {
+    fn make_room(&mut self, render: &mut super::world_render::WorldRenderer, gpu_lod: &mut super::world_render::LodGpu) -> bool {
         let spare = self.spare_tiles(&self.needed);
         log::debug!(target: "alloc", "LOD memory is full: letting go of {} tiles kept for other directions", spare.len());
         for &key in &spare {
@@ -1873,7 +1874,7 @@ impl Lod {
             if !self.pending.contains(&key) {
                 self.zoom_only.remove(&key);
             }
-            render.remove_lod(key);
+            render.remove_lod(gpu_lod, key);
         }
         !spare.is_empty()
     }
@@ -2011,7 +2012,12 @@ impl Lod {
         }
     }
 
-    fn trim(&mut self, needed: &FxHashSet<TileKey>, render: &mut super::world_render::WorldRenderer) {
+    fn trim(
+        &mut self,
+        needed: &FxHashSet<TileKey>,
+        render: &mut super::world_render::WorldRenderer,
+        gpu_lod: &mut super::world_render::LodGpu,
+    ) {
         self.generation += 1;
         let mut spare = Vec::new();
         let mut quads = 0;
@@ -2035,7 +2041,7 @@ impl Lod {
             if !self.pending.contains(&key) {
                 self.zoom_only.remove(&key);
             }
-            render.remove_lod(key);
+            render.remove_lod(gpu_lod, key);
             quads -= size;
             count -= 1;
             if count <= limit && quads <= SPARE_QUADS {
@@ -2134,6 +2140,7 @@ impl Lod {
         &mut self,
         gpu: &mut dyn weft_render::Backend,
         render: &mut super::world_render::WorldRenderer,
+        gpu_lod: &mut super::world_render::LodGpu,
         world: &super::world::ClientWorld,
         seed: u64,
         cam: DVec3,
@@ -2241,10 +2248,10 @@ impl Lod {
             self.covered_radius = covered_rings(view / 2, full) * 16;
         }
         self.columns_seen = Some(changes.end());
-        render.lod.half = half as u32;
+        gpu_lod.half = half as u32;
         if self.mask_changed {
             self.mask_changed = false;
-            render.set_lod_mask(gpu, &self.mask);
+            render.set_lod_mask(gpu, gpu_lod, &self.mask);
         }
     }
 
