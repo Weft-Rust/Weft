@@ -276,7 +276,10 @@ impl Client {
         loop {
             let started = std::time::Instant::now();
             let index = composites.len();
-            let Some(node) = self.next_surface_pass(&mut plan, index) else { break };
+            // Planning a view asks the mods what the openings in it show, and what they call of
+            // the client then has to find the main camera's state where it is kept.
+            let node = self.with_main_in_place(main_view, |client| client.next_surface_pass(&mut plan, index));
+            let Some(node) = node else { break };
             let view = &node.view;
             let size = node.size;
             let direct = node.direct;

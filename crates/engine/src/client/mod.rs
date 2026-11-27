@@ -3479,6 +3479,16 @@ impl Client {
         result
     }
 
+    /// Inside `with_main_view`, runs `call` with the main camera's state back in its place:
+    /// for what reaches it through the client, as a mod's callback may (what a model is
+    /// turned by, the bones its draw posed), and cannot be handed it.
+    fn with_main_in_place<R>(&mut self, view: &mut ViewState, call: impl FnOnce(&mut Self) -> R) -> R {
+        std::mem::swap(&mut self.view, view);
+        let result = call(self);
+        std::mem::swap(&mut self.view, view);
+        result
+    }
+
     /// What a frame starts with, whatever is drawn in it.
     fn begin_frame(&mut self, gpu: &mut dyn Backend) {
         self.render.far_lod.begin_frame(gpu);
@@ -3896,8 +3906,8 @@ impl Client {
             }
         };
         // The blocks that move are the world's own: a scene elsewhere sends none.
-        let mut no_blocks = FxHashMap::default();
-        let blocks = if shown == Shown::Here { &mut self.here.showing_blocks } else { &mut no_blocks };
+        let no_blocks = FxHashMap::default();
+        let blocks = if shown == Shown::Here { &self.here.showing_blocks } else { &no_blocks };
         // Posing the actors of a camera that has none in sight costs what drawing them saves.
         let any = marked
             || !entities.is_empty()
