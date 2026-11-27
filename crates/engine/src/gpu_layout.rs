@@ -697,7 +697,8 @@ gpu_struct! {
         pub sun_far_view: [[f32; 4]; 4],
         /// Fractional camera position on the world grid, and the shadow strength (0 disables it).
         pub sun_grid: [f32; 4],
-        /// The other coarse map and the fraction of it to blend into the first.
+        /// The other coarse map and the fraction of it to blend into the first. y: not zero for
+        /// a camera with no detailed map of its own, which reads the coarse ones alone.
         pub sun_far_other_view: [[f32; 4]; 4],
         pub sun_far_blend: [f32; 4],
         /// Each dimension's own daylight, by its id: x daylight, y ambient, z the sun's strength.

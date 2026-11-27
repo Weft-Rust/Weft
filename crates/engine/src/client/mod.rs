@@ -1053,6 +1053,7 @@ impl Client {
                 scenes: FxHashMap::default(),
                 frame: 0,
                 renderer: surface_render::SurfaceRenderer::new(gpu, assets)?,
+                sun: None,
                 target: None,
                 mining: None,
                 actor: None,
@@ -3432,6 +3433,11 @@ impl Client {
         self.update_lod(gpu, early, frame, textures, lens.cam, animate_lod);
         let mut scene = self.scene(&lens, frame);
         let sun = self.fit_sun(gpu, &lens.cam, &mut scene);
+        // What the views of this world read of the maps (`Stages::SUN_LENT`).
+        self.surfaces.sun = sun
+            .depth
+            .zip(sun.far_sun)
+            .map(|(depth, _)| surface_render::MainSun::of(&scene, lens.cam.pos, depth));
         let views =
             self.surface_views(&lens, frame.width as f32 / frame.height.max(1) as f32, None, frame.width as f32 * frame.height as f32);
         log::trace!(target: "surface_trace", "frame={} event=frame main_dim={} eye={:?} body={:?} surfaces={} visible={}",
@@ -3592,6 +3598,7 @@ impl Client {
             }
             self.sun_shadow.as_ref().unwrap().depth
         });
+
         let near_reuse = sun.is_some_and(|view| cached && self.render.sun_cacheable(view.range))
             && self.here.entities.is_empty()
             && (self.dead || self.mode.has(crate::tag_bits::game_mode::NO_INTERACT));
@@ -3825,7 +3832,7 @@ impl Client {
                 list,
                 frame,
                 lens,
-                actor_sections::ViewActors { sections: &sections, dimension: self.here.world.dim, guests: &guests },
+                actor_sections::ViewActors { sections: &sections, dimension: self.here.world.dim, guests: &guests, sun_depth: None },
                 now,
                 &self.here.entities,
                 &self.here.showing_blocks,

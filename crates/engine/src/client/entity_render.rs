@@ -1662,7 +1662,7 @@ impl EntityRenderer {
             view.camera_kick = (Vec3::ZERO, 0.0, 0.0);
         }
         let mut carried: Vec<Carry> = Vec::new();
-        let super::actor_sections::ViewActors { sections, dimension, guests } = actors;
+        let super::actor_sections::ViewActors { sections, dimension, guests, sun_depth } = actors;
         let planes = super::world_render::frustum_planes(lens.culling);
         let frame_count = view.frame_count;
         // The first person: its place in `posed`, its layers before the arms were left out of
@@ -2073,7 +2073,8 @@ impl EntityRenderer {
             vb,
             section_buffer,
             sun.as_mut()
-                .map(|(_, depth, list)| (*depth, sun_model.map(|pipe| (pipe, &mut **list)))),
+                .map(|(_, depth, list)| (*depth, sun_model.map(|pipe| (pipe, &mut **list))))
+                .or(sun_depth.map(|depth| (depth, None))),
         );
 
         if let Some((hit, place)) = target {

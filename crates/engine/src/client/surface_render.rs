@@ -6,6 +6,7 @@ mod fog;
 mod join;
 mod pass;
 mod record;
+pub(super) use record::MainSun;
 
 use crate::assets::Assets;
 use budget::Budget;

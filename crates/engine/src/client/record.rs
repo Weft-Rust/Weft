@@ -38,6 +38,9 @@ impl Stages {
     pub const VIEWS: Self = Self(1 << 10);
     /// The halves of a body an opening cuts, drawn where each of them is.
     pub const BODY_SECTIONS: Self = Self(1 << 11);
+    /// The sun's maps another camera cast this frame, read where they reach. For a camera
+    /// that casts none: the one that has `SUN_CAST` reads its own.
+    pub const SUN_LENT: Self = Self(1 << 12);
 
     /// All of them: the camera the player looks through.
     pub const MAIN: Self = Self(

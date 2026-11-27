@@ -59,6 +59,8 @@ pub(super) struct ViewActors<'a> {
     /// The dimension drawn, and those of another one who reach into it through a surface.
     pub dimension: u32,
     pub guests: &'a [Guest<'a>],
+    /// The sun's maps of another camera, for one that reads them and casts nothing into them.
+    pub sun_depth: Option<weft_render::BufferId>,
 }
 
 impl Sections {

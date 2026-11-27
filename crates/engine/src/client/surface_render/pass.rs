@@ -82,6 +82,7 @@ pub(super) struct Pass {
     pub(super) terrain: SurfaceTerrain,
     pub(super) actors: crate::client::entity_render::ActorView,
     pub(super) body: Vec<crate::client::entity_render::body_section::BodyBuffers>,
+    pub(super) weather: crate::client::weather::WeatherView,
     pub(super) source: Option<(u32, u64)>,
     /// Whether a plan has had it yet; whether the last one had room for it, for how many
     /// seconds that has been so, and how far fog has closed over it.
@@ -124,6 +125,7 @@ impl Pass {
             resources.destroy(gpu);
         }
         self.terrain.destroy(gpu);
+        self.weather.destroy(gpu);
         for buffers in &mut self.body {
             buffers.destroy(gpu);
         }

@@ -5,19 +5,61 @@ use super::*;
 /// What a view through a surface records, of the stages `Client::record_world` names for the
 /// main camera. What a view lacks is a stage left out here, not a call that happens to be
 /// missing.
+/// The shadows are those of the main camera's maps, where they reach: a view casts none.
 pub(super) const SURFACE: Stages = Stages::TERRAIN
     .with(Stages::SKY)
     .with(Stages::ACTORS)
-    .with(Stages::BODY_SECTIONS);
+    .with(Stages::BODY_SECTIONS)
+    .with(Stages::SUN_LENT)
+    .with(Stages::PRECIPITATION);
 /// What only `Client::record_world` records, for the main camera: each keeps state for one camera.
 const MAIN_ONLY: Stages = Stages::STRUCTURES
     .with(Stages::SUN_CAST)
     .with(Stages::WIRES)
     .with(Stages::WAKE)
     .with(Stages::PARTICLES)
-    .with(Stages::PRECIPITATION)
     .with(Stages::OVERLAY)
     .with(Stages::VIEWS);
+/// The sun's maps the main camera made this frame. They are laid out around it in the world's
+/// own coordinates, so another camera in the same dimension reads them moved by the way
+/// between the two.
+#[derive(Clone, Copy)]
+pub(in crate::client) struct MainSun {
+    eye: DVec3,
+    far: Mat4,
+    other: Mat4,
+    blend: f32,
+    strength: f32,
+    pub(super) depth: BufferId,
+}
+
+impl MainSun {
+    pub(in crate::client) fn of(scene: &Scene, eye: DVec3, depth: BufferId) -> Self {
+        Self {
+            eye,
+            far: Mat4::from_cols_array_2d(&scene.sun_far_view),
+            other: Mat4::from_cols_array_2d(&scene.sun_far_other_view),
+            blend: scene.sun_far_blend[0],
+            strength: scene.sun_grid[3],
+            depth,
+        }
+    }
+
+    /// Sets the maps in `scene`, the scene of a camera at `eye`. The detailed map is left out:
+    /// it is fitted around the main camera, and what tells its edge is measured from the camera
+    /// that reads it.
+    fn lend(&self, scene: &mut Scene, eye: DVec3) {
+        let moved = Mat4::from_translation((eye - self.eye).as_vec3());
+        scene.sun_far_view = (self.far * moved).to_cols_array_2d();
+        scene.sun_far_other_view = (self.other * moved).to_cols_array_2d();
+        scene.sun_far_blend = [self.blend, 1.0, 0.0, 0.0];
+        scene.sun_grid = (eye - eye.floor())
+            .as_vec3()
+            .extend(self.strength)
+            .to_array();
+    }
+}
+
 /// One camera's look at a world, and where its commands and buffers go.
 pub(super) struct WorldView<'a> {
     /// Its pass, and its place in the frame's plan.
@@ -74,6 +116,14 @@ impl Client {
         let lens = view.lens();
         let mut scene = Self::scene_for(&lens, frame.height, world.dim, time, &environment, &sky, self.brightness);
         scene.guest = self.surfaces.climates;
+        // The world shown, seen from elsewhere: the sun's maps of the main camera cover it too.
+        let sun = self
+            .surfaces
+            .sun
+            .filter(|_| foreign.is_none() && stages.has(Stages::SUN_LENT));
+        if let Some(sun) = &sun {
+            sun.lend(&mut scene, view.camera.pos);
+        }
         let primary = self.render_camera();
         let optical_eye = DVec3::from_array(primary.view_pose().eye);
         let first_person = self.camera_has(crate::tag_bits::camera::HAND);
@@ -174,7 +224,12 @@ impl Client {
                 &mut opaque,
                 &offscreen,
                 &lens,
-                crate::client::actor_sections::ViewActors { sections, dimension: world.dim, guests: &guests },
+                crate::client::actor_sections::ViewActors {
+                    sections,
+                    dimension: world.dim,
+                    guests: &guests,
+                    sun_depth: sun.map(|sun| sun.depth),
+                },
                 ticks,
                 entities,
                 blocks,
@@ -249,7 +304,37 @@ impl Client {
                 )
                 .0;
         }
+        // Looking up the columns open to the sky costs a few milliseconds each time. Where nothing
+        // falls around the camera there is nothing to look them up for.
+        let falls = [(0.0, 0.0), (10.0, 10.0), (-10.0, 10.0), (10.0, -10.0), (-10.0, -10.0)]
+            .into_iter()
+            .any(|(x, z)| {
+                let at = glam::DVec2::new(view.camera.pos.x + x, view.camera.pos.z + z);
+                let preset = &crate::content::content().game.weathers[weather_field.at(at) as usize];
+                preset.falls() && preset.look.falls > 0.0
+            });
+        if stages.has(Stages::PRECIPITATION) && falls {
+            // The view's projection ends at the plane of its opening, and with it what falls
+            // between the camera and that plane.
+            let (dt, weather_ticks) = (self.frame_dt, time - world.time as f64 + ticks as f64);
+            self.weather_render.draw(
+                &mut pass.weather,
+                gpu,
+                &mut translucent,
+                &offscreen,
+                &view.camera,
+                scene_buf,
+                world,
+                weather_field,
+                weather_ticks,
+                dt,
+            );
+        }
         gpu.mapped(scene_buf)[..size_of::<Scene>()].copy_from_slice(bytemuck::bytes_of(&scene));
         Some((scene.fog_color, opaque, translucent))
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/support/main_sun.rs"]
+mod tests;

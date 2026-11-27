@@ -7,6 +7,8 @@ pub(crate) struct Surfaces {
     pub(super) scenes: FxHashMap<u32, remote_scene::RemoteScene>,
     pub(crate) frame: u64,
     pub(super) renderer: surface_render::SurfaceRenderer,
+    /// The sun's maps of the main camera this frame, for the views that look at its dimension.
+    pub(super) sun: Option<surface_render::MainSun>,
     pub(super) target: Option<(crate::opening::Target, Hit)>,
     pub(super) mining: Option<crate::opening::Target>,
     pub(super) actor: Option<(u64, u32, u64)>,
