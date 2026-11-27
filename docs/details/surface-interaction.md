@@ -20,6 +20,20 @@ that moves the player (a bed) moves them only for that call.
 A player sees their own body through a pair of openings that lead back to them, and can
 strike it.
 
+## Openings on moving structures
+
+The opening and where it leads are read where their structures are when the server takes the
+action: its own pose of each, not the one the client drew when it aimed, which is a few ticks
+behind. The two need not agree to the digit. The server looks again from the player's eye and
+asks only that the first thing the look meets beyond the opening is the same block or the same
+entity the client named, within the reach left; a look that grazes the edge of a block on a
+structure that moves fast may be refused and is aimed again the next frame.
+
+What is acted on beyond the opening has to be of the world's own grid, or an entity. A block
+that is itself part of a moving structure on the far side is not reached: the messages that
+name the target say no grid, and the client does not pick a structure's blocks through an
+opening.
+
 ## Limits
 
 - An item that is not a block and acts along its own ray (a bucket, a spawn egg) is used in

@@ -6156,6 +6156,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wormhole"
+version = "26.11.8"
+dependencies = [
+ "base_api",
+ "crossbeam-channel",
+ "glam 0.34.1",
+ "weft_engine",
+ "weft_render",
+ "weft_sdk",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
