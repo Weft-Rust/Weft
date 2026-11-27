@@ -12,7 +12,7 @@ pub mod data;
 pub mod editor;
 pub mod environment;
 mod surface;
-pub use surface::{SceneInterest, SurfaceCameraArgs, SurfaceOutput, SurfaceView, ViewPose};
+pub use surface::{Place, SceneInterest, SurfaceCameraArgs, SurfaceLink, SurfaceOutput, SurfaceView, ViewPose, through};
 
 use core::ffi::c_void;
 use core::sync::atomic::AtomicU32;

@@ -786,6 +786,7 @@ fn engine_components() -> Vec<RawEntry> {
             cf::SAVE | shown,
             vec![0; size_of::<abi::SceneInterest>()],
         ),
+        (abi::SurfaceLink::COMPONENT, <abi::SurfaceLink as abi::Schema>::SCHEMA, shown, vec![0; size_of::<abi::SurfaceLink>()]),
         (abi::SurfaceView::COMPONENT, <abi::SurfaceView as abi::Schema>::SCHEMA, cf::SAVE | shown, vec![0; size_of::<abi::SurfaceView>()]),
         (abi::comp::ENERGY, energy.0, energy.1, energy.2),
         (MODIFIERS, "bytes", cf::SAVE, Vec::new()),

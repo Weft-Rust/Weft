@@ -367,6 +367,7 @@ macro_rules! schema_data {
 schema_data!(
     BrainMemory,
     HeldChange,
+    SurfaceLink,
     SurfaceView,
     SceneInterest,
     ShapeStep,

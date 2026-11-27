@@ -35,6 +35,64 @@ impl SurfaceView {
     }
 }
 
+/// A point of one grid: the world's own (`frame` 0) or the one a structure carries (`frame`: the
+/// structure's entity), in a dimension. A surface's rectangle is in the grid of its holder.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    pub position: [f64; 3],
+    pub frame: u64,
+    /// Stable dimension name hash (SDK `dimension_key`).
+    pub dimension: u64,
+}
+/// What a `SurfaceLink` lets through.
+pub mod through {
+    /// Models crossing the surface are drawn on both sides of it, each cut at its plane.
+    pub const BODIES: u32 = 1;
+    /// Block use, mining and attacks reach through, within what is left of the player's reach.
+    pub const INTERACTION: u32 = 1 << 1;
+    /// Light crosses, and the cells the surface cuts keep the light of both rooms.
+    pub const LIGHT: u32 = 1 << 2;
+    /// The engine tells of what crosses the surface (`event::SURFACE_CROSSED`).
+    pub const SENSOR: u32 = 1 << 3;
+    pub const ALL: u32 = BODIES | INTERACTION | LIGHT | SENSOR;
+}
+
+/// Where a finite `SurfaceView` leads: the rigid mapping from the grid of its holder to the place
+/// on the other side, and what goes through. A point `p` before the surface is at
+/// `target.position + rotation * (p - center)` beyond it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceLink {
+    /// The image of the surface's center.
+    pub target: Place,
+    /// Unit quaternion xyzw turning vectors of the holder's grid into vectors of the target's.
+    pub rotation: [f64; 4],
+    /// `through` bits.
+    pub through: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+impl crate::Schema for SurfaceLink {
+    const SCHEMA: &'static str = "{target:[f64;3],frame:u64,dimension:u64,rotation:[f64;4],through:u32,reserved:u32}";
+}
+impl SurfaceLink {
+    pub const COMPONENT: &'static str = "core:surface_link";
+
+    /// Zeroed or malformed components link nothing.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != size_of::<Self>() {
+            return None;
+        }
+        let link = crate::data::from_bytes::<Self>(bytes)?;
+        let norm = link.rotation.iter().map(|v| v * v).sum::<f64>();
+        (link.target.dimension != 0 && reachable(link.target.position) && (norm - 1.).abs() < 1e-6).then_some(link)
+    }
+
+    pub fn lets(&self, through: u32) -> bool {
+        self.through & through == through
+    }
+}
 /// A bounded scene subscription requested near the owning entity, independent of rendering.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
