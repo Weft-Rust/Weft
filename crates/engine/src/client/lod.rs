@@ -68,6 +68,10 @@ const MAX_QUADS: usize = 48_000;
 const MAX_MODEL_BOXES: usize = 6;
 /// Time taken to dither between a parent tile and its four children.
 const LOD_FADE: Duration = Duration::from_millis(250);
+/// How long detail stays reduced after memory ran short before a finer level is tried again. It
+/// doubles each time memory runs short, up to the second value, and halves again while it holds:
+/// a machine that cannot hold more is asked seldom, and a passing shortage is over in seconds.
+const MEMORY_WAIT: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(64));
 /// Extra face records kept on the GPU when a tile leaves the selected tree (32 MiB).
 const SPARE_QUADS: usize = (32 << 20) / 16;
 /// After this far below the cave mouth the diffuse sky is gone.
@@ -1327,6 +1331,10 @@ pub struct Lod {
     cache_misses: FxHashSet<TileKey>,
     memory_min_level: u32,
     memory_retry: Option<Instant>,
+    /// When the next finer level is let back in, or the wait is shortened, and the wait itself
+    /// (`MEMORY_WAIT`).
+    memory_ease: Option<Instant>,
+    memory_wait: Duration,
     generation: u64,
     pending: FxHashSet<TileKey>,
     /// Tiles wanted, coarse first then nearest, and the view that selected them.
@@ -1334,6 +1342,8 @@ pub struct Lod {
     wanted_at: Option<LodView>,
     // Ordinary-view tiles protected from eviction, and where they were last seen.
     remembered: FxHashMap<TileKey, DVec3>,
+    /// What the last selection needed: the rest of what is held is kept for other directions.
+    needed: FxHashSet<TileKey>,
     /// Ready or pending tiles requested exclusively for a magnified view.
     zoom_only: FxHashSet<TileKey>,
     zooming: bool,
@@ -1394,11 +1404,14 @@ impl Lod {
             cache_misses: FxHashSet::default(),
             memory_min_level: 0,
             memory_retry: None,
+            memory_ease: None,
+            memory_wait: MEMORY_WAIT.0,
             generation: 0,
             pending: FxHashSet::default(),
             wanted: Vec::new(),
             wanted_at: None,
             remembered: FxHashMap::default(),
+            needed: FxHashSet::default(),
             zoom_only: FxHashSet::default(),
             zooming: false,
             dirty: false,
@@ -1570,6 +1583,8 @@ impl Lod {
             self.cache_misses.clear();
             self.memory_min_level = 0;
             self.memory_retry = None;
+            self.memory_ease = None;
+            self.memory_wait = MEMORY_WAIT.0;
             for (key, _) in self.ready.drain() {
                 render.remove_lod(key);
             }
@@ -1657,7 +1672,9 @@ impl Lod {
             }
             let tile = match result {
                 Ok(BuiltTile::Meshed(m)) => {
-                    if !render.upload_lod(gpu, textures, m.key, &m.quads, m.counts, m.y) {
+                    if !render.upload_lod(gpu, textures, m.key, &m.quads, m.counts, m.y)
+                        && !(self.make_room(render) && render.upload_lod(gpu, textures, m.key, &m.quads, m.counts, m.y))
+                    {
                         self.memory_pressure(key);
                         break;
                     }
@@ -1665,7 +1682,7 @@ impl Lod {
                 }
                 Ok(BuiltTile::Far(key)) => {
                     far_built += 1;
-                    if !render.upload_far_lod(gpu, key) {
+                    if !render.upload_far_lod(gpu, key) && !(self.make_room(render) && render.upload_far_lod(gpu, key)) {
                         self.memory_pressure(key);
                         break;
                     }
@@ -1701,6 +1718,7 @@ impl Lod {
             self.memory_retry = None;
             self.dirty = true;
         }
+        self.ease_memory(Instant::now());
         let changed = self.dirty
             || released
             || self
@@ -1759,6 +1777,7 @@ impl Lod {
                 needed.extend(&fade.fine);
             }
             self.trim(&needed, render);
+            self.needed = needed;
             self.request(far_compute.is_some());
             log::debug!(target: "load", "lod fov {:.2}, range {}, tiles {}, levels {}..{}, shown {} (finest {:?}), zoom-only resident {}, far GPU {}",
                 camera.fov, reach, self.wanted.len(), self.wanted.iter().map(|k| k.level).min().unwrap_or(0), self.max_level,
@@ -1792,14 +1811,67 @@ impl Lod {
         render.release_empty_pages(gpu);
     }
 
+    /// The tiles held that `needed` has no use for: kept for when the camera turns back. Half of
+    /// them, the longest unused first.
+    fn spare_tiles(&self, needed: &FxHashSet<TileKey>) -> Vec<TileKey> {
+        let mut spare: Vec<_> = self
+            .ready
+            .iter()
+            .filter(|(key, _)| !needed.contains(key))
+            .map(|(&key, tile)| (tile.last_used, key))
+            .collect();
+        spare.sort_unstable();
+        spare.truncate(spare.len().div_ceil(2));
+        spare.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Lets go of tiles kept for other directions so that one the view shows now can be held.
+    /// Turning gathers them from all around, and they count against the same memory: without
+    /// this the tile that did not fit was taken for memory run short (`memory_pressure`) while
+    /// most of what was held was not on screen. False when there was nothing to let go.
+    fn make_room(&mut self, render: &mut super::world_render::WorldRenderer) -> bool {
+        let spare = self.spare_tiles(&self.needed);
+        log::debug!(target: "alloc", "LOD memory is full: letting go of {} tiles kept for other directions", spare.len());
+        for &key in &spare {
+            self.ready.remove(&key);
+            self.remembered.remove(&key);
+            if !self.pending.contains(&key) {
+                self.zoom_only.remove(&key);
+            }
+            render.remove_lod(key);
+        }
+        !spare.is_empty()
+    }
+
     fn memory_pressure(&mut self, key: TileKey) {
         log::debug!(target: "alloc", "LOD tile {key:?} could not be uploaded, reducing detail");
         self.memory_min_level = self
             .memory_min_level
             .max((key.level + 1).min(self.max_level));
-        self.memory_retry = Some(Instant::now() + Duration::from_secs(1));
+        let now = Instant::now();
+        self.memory_retry = Some(now + Duration::from_secs(1));
+        self.memory_ease = Some(now + self.memory_wait);
+        self.memory_wait = (self.memory_wait * 2).min(MEMORY_WAIT.1);
         self.remembered.clear();
         self.dirty = true;
+    }
+
+    /// Lets detail come back after memory ran short: a level finer each time the wait has passed
+    /// with nothing refused. What ran short may have been a moment's worth (the tiles of every
+    /// direction kept while cubes were slow to come), and nothing else would lower the level
+    /// again short of leaving the world.
+    fn ease_memory(&mut self, now: Instant) {
+        if self.memory_retry.is_some() || self.memory_ease.is_none_or(|t| t > now) {
+            return;
+        }
+        if self.memory_min_level > 0 {
+            self.memory_min_level -= 1;
+            self.memory_ease = Some(now + self.memory_wait);
+            self.dirty = true;
+        } else {
+            self.memory_wait = (self.memory_wait / 2).max(MEMORY_WAIT.0);
+            self.memory_ease = (self.memory_wait > MEMORY_WAIT.0).then(|| now + self.memory_wait);
+        }
     }
 
     fn change_frontier(&mut self, next: FxHashSet<TileKey>, now: Instant) {
@@ -2521,6 +2593,66 @@ mod tests {
         let mut shown = Vec::new();
         assert!(lod.cover(fine.parent(), &needed, &mut shown));
         assert_eq!(shown, [fine.parent()]);
+    }
+
+    #[test]
+    fn detail_comes_back_after_memory_ran_short() {
+        let view = selection(70.0, 1080, 4096);
+        let heights = (0.0, 256.0);
+        let mut lod = Lod::new(unbounded().0, PathBuf::new(), None);
+        settle(&mut lod, view, heights);
+        let fine = lod.wanted.iter().find(|k| k.level == 0).copied().unwrap();
+        lod.memory_pressure(fine);
+        lod.memory_pressure(fine.parent());
+        assert_eq!(lod.memory_min_level, 2);
+        let later = |seconds| Instant::now() + Duration::from_secs(seconds);
+        // Not while requests are held back, and not before the wait has passed.
+        lod.ease_memory(later(3600));
+        assert_eq!(lod.memory_min_level, 2);
+        lod.memory_retry = None;
+        lod.ease_memory(later(1));
+        assert_eq!(lod.memory_min_level, 2);
+        // A level at a time, each after the wait, which two shortages have made longer.
+        lod.ease_memory(later(100));
+        assert_eq!(lod.memory_min_level, 1);
+        lod.ease_memory(later(101));
+        assert_eq!(lod.memory_min_level, 1);
+        lod.ease_memory(later(200));
+        assert_eq!(lod.memory_min_level, 0);
+        lod.pick(view, heights, None);
+        assert!(lod.wanted.contains(&fine));
+        // And the wait shortens again while memory holds.
+        assert_eq!(lod.memory_wait, MEMORY_WAIT.0 * 4);
+        lod.ease_memory(later(300));
+        lod.ease_memory(later(400));
+        assert_eq!((lod.memory_wait, lod.memory_ease), (MEMORY_WAIT.0, None));
+    }
+
+    #[test]
+    fn tiles_kept_for_other_directions_are_the_ones_let_go() {
+        let mut lod = Lod::new(unbounded().0, PathBuf::new(), None);
+        let view = selection(70.0, 1080, 4096);
+        let heights = (0.0, 256.0);
+        settle(&mut lod, view, heights);
+        let ahead = lod.pick(view, heights, None);
+        let back = LodView { projection: view.projection * Mat4::from_rotation_y(std::f32::consts::PI), ..view };
+        settle(&mut lod, back, heights);
+        let behind = lod.pick(back, heights, None);
+        let kept: FxHashSet<_> = lod
+            .ready
+            .keys()
+            .filter(|key| !behind.contains(key))
+            .copied()
+            .collect();
+        assert!(ahead.iter().any(|key| kept.contains(key)));
+        // None of what the view needs now, and half of the rest at a time.
+        let spare = lod.spare_tiles(&behind);
+        assert!(spare.iter().all(|key| kept.contains(key)));
+        assert_eq!(spare.len(), kept.len().div_ceil(2));
+        assert!(
+            lod.spare_tiles(&lod.ready.keys().copied().collect())
+                .is_empty()
+        );
     }
 
     #[test]
