@@ -1,6 +1,7 @@
-//! A view the player looks at straight is drawn into a color and depth target of its own. A
-//! projective view inside it renders into that target through the stencil mask. Mapped views
-//! and the temporal cache use offscreen targets.
+//! A view the player looks at straight is drawn into a color and depth target of its own, as
+//! big as the part of the screen its opening shows (`targets`). A projective view inside it
+//! renders into that target through the stencil mask. Mapped views and the temporal cache use
+//! offscreen targets.
 //! A view's corners are drawn with ordinary world depth so nearby geometry occludes the image.
 
 mod budget;
@@ -8,6 +9,7 @@ mod fog;
 mod join;
 mod pass;
 mod record;
+mod targets;
 pub(super) use record::MainSun;
 
 use crate::assets::Assets;
@@ -15,6 +17,7 @@ use budget::Budget;
 use fog::Seals;
 use join::*;
 use pass::*;
+use targets::{Rect, Targets, ViewTexture};
 
 use super::surface_plan::{Held, Scissor, SurfacePlan, VisibleSurface};
 use glam::{DVec3, Mat4};
@@ -27,9 +30,18 @@ use super::view_state::ViewState;
 use super::world_render::{ApertureVertex, Occlusion};
 use crate::gpu_layout::Scene;
 
-impl From<Scissor> for Cmd {
-    fn from(rect: Scissor) -> Self {
-        Cmd::Scissor { x: rect.x as i32, y: rect.y as i32, w: rect.w, h: rect.h }
+impl Scissor {
+    /// As a command, in the pixels of a picture that is the part `picture` of the one the
+    /// scissor was worked out for: what of it lies in that part.
+    fn within(self, picture: Rect) -> Cmd {
+        let low = [self.x.max(picture.origin[0]), self.y.max(picture.origin[1])];
+        let high = [self.x + self.w, self.y + self.h];
+        Cmd::Scissor {
+            x: (low[0] - picture.origin[0]) as i32,
+            y: (low[1] - picture.origin[1]) as i32,
+            w: high[0].saturating_sub(low[0]),
+            h: high[1].saturating_sub(low[1]),
+        }
     }
 }
 
@@ -43,6 +55,8 @@ pub(super) struct SurfaceRenderer {
     /// Seconds the mist has drifted.
     clock: f32,
     passes: Vec<Pass>,
+    /// The pictures views are drawn into.
+    targets: Targets,
     seals: Seals,
     /// Scenes whose actors are loaded, as of which generation and tick.
     prepared: rustc_hash::FxHashMap<u32, (u64, u64)>,
@@ -100,6 +114,7 @@ impl SurfaceRenderer {
             veil,
             clock: 0.,
             passes: Vec::new(),
+            targets: Targets::default(),
             seals: Seals::default(),
             prepared: Default::default(),
             assets: assets.clone(),
@@ -119,8 +134,9 @@ impl SurfaceRenderer {
             }
         }
         for pass in self.passes.drain(..) {
-            pass.destroy(gpu);
+            pass.destroy(gpu, &mut self.targets);
         }
+        self.targets.destroy(gpu);
     }
 
     /// The pass of the view along `path`: the one it had, or with `make` a new one.
@@ -161,10 +177,13 @@ impl SurfaceRenderer {
 
     /// Before a plan is drawn: frees the passes of views not drawn for a while.
     fn begin(&mut self, gpu: &mut dyn Backend, frame: u64) {
+        self.targets.begin_frame(gpu);
         let mut slot = 0;
         while slot < self.passes.len() {
             if frame.wrapping_sub(self.passes[slot].used) > UNUSED_FRAMES {
-                self.passes.swap_remove(slot).destroy(gpu);
+                self.passes
+                    .swap_remove(slot)
+                    .destroy(gpu, &mut self.targets);
             } else {
                 self.passes[slot].taken = false;
                 slot += 1;
@@ -181,10 +200,8 @@ impl Client {
         self.surfaces.renderer.prepared.clear();
         for pass in &mut self.surfaces.renderer.passes {
             pass.forget_actors();
-            for frame in pass.frames.iter_mut().flatten() {
-                if let Some(t) = &mut frame.target {
-                    t.cached = None;
-                }
+            if let Some(target) = &mut pass.target {
+                target.cached = None;
             }
         }
         for scene in self.surfaces.scenes.values_mut() {
@@ -252,6 +269,9 @@ impl Client {
         let mut plan =
             SurfacePlan::new(roots, frame_size, masks.is_some(), allowance, expected, limit, |path| self.surfaces.renderer.held(path));
         let mut composites = Vec::new();
+        // The picture each view of the plan is drawn into, as a part of the whole picture its
+        // camera would fill: of the frame, for a view the player looks at straight.
+        let mut places: Vec<Rect> = Vec::new();
         let mut recorded = Vec::new();
         loop {
             let started = std::time::Instant::now();
@@ -261,6 +281,12 @@ impl Client {
             let size = node.size;
             let direct = node.direct;
             composites.push(CommandList::default());
+            // The picture its opening is put in: the frame, or the picture of the view around
+            // it. What is inside a view that is not drawn is not drawn either.
+            let around = node.parent.map_or(Rect::whole(frame_size), |p| places[p]);
+            places.push(around);
+            let mut quad = Quad::of(&view.aperture, around, node.parent_size);
+            (quad.mapping, quad.mirror_x, quad.clear) = (view.mapping, view.mirror_x, background);
             let key = (!direct).then(|| CachedView {
                 model_sections: self.surfaces.sections.revision,
                 first_person_body: self
@@ -282,18 +308,7 @@ impl Client {
                 .pass(&view.path, self.surfaces.frame, node.draw_world)
             else {
                 if let Some(buffer) = self.surfaces.renderer.seals.take(gpu, frame) {
-                    let mut quad = Quad {
-                        vertices: [ApertureVertex::default(); 10],
-                        size: node.parent_size.map(|n| n as f32),
-                        image: 0,
-                        mapping: view.mapping,
-                        mirror_x: view.mirror_x,
-                        veil: 1.,
-                        time: clock,
-                        padding: 0,
-                        clear: background,
-                    };
-                    quad.vertices[..view.aperture.len()].copy_from_slice(&view.aperture);
+                    (quad.veil, quad.time) = (1., clock);
                     gpu.mapped(buffer)[..size_of::<Quad>()].copy_from_slice(bytemuck::bytes_of(&quad));
                     let parent = if let Some(p) = node.parent { &mut composites[p] } else { &mut *main };
                     aperture(parent, self.surfaces.renderer.seal, buffer, ((view.aperture.len() - 2) * 3) as u32);
@@ -304,32 +319,19 @@ impl Client {
             pass.follow(node.wanted, node.draw_world, self.frame_dt);
             let veil = pass.veil;
             let count = ((view.aperture.len() - 2) * 3) as u32;
+            // The image it was last drawn into, while that is of the same look at the same world.
             let cached = key.as_ref().and_then(|key| {
-                pass.frames
-                    .iter()
-                    .flatten()
-                    .filter_map(|f| f.target.as_ref())
-                    .filter(|t| t.size == size && t.cached.as_ref() == Some(key) && (clock - t.at).rem_euclid(4096.) < STALE_SECONDS)
-                    .max_by_key(|t| t.updated)
-                    .map(|t| gpu.texture_index(t.color))
+                pass.target
+                    .as_ref()
+                    .filter(|t| t.whole == size && t.cached.as_ref() == Some(key) && (clock - t.at).rem_euclid(4096.) < STALE_SECONDS)
+                    .map(|t| (gpu.texture_index(t.color), t.rect))
             });
-            let aperture_buf = pass.frame(gpu, frame).quad;
-            let mut quad = Quad {
-                vertices: [ApertureVertex::default(); 10],
-                size: node.parent_size.map(|n| n as f32),
-                image: 0,
-                mapping: view.mapping,
-                mirror_x: view.mirror_x,
-                veil,
-                time: clock,
-                padding: 0,
-                clear: background,
-            };
-            quad.vertices[..view.aperture.len()].copy_from_slice(&view.aperture);
+            let aperture_buf = pass.quad(gpu, frame.slot);
+            (quad.veil, quad.time) = (veil, clock);
             if !node.draw_world {
                 let parent = if let Some(p) = node.parent { &mut composites[p] } else { &mut *main };
-                let pipeline = if let Some(image) = cached {
-                    quad.image = image;
+                let pipeline = if let Some((image, rect)) = cached {
+                    quad.show(image, if node.projective { rect } else { Rect::whole(node.parent_size) }, around);
                     self.surfaces.renderer.pipeline
                 } else {
                     self.surfaces.renderer.seal
@@ -345,13 +347,36 @@ impl Client {
             };
             log::trace!(target: "surface_trace", "frame={} event=draw path={:?} main_dim={} target_dim={} generation={generation}",
                 self.surfaces.frame, view.path, self.here.world.dim, view.dimension);
-            let lens = view.lens();
+            // Its picture: that of the view around it for one drawn through the stencil; else
+            // targets of its own. Those of a view shown by the place on the screen are as big
+            // as the part of the screen its opening shows, in steps, and its world is drawn by
+            // a lens cropped to that part.
+            let place = if direct {
+                around
+            } else {
+                let want = match node.projective {
+                    true => Rect { origin: [node.scissor.x, node.scissor.y], size: [node.scissor.w, node.scissor.h] },
+                    false => Rect::whole(size),
+                };
+                let renderer = &mut self.surfaces.renderer;
+                renderer
+                    .targets
+                    .lease(gpu, &mut renderer.passes[slot].target, want, size, node.projective)
+                    .rect
+            };
+            places[index] = place;
+            let whole_lens = view.lens();
+            let lens = Lens { projection: place.crop(size) * whole_lens.projection, ..view.lens() };
             // A view drawn into the picture of the one around it has no depth of its own to
             // lay the air over: only one with a target has that stage.
             let mut stages = if direct { record::VIEW } else { record::VIEW.with(Stages::AIR) };
-            let Some(record::ViewScene { scene, air, sun_depth, falls }) = self.view_scene(view, &lens, shown, size[1], stages) else {
+            // The scene is of the whole picture: how far detail reaches goes by its height. Only
+            // the projection is the cropped one.
+            let Some(record::ViewScene { mut scene, air, sun_depth, falls }) = self.view_scene(view, &whole_lens, shown, size[1], stages)
+            else {
                 continue;
             };
+            scene.view_proj = (lens.projection * lens.cam.view()).to_cols_array_2d();
             if falls {
                 stages = stages.with(Stages::PRECIPITATION);
             }
@@ -392,7 +417,7 @@ impl Client {
                 .filter(|(t, _)| !self.hide_gui && t.dim == view.dimension && view.path.as_slice() == [(self.here.world.dim, t.via)])
                 .map(|(_, hit)| (hit, crate::physics::Transform::default()));
             let marks = selection.map(|target| Marks { target: Some(target), ..Marks::default() });
-            let picture = FrameInfo { width: size[0], height: size[1], slot: frame.slot };
+            let picture = FrameInfo { width: place.size[0], height: place.size[1], slot: frame.slot };
             let mut world = Recorded::default();
             let there = self.with_pass_view(slot, |client, state| {
                 // The view's distant terrain outlives its passes, and is kept apart from them
@@ -420,15 +445,17 @@ impl Client {
             }
             let pass = &mut self.surfaces.renderer.passes[slot];
             quad.clear = world.clear;
-            let picture = if direct {
-                Picture::Inline
-            } else {
-                let target = pass.frame(gpu, frame).texture(gpu, size);
-                target.cached = key;
-                target.updated = self.surfaces.frame;
-                target.at = clock;
-                quad.image = gpu.texture_index(target.color);
-                Picture::Own { color: Target::Texture(target.color), depth: target.depth }
+            let picture = match pass.target.as_mut().filter(|_| !direct) {
+                Some(target) => {
+                    target.cached = key;
+                    target.updated = self.surfaces.frame;
+                    target.at = clock;
+                    // An image not sized by the place on the screen is still of all the picture.
+                    let image = if node.projective { place } else { Rect::whole(node.parent_size) };
+                    quad.show(gpu.texture_index(target.color), image, around);
+                    Picture::Own { color: Target::Texture(target.color), depth: target.depth }
+                }
+                None => Picture::Inline,
             };
             gpu.mapped(aperture_buf)[..size_of::<Quad>()].copy_from_slice(bytemuck::bytes_of(&quad));
             // Over all of the view, the views inside it too. One drawn to a texture is veiled
@@ -441,11 +468,12 @@ impl Client {
                 parent: node.parent,
                 reference: node.reference,
                 mask: if direct { masks } else { None },
-                parent_scissor: node.parent_scissor.into(),
+                // In the pixels of the picture each is set in, which is a part of the whole one.
+                parent_scissor: node.parent_scissor.within(around),
                 quad: aperture_buf,
                 count,
                 slot,
-                target: ViewTarget { picture, size, scissor: Some(node.scissor.into()), timed: false },
+                target: ViewTarget { picture, size: place.size, scissor: Some(node.scissor.within(place)), timed: false },
                 world,
             });
             plan.recorded(started.elapsed());

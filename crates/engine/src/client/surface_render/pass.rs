@@ -8,31 +8,41 @@ use super::*;
 pub(super) struct Quad {
     // Clipping a convex quad by the eye, four sides and an exit plane adds at most six vertices.
     pub(super) vertices: [ApertureVertex; 10],
+    /// Where the image of a view shown by the place on the screen lies among the pixels of the
+    /// picture this is drawn into: its corner, which may be outside, and its size. The image is
+    /// of the part of the screen its opening shows (`targets`), not of all of it.
+    pub(super) origin: [f32; 2],
     pub(super) size: [f32; 2],
-    pub(super) image: u32,
-    pub(super) mapping: u32,
-    pub(super) mirror_x: u32,
     /// How far fog has closed over the view, 0 to 1, and the seconds its mist drifts by.
     pub(super) veil: f32,
     pub(super) time: f32,
-    pub(super) padding: u32,
+    pub(super) image: u32,
+    pub(super) mapping: u32,
+    pub(super) mirror_x: u32,
+    pub(super) padding: [u32; 3],
     pub(super) clear: [f32; 4],
 }
 
-pub(super) struct SurfaceFrame {
-    pub(super) quad: BufferId,
-    pub(super) target: Option<ViewTexture>,
-}
+impl Quad {
+    /// The opening `aperture` as it is in a picture that is the part `around` of one of `whole`
+    /// pixels: its corners were worked out for all of that one.
+    pub(super) fn of(aperture: &[ApertureVertex], around: Rect, whole: [u32; 2]) -> Self {
+        let mut quad: Quad = bytemuck::Zeroable::zeroed();
+        let crop = around.crop(whole);
+        for (to, from) in quad.vertices.iter_mut().zip(aperture) {
+            *to = *from;
+            to.point = (crop * glam::Vec4::from(from.point)).to_array();
+        }
+        quad
+    }
 
-pub(super) struct ViewTexture {
-    pub(super) color: TextureId,
-    pub(super) depth: TextureId,
-    pub(super) size: [u32; 2],
-    pub(super) cached: Option<CachedView>,
-    pub(super) updated: u64,
-    /// The renderer's clock then: an image kept this long without a frame to draw it anew in
-    /// shows a world that has stopped, and gives way to fog (`STALE_SECONDS`).
-    pub(super) at: f32,
+    /// Shows the image of a view by the place on the screen: one that is the part `image` of a
+    /// picture laid over the one this is drawn into, itself the part `around` of it.
+    pub(super) fn show(&mut self, index: u32, image: Rect, around: Rect) {
+        self.image = index;
+        self.origin = [0, 1].map(|axis| image.origin[axis] as f32 - around.origin[axis] as f32);
+        self.size = image.size.map(|n| n as f32);
+    }
 }
 
 #[derive(PartialEq)]
@@ -45,16 +55,6 @@ pub(super) struct CachedView {
     pub(super) eye: DVec3,
     pub(super) projection: Mat4,
     pub(super) window: Vec<glam::Vec2>,
-}
-
-impl SurfaceFrame {
-    pub(super) fn destroy(self, gpu: &mut dyn Backend) {
-        gpu.destroy_buffer(self.quad);
-        if let Some(t) = self.target {
-            gpu.destroy_texture(t.color);
-            gpu.destroy_texture(t.depth);
-        }
-    }
 }
 
 /// A view keeps its targets and what it knows of its actors as long as it has been drawn lately.
@@ -76,7 +76,11 @@ pub(super) struct Pass {
     /// The frame it was last drawn in, and whether a view of the plan being drawn has it.
     pub(super) used: u64,
     pub(super) taken: bool,
-    pub(super) frames: Vec<Option<SurfaceFrame>>,
+    /// The opening it is put on the screen with, a buffer per frame in flight.
+    pub(super) quads: Vec<Option<BufferId>>,
+    /// The picture it is drawn into, when not into the one of the view around it: one for all
+    /// frames in flight (`Targets`).
+    pub(super) target: Option<ViewTexture>,
     /// What the renderers keep for the view's camera, as they do for the main one. Its cubes
     /// are picked from the region lists (`Pass::new`); its distant terrain is kept with
     /// `SurfaceLods`, which a pass does not outlive, and is here only while a frame is recorded.
@@ -123,41 +127,22 @@ impl Pass {
         self.source = None;
     }
 
-    pub(super) fn destroy(mut self, gpu: &mut dyn Backend) {
-        for resources in self.frames.into_iter().flatten() {
-            resources.destroy(gpu);
+    /// Frees what it keeps; its targets go back to `targets`, for another view to take.
+    pub(super) fn destroy(mut self, gpu: &mut dyn Backend, targets: &mut Targets) {
+        for quad in self.quads.into_iter().flatten() {
+            gpu.destroy_buffer(quad);
+        }
+        if let Some(target) = self.target.take() {
+            targets.release(gpu, target);
         }
         self.view.terrain.destroy(gpu);
         self.view.destroy(gpu);
     }
 
-    pub(super) fn frame(&mut self, gpu: &mut dyn Backend, frame: &FrameInfo) -> &mut SurfaceFrame {
-        self.frames.resize_with(gpu.frames_in_flight(), || None);
-        self.frames[frame.slot].get_or_insert_with(|| SurfaceFrame {
-            quad: gpu.create_buffer(size_of::<Quad>() as u64, usage::STORAGE | usage::HOST, "surface aperture"),
-            target: None,
-        })
-    }
-}
-
-impl SurfaceFrame {
-    pub(super) fn texture(&mut self, gpu: &mut dyn Backend, size: [u32; 2]) -> &mut ViewTexture {
-        if self.target.as_ref().is_some_and(|t| t.size != size)
-            && let Some(old) = self.target.take()
-        {
-            gpu.destroy_texture(old.color);
-            gpu.destroy_texture(old.depth);
-        }
-        self.target.get_or_insert_with(|| {
-            let desc = TextureDesc { width: size[0], height: size[1], format: Format::Surface, mips: 1, render_target: true };
-            ViewTexture {
-                color: gpu.create_texture(&desc, "surface view"),
-                depth: gpu.create_texture(&TextureDesc { format: Format::Depth32, ..desc }, "surface view depth"),
-                size,
-                cached: None,
-                updated: 0,
-                at: 0.,
-            }
-        })
+    /// The buffer of its opening in frame slot `slot`.
+    pub(super) fn quad(&mut self, gpu: &mut dyn Backend, slot: usize) -> BufferId {
+        self.quads.resize_with(gpu.frames_in_flight(), || None);
+        *self.quads[slot]
+            .get_or_insert_with(|| gpu.create_buffer(size_of::<Quad>() as u64, usage::STORAGE | usage::HOST, "surface aperture"))
     }
 }

@@ -932,7 +932,10 @@ impl Sky {
         }
 
         let bolt_from = self.list.len() as u32;
-        lightning.append_bolts(&mut self.list, cam, frame.height, environment.sky_opacity);
+        // By the lens, not the camera's angle: a picture that is a part of the camera's whole
+        // one (the target of a view through a surface) has its pixels as wide as the whole.
+        let pixel = 2.0 / (lens.projection.y_axis.y.abs() * frame.height.max(1) as f32);
+        lightning.append_bolts(&mut self.list, cam, pixel, environment.sky_opacity);
         let bolts = self.list.len() as u32 - bolt_from;
         let over_from = self.list.len() as u32;
         let over = self.overlay_entries(gpu, overlays);

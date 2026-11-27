@@ -6,13 +6,17 @@ struct ApertureVertex {
 
 struct Surface {
     vertices: array<ApertureVertex, 10>,
+    // Where the image of a view shown by the place on the screen lies among the pixels of the
+    // picture this is drawn into: its corner and its size. It holds the part of the screen its
+    // opening shows, not all of it.
+    origin: vec2<f32>,
     size: vec2<f32>,
-    image: u32,
-    mapping: u32,
-    mirror_x: u32,
     // How far fog has closed over the view, 0 to 1, and the seconds its mist drifts by.
     veil: f32,
     time: f32,
+    image: u32,
+    mapping: u32,
+    mirror_x: u32,
     clear: vec4<f32>,
 }
 
@@ -92,7 +96,7 @@ fn fs_veil(input: Vertex) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs(input: Vertex) -> Fragment {
-    var uv = select(input.uv, input.position.xy / surface.size, surface.mapping == 1u);
+    var uv = select(input.uv, (input.position.xy - surface.origin) / surface.size, surface.mapping == 1u);
     if surface.mirror_x != 0u { uv.x = 1.0 - uv.x; }
     // Recover the original projected depth after perspective interpolation.
     // clamping corners instead changes depth and occlusion across a tilted triangle.

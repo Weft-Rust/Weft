@@ -226,6 +226,9 @@ pub(super) struct PlannedPass {
     pub(super) reference: u32,
     pub(super) size: [u32; 2],
     pub(super) scissor: Scissor,
+    /// Shown by the place on the screen, at the size of the picture around it: its image need
+    /// only hold the part of that picture its opening shows (`scissor`).
+    pub(super) projective: bool,
     pub(super) direct: bool,
     /// Whether the frame has room for the view. One no longer wanted is still drawn while fog
     /// closes over it.
@@ -376,6 +379,7 @@ impl SurfacePlan {
             reference: node.reference,
             size,
             scissor,
+            projective,
             direct,
             wanted,
             draw_world,

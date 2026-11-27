@@ -6,8 +6,8 @@ use weft_render::*;
 use winit::{dpi::PhysicalSize, event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows, window::Window};
 
 fn quad(gpu: &mut dyn Backend, left: f32, right: f32, radius: f32, depth: f32, color: [f32; 4]) -> BufferId {
-    // Ten 32-byte aperture vertices, followed by target size, sampling flags and clear color.
-    let mut words = [0f32; 92];
+    // Ten 32-byte aperture vertices, followed by where the image lies, sampling flags and clear color.
+    let mut words = [0f32; 96];
     for (i, (x, y)) in [(left, -radius), (right, -radius), (right, radius), (left, radius)]
         .into_iter()
         .enumerate()
@@ -15,7 +15,7 @@ fn quad(gpu: &mut dyn Backend, left: f32, right: f32, radius: f32, depth: f32, c
         let w = 4.0 + 2.0 * x;
         words[i * 8..i * 8 + 4].copy_from_slice(&[x * w, y * (1. - x * 0.25) * w, (depth + x * 0.05) * w, w]);
     }
-    words[88..].copy_from_slice(&color);
+    words[92..].copy_from_slice(&color);
     let bytes: Vec<_> = words.into_iter().flat_map(f32::to_ne_bytes).collect();
     let b = gpu.create_buffer(bytes.len() as u64, usage::STORAGE, "test aperture");
     gpu.write_buffer(b, 0, &bytes);
