@@ -12,11 +12,26 @@ use weft_abi::SurfaceView;
 
 use super::{DIRS, cube_of};
 
+/// A grid of cells, which a cell's position is in: the world's own of a dimension (`frame` 0),
+/// or the one a structure carries (`frame`: its entity). Only the world's grids have seams and
+/// are handed light yet; the address says the rest so that what comes later is no change to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Grid {
+    pub dim: u32,
+    pub frame: u64,
+}
+
+impl Grid {
+    pub const fn world(dim: u32) -> Self {
+        Self { dim, frame: 0 }
+    }
+}
+
 /// The cell on the other end and how directions turn on the way there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer {
-    /// The space (dimension) the cell is in.
-    pub space: u32,
+    /// The grid the cell is in.
+    pub grid: Grid,
     pub cell: IVec3,
     /// `DIRS` index there of each `DIRS` index here.
     pub turn: [u8; 6],
@@ -29,12 +44,12 @@ pub struct Seam {
     pub peer: Peer,
 }
 
-/// One opening: where it is and where it leads.
+/// One opening: where it is and where it leads, each in the cells of its own grid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Link {
-    pub space: u32,
+    pub grid: Grid,
     pub view: SurfaceView,
-    pub to: u32,
+    pub to: Grid,
     pub target: DVec3,
     pub rotation: DQuat,
 }
@@ -42,13 +57,13 @@ pub struct Link {
 /// Where a step from a cell arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
-    /// A cell of this space, with the direction of arrival.
+    /// A cell of this grid, with the direction of arrival.
     Here(IVec3, usize),
-    /// A cell of another space.
-    There(u32, IVec3, usize),
+    /// A cell of another grid.
+    There(Grid, IVec3, usize),
 }
 
-/// The seams of one space.
+/// The seams of one grid.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Seams {
     cells: FxHashMap<IVec3, Seam>,
@@ -120,11 +135,11 @@ impl Seams {
 
     /// Where light leaving `p` towards `d` arrives.
     #[inline]
-    pub fn next(&self, space: u32, p: IVec3, d: usize) -> Next {
+    pub fn next(&self, grid: Grid, p: IVec3, d: usize) -> Next {
         let n = p + DIRS[d];
         let far = |peer: &Peer, cell: IVec3| {
             let e = peer.turn[d] as usize;
-            if peer.space == space { Next::Here(cell, e) } else { Next::There(peer.space, cell, e) }
+            if peer.grid == grid { Next::Here(cell, e) } else { Next::There(peer.grid, cell, e) }
         };
         if let Some(seam) = self.cells.get(&p)
             && seam.back as usize == d
@@ -139,15 +154,15 @@ impl Seams {
         Next::Here(n, d)
     }
 
-    /// The seams of every space the links touch. Both ends of a pair may be given: they
+    /// The seams of every grid the links touch. Both ends of a pair may be given: they
     /// agree. An opening askew to the grid, or one lying between cells, makes no seam.
-    pub fn build(links: impl IntoIterator<Item = Link>) -> FxHashMap<u32, Seams> {
-        let mut all = FxHashMap::<u32, Seams>::default();
+    pub fn build(links: impl IntoIterator<Item = Link>) -> FxHashMap<Grid, Seams> {
+        let mut all = FxHashMap::<Grid, Seams>::default();
         // The same cells in the same order whichever end comes first.
         let mut links: Vec<_> = links.into_iter().collect();
         links.sort_by(|a, b| {
-            (a.space, a.view.center.map(f64::to_bits), a.to, a.target.to_array().map(f64::to_bits)).cmp(&(
-                b.space,
+            (a.grid, a.view.center.map(f64::to_bits), a.to, a.target.to_array().map(f64::to_bits)).cmp(&(
+                b.grid,
                 b.view.center.map(f64::to_bits),
                 b.to,
                 b.target.to_array().map(f64::to_bits),
@@ -180,7 +195,7 @@ impl Seams {
                 continue;
             }
             // The end that sorts first keeps the half towards its positive axis.
-            let here = (link.space, center.floor().as_ivec3().to_array());
+            let here = (link.grid, center.floor().as_ivec3().to_array());
             let there = (link.to, link.target.floor().as_ivec3().to_array());
             if here == there {
                 continue;
@@ -193,12 +208,12 @@ impl Seams {
                         + up * ((2. * (f64::from(y) + 0.5) / f64::from(height)) - 1.);
                     let a = (center + delta).floor().as_ivec3();
                     let b = (link.target + rotation * delta).floor().as_ivec3();
-                    all.entry(link.space)
+                    all.entry(link.grid)
                         .or_default()
-                        .insert(a, Seam { back: back as u8, peer: Peer { space: link.to, cell: b, turn } });
+                        .insert(a, Seam { back: back as u8, peer: Peer { grid: link.to, cell: b, turn } });
                     all.entry(link.to)
                         .or_default()
-                        .insert(b, Seam { back: peer_back, peer: Peer { space: link.space, cell: a, turn: back_turn } });
+                        .insert(b, Seam { back: peer_back, peer: Peer { grid: link.grid, cell: a, turn: back_turn } });
                 }
             }
         }
@@ -206,13 +221,14 @@ impl Seams {
     }
 }
 
-/// Sky of other spaces come through the seams of this one: for each cell it reaches, its level
-/// and whose sky it is. Their day and weather are not this space's, so it is kept apart from
-/// the sky light in the cubes. `read` gives a cell's light material and light.
+/// Sky of other dimensions come through the seams of this grid: for each cell it reaches, its
+/// level and whose sky it is (a dimension). Their day and weather are not this dimension's, so
+/// it is kept apart from the sky light in the cubes. `read` gives a cell's light material and
+/// light.
 pub fn guest_sky(
     seams: &Seams,
-    space: u32,
-    read: &impl Fn(u32, IVec3) -> Option<(crate::content::Tight, u32)>,
+    grid: Grid,
+    read: &impl Fn(Grid, IVec3) -> Option<(crate::content::Tight, u32)>,
 ) -> FxHashMap<IVec3, (u8, u32)> {
     use super::light::{arrived, passed_turned};
     let mut field = FxHashMap::<IVec3, (u8, u32)>::default();
@@ -228,7 +244,8 @@ pub fn guest_sky(
     };
     for (cell, seam) in seams.cells() {
         let peer = seam.peer;
-        if peer.space == space {
+        // Another grid under the same sky is no guest.
+        if peer.grid.dim == grid.dim {
             continue;
         }
         let back = seam.back as usize;
@@ -238,23 +255,23 @@ pub fn guest_sky(
         for (source, leaves, target, arrives) in
             [(peer.cell + DIRS[there], there ^ 1, cell, back ^ 1), (peer.cell, there, cell + DIRS[back], back)]
         {
-            let (Some((from, light)), Some((to, _))) = (read(peer.space, source), read(space, target)) else { continue };
+            let (Some((from, light)), Some((to, _))) = (read(peer.grid, source), read(grid, target)) else { continue };
             if from.seals & (1 << leaves) != 0 {
                 continue;
             }
             let level = arrived(&to, arrives, false, light as u8, 0);
-            put(&mut field, &mut queue, target, level, peer.space);
+            put(&mut field, &mut queue, target, level, peer.grid.dim);
         }
     }
     while let Some((p, level, from)) = queue.pop_front() {
         if field.get(&p) != Some(&(level, from)) {
             continue;
         }
-        let Some((material, _)) = read(space, p) else { continue };
+        let Some((material, _)) = read(grid, p) else { continue };
         for d in 0..6 {
-            // What would leave this space again is left out: one opening at a time.
-            let Next::Here(n, e) = seams.next(space, p, d) else { continue };
-            let Some((to, _)) = read(space, n) else { continue };
+            // What would leave this grid again is left out: one opening at a time.
+            let Next::Here(n, e) = seams.next(grid, p, d) else { continue };
+            let Some((to, _)) = read(grid, n) else { continue };
             let next = passed_turned(&material, &to, d, e, false, level, 0);
             put(&mut field, &mut queue, n, next, from);
         }

@@ -46,7 +46,7 @@ pub struct Space {
     pub resend: Vec<(IVec3, Arc<Cube>)>,
     pub(super) light_dirty: FxHashSet<IVec3>,
     /// Where openings join this space to others, and which space it is (Server::carry_light).
-    pub(super) seams: Option<(Arc<crate::world::seam::Seams>, u32)>,
+    pub(super) seams: Option<(Arc<crate::world::seam::Seams>, crate::world::seam::Grid)>,
     /// Sky of other dimensions come through openings (`seam::guest_sky`): its level in each cell
     /// and whose it is, and every dimension's daylight now, to weigh it by.
     pub(super) guest: Option<Arc<FxHashMap<IVec3, (u8, u32)>>>,

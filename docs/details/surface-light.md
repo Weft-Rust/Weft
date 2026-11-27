@@ -28,6 +28,9 @@ any light does, except that full sky no longer keeps its strength going down pas
   centers of its cells, and the mapping turns by quarter turns. Any other opening carries no
   light, and light passes it as if it were not there.
 - At most 4096 cells an opening.
+- Both ends are in the world's own grid. A cell is addressed by its dimension, its frame and its
+  position (`seam::Grid`), so a seam can name a cell of a moving structure, but a structure's
+  space is lit by itself: a link from or to one makes no seam and carries no light.
 - Sky of another dimension is followed through one opening, not on through a second, and
   shows on whole-block faces only. Sixteen dimensions can show their sky in another.
 - Faces lit by another sky have eight levels of light in place of sixteen.

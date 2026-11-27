@@ -5,7 +5,7 @@ use std::path::Path;
 use weft_abi::SurfaceView;
 use weft_engine::content::content;
 use weft_engine::world::light::{Cross, CubeMap, Lighter};
-use weft_engine::world::seam::{Link, Next, Seams, guest_sky};
+use weft_engine::world::seam::{Grid, Link, Next, Seams, guest_sky};
 use weft_engine::world::{Cube, cube_of, local_index};
 
 #[derive(Default)]
@@ -67,7 +67,7 @@ fn view(cell: IVec3) -> SurfaceView {
 type Glow = FxHashMap<IVec3, [u8; 3]>;
 
 /// Lights or puts out a lamp and carries light between the spaces until it settles.
-fn lamp(maps: &mut [Map], seams: &FxHashMap<u32, Seams>, glows: &mut [Glow], space: usize, at: IVec3, on: bool) {
+fn lamp(maps: &mut [Map], seams: &FxHashMap<Grid, Seams>, glows: &mut [Glow], space: usize, at: IVec3, on: bool) {
     if on {
         glows[space].insert(at, [15, 0, 0]);
     } else {
@@ -77,7 +77,7 @@ fn lamp(maps: &mut [Map], seams: &FxHashMap<u32, Seams>, glows: &mut [Glow], spa
     let mut mail: Vec<Cross> = {
         let mut lighter = Lighter::new(&mut maps[space], c, false)
             .with_extra(&glows[space])
-            .with_seams(seams.get(&(space as u32)), space as u32);
+            .with_seams(seams.get(&Grid::world(space as u32)), Grid::world(space as u32));
         lighter.source_changed(at);
         lighter.out
     };
@@ -90,14 +90,14 @@ fn lamp(maps: &mut [Map], seams: &FxHashMap<u32, Seams>, glows: &mut [Glow], spa
             let inbox: Vec<_> = mail
                 .iter()
                 .copied()
-                .filter(|m| m.space as usize == space && maps[space].0.contains_key(&cube_of(m.cell)))
+                .filter(|m| m.grid == Grid::world(space as u32) && maps[space].0.contains_key(&cube_of(m.cell)))
                 .collect();
             if inbox.is_empty() {
                 continue;
             }
             let mut lighter = Lighter::new(&mut maps[space], c, false)
                 .with_extra(&glows[space])
-                .with_seams(seams.get(&(space as u32)), space as u32);
+                .with_seams(seams.get(&Grid::world(space as u32)), Grid::world(space as u32));
             lighter.receive(&inbox);
             next.append(&mut lighter.out);
         }
@@ -114,8 +114,20 @@ fn rooms(spaces: usize) {
     maps[spaces - 1].0.insert(far, b);
     let other = spaces as u32 - 1;
     let seams = Seams::build([
-        Link { space: 0, view: view(hole_a), to: other, target: hole_b.as_dvec3() + DVec3::splat(0.5), rotation: DQuat::IDENTITY },
-        Link { space: other, view: view(hole_b), to: 0, target: hole_a.as_dvec3() + DVec3::splat(0.5), rotation: DQuat::IDENTITY },
+        Link {
+            grid: Grid::world(0),
+            view: view(hole_a),
+            to: Grid::world(other),
+            target: hole_b.as_dvec3() + DVec3::splat(0.5),
+            rotation: DQuat::IDENTITY,
+        },
+        Link {
+            grid: Grid::world(other),
+            view: view(hole_b),
+            to: Grid::world(0),
+            target: hole_a.as_dvec3() + DVec3::splat(0.5),
+            rotation: DQuat::IDENTITY,
+        },
     ]);
     let mut glows = vec![Glow::default(); spaces];
     let (x, s) = (IVec3::X, spaces - 1);
@@ -169,16 +181,16 @@ fn mending_takes_back_light_laid_straight_through() {
     lamp(&mut maps, &FxHashMap::default(), &mut glows, 0, hole_a + x * 2, true);
     assert_eq!(maps[0].light(hole_a - x), 12, "no seam yet");
     let seams = Seams::build([Link {
-        space: 0,
+        grid: Grid::world(0),
         view: view(hole_a),
-        to: 0,
+        to: Grid::world(0),
         target: hole_b.as_dvec3() + DVec3::splat(0.5),
         rotation: DQuat::IDENTITY,
     }]);
-    let own = &seams[&0];
+    let own = &seams[&Grid::world(0)];
     let mut lighter = Lighter::new(&mut maps[0], content(), false)
         .with_extra(&glows[0])
-        .with_seams(Some(own), 0);
+        .with_seams(Some(own), Grid::world(0));
     lighter.mend(own.cells().map(|(p, s)| (p, s.back)));
     assert!(lighter.out.is_empty());
     assert_eq!(maps[0].light(hole_a - x), 0);
@@ -191,21 +203,41 @@ fn both_ends_agree_when_turned() {
     let turn = DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2);
     let (a, b) = (IVec3::new(8, 8, 8), IVec3::new(40, 8, 8));
     let (pa, pb) = (a.as_dvec3() + DVec3::splat(0.5), b.as_dvec3() + DVec3::splat(0.5));
-    let there = Link { space: 0, view: view(a), to: 1, target: pb, rotation: turn };
+    let there = Link { grid: Grid::world(0), view: view(a), to: Grid::world(1), target: pb, rotation: turn };
     let turned = SurfaceView { center: pb.to_array(), half_right: (turn * DVec3::Z * 0.5).to_array(), half_up: [0., 0.5, 0.] };
-    let back = Link { space: 1, view: turned, to: 0, target: pa, rotation: turn.inverse() };
+    let back = Link { grid: Grid::world(1), view: turned, to: Grid::world(0), target: pa, rotation: turn.inverse() };
     let one = Seams::build([there]);
     assert_eq!(one, Seams::build([back]));
     assert_eq!(one, Seams::build([back, there]));
-    let (sa, sb) = (*one[&0].get(a).unwrap(), *one[&1].get(b).unwrap());
+    let (sa, sb) = (*one[&Grid::world(0)].get(a).unwrap(), *one[&Grid::world(1)].get(b).unwrap());
     assert_eq!(sa.back, 0, "the first end keeps its positive half");
     assert_eq!(sb.back, sa.peer.turn[0]);
     // Out of the back of one and in again by the same way.
-    let Next::There(1, cell, dir) = one[&0].next(0, a, 0) else { panic!() };
-    assert_eq!(one[&1].next(1, cell, dir ^ 1), Next::There(0, a, 1));
+    let Next::There(Grid { dim: 1, frame: 0 }, cell, dir) = one[&Grid::world(0)].next(Grid::world(0), a, 0) else { panic!() };
+    assert_eq!(one[&Grid::world(1)].next(Grid::world(1), cell, dir ^ 1), Next::There(Grid::world(0), a, 1));
     // A slanted opening makes no seam.
     let slanted = SurfaceView { half_right: [0.5, 0., 0.5], ..view(a) };
     assert!(Seams::build([Link { view: slanted, ..there }]).is_empty());
+}
+
+#[test]
+fn a_cell_is_addressed_by_the_grid_it_is_in() {
+    // The same cell of the world's grid and of a structure's in one dimension: two cells.
+    let (a, b) = (IVec3::new(8, 8, 8), IVec3::new(2, 3, 4));
+    let (world, deck) = (Grid::world(0), Grid { dim: 0, frame: 9 });
+    let seams =
+        Seams::build([Link { grid: world, view: view(a), to: deck, target: b.as_dvec3() + DVec3::splat(0.5), rotation: DQuat::IDENTITY }]);
+    assert_eq!(seams[&world].get(a).unwrap().peer.grid, deck);
+    assert_eq!(seams[&deck].get(b).unwrap().peer.grid, world);
+    // A step through leaves the world's grid for the structure's, not for a cell of its own.
+    let back = seams[&world].get(a).unwrap().back as usize;
+    assert!(matches!(seams[&world].next(world, a, back), Next::There(grid, ..) if grid == deck));
+    assert!(matches!(seams[&deck].next(deck, b, seams[&deck].get(b).unwrap().back as usize), Next::There(grid, ..) if grid == world));
+    // Between the two ends of one grid it stays there.
+    let same =
+        Seams::build([Link { grid: deck, view: view(a), to: deck, target: b.as_dvec3() + DVec3::splat(0.5), rotation: DQuat::IDENTITY }]);
+    assert!(matches!(same[&deck].next(deck, a, same[&deck].get(a).unwrap().back as usize), Next::Here(..)));
+    assert!(!same.contains_key(&world));
 }
 
 #[test]
@@ -222,24 +254,24 @@ fn sky_of_another_space_comes_through_as_a_guest() {
     day.set_light(local_index(hole_a), 14);
     let maps = [Map(FxHashMap::from_iter([(IVec3::ZERO, day)])), Map(FxHashMap::from_iter([(IVec3::ZERO, night)]))];
     let seams = Seams::build([Link {
-        space: 0,
+        grid: Grid::world(0),
         view: view(hole_a),
-        to: 1,
+        to: Grid::world(1),
         target: hole_b.as_dvec3() + DVec3::splat(0.5),
         rotation: DQuat::IDENTITY,
     }]);
     let c = content();
-    let read = |space: u32, p: IVec3| {
-        let cube = maps[space as usize].0.get(&cube_of(p))?;
+    let read = |grid: Grid, p: IVec3| {
+        let cube = maps[grid.dim as usize].0.get(&cube_of(p))?;
         Some((cube.light_material(c, local_index(p)), cube.light(local_index(p))))
     };
     let x = IVec3::X;
     // The first space keeps its +x half: that room goes on on the -x side of the second.
-    let guest = guest_sky(&seams[&1], 1, &read);
+    let guest = guest_sky(&seams[&Grid::world(1)], Grid::world(1), &read);
     assert_eq!(guest.get(&(hole_b - x)), Some(&(13, 0)), "day behind the second space's opening");
     assert_eq!(guest.get(&(hole_b - x * 2)), Some(&(12, 0)));
     assert_eq!(guest.get(&hole_b), None, "the other half faces the first space's dark side");
     assert_eq!(guest.get(&(hole_b + x)), None);
     // Nothing of the dark space shows in the lit one.
-    assert!(guest_sky(&seams[&0], 0, &read).is_empty());
+    assert!(guest_sky(&seams[&Grid::world(0)], Grid::world(0), &read).is_empty());
 }

@@ -859,7 +859,8 @@ impl Dim {
         }
         let Space { cubes, seams, light_out, .. } = &mut *self.space;
         let mut map = Cubes(cubes);
-        let mut lighter = Lighter::new(&mut map, c, def.sky_light).with_seams(seams.as_ref().map(|s| &*s.0), self.id);
+        let mut lighter =
+            Lighter::new(&mut map, c, def.sky_light).with_seams(seams.as_ref().map(|s| &*s.0), crate::world::seam::Grid::world(self.id));
         if prelit {
             lighter.light_prelit(pos);
         } else {

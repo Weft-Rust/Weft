@@ -929,7 +929,10 @@ impl ClientWorld {
         use crate::world::light::{self, Sky};
         let c = content();
         let sky = Sky::local(self.bounded, c.dims[self.dim as usize].sky_light);
-        let seams = self.seams.as_deref().map(|s| (s, self.dim));
+        let seams = self
+            .seams
+            .as_deref()
+            .map(|s| (s, crate::world::seam::Grid::world(self.dim)));
         let changed = light::relight(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, seams, &mut self.light_out, pos, old);
         self.relit(changed);
     }
@@ -939,7 +942,10 @@ impl ClientWorld {
         use crate::world::light::{self, Sky};
         let c = content();
         let sky = Sky::local(self.bounded, c.dims[self.dim as usize].sky_light);
-        let seams = self.seams.as_deref().map(|s| (s, self.dim));
+        let seams = self
+            .seams
+            .as_deref()
+            .map(|s| (s, crate::world::seam::Grid::world(self.dim)));
         let changed = light::receive(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, seams, &mut self.light_out, inbox);
         self.relit(changed);
     }

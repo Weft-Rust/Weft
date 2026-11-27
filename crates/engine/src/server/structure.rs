@@ -1684,7 +1684,7 @@ impl Dim {
         let mut map = super::dim::Cubes(cubes);
         let mut lighter = crate::world::light::Lighter::new(&mut map, c, def.sky_light)
             .with_extra(body_light)
-            .with_seams(seams.as_ref().map(|s| &*s.0), self.id);
+            .with_seams(seams.as_ref().map(|s| &*s.0), crate::world::seam::Grid::world(self.id));
         for cell in changed {
             lighter.source_changed(cell);
         }

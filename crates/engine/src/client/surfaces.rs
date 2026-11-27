@@ -20,7 +20,7 @@ pub(crate) struct Surfaces {
     /// what that sky was last worked out for.
     pub(super) climates: [[f32; 4]; surface_light::SKIES],
     pub(super) shown: Vec<(u32, usize)>,
-    pub(super) seams: FxHashMap<u32, std::sync::Arc<crate::world::seam::Seams>>,
+    pub(super) seams: FxHashMap<crate::world::seam::Grid, std::sync::Arc<crate::world::seam::Seams>>,
     /// The rectangles of the dimension shown as their holders say them: each in the grid of its
     /// holder (the world's, or of the structure a block is part of).
     pub(super) views: FxHashMap<u64, weft_abi::SurfaceView>,

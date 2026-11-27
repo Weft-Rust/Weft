@@ -3,7 +3,7 @@
 use super::space::Space;
 use super::*;
 use crate::world::light::{Cross, Lighter};
-use crate::world::seam::{Link, Seams};
+use crate::world::seam::{Grid, Link, Seams};
 
 /// Rounds of handing light on in one tick. Light reaches 15 cells and every crossing costs
 /// one, so more than this is light going round a ring of openings.
@@ -16,7 +16,7 @@ impl Dim {
         let mut map = dim::Cubes(cubes);
         let mut lighter = Lighter::new(&mut map, c, sky)
             .with_extra(body_light)
-            .with_seams(seams.as_ref().map(|s| &*s.0), self.id);
+            .with_seams(seams.as_ref().map(|s| &*s.0), Grid::world(self.id));
         let result = work(&mut lighter);
         light_out.append(&mut lighter.out);
         light_dirty.extend(std::mem::take(&mut lighter.changed));
@@ -44,7 +44,7 @@ impl Server {
         let between = |d: &DimSet| {
             d.seams
                 .as_ref()
-                .is_some_and(|s| s.cells().any(|(_, seam)| seam.peer.space != d.id))
+                .is_some_and(|s| s.cells().any(|(_, seam)| seam.peer.grid.dim != d.id))
         };
         if !self.dims.iter().any(between) {
             for r in self.dims.iter_mut().flat_map(|d| &mut d.regions) {
@@ -68,8 +68,9 @@ impl Server {
         });
         let fields: Option<Vec<_>> = (touched || self.tick % 20 == 0).then(|| {
             let dims = &self.dims;
-            let read = |space: u32, p: IVec3| {
-                let d = dims.get(space as usize)?;
+            // A structure's cells are not read: no seam leads to one.
+            let read = |grid: Grid, p: IVec3| {
+                let d = dims.get(grid.dim as usize).filter(|_| grid.frame == 0)?;
                 let cube = d.regions[d.region_index(p)?].space.cubes.get(&cube_of(p))?;
                 let i = crate::world::local_index(p);
                 Some((cube.light_material(c, i), cube.light(i)))
@@ -79,7 +80,7 @@ impl Server {
                     Arc::new(
                         d.seams
                             .as_ref()
-                            .map_or_else(FxHashMap::default, |s| crate::world::seam::guest_sky(s, d.id, &read)),
+                            .map_or_else(FxHashMap::default, |s| crate::world::seam::guest_sky(s, Grid::world(d.id), &read)),
                     )
                 })
                 .collect()
@@ -106,11 +107,12 @@ impl Server {
                 // Light goes by cells, so by the grids as the holder says them, whatever their
                 // pose. A structure's space is lit by itself: only the world's own grid has seams.
                 let frame = r.entities.blocks.get(&id).map_or(0, |block| block.frame);
-                if frame != 0 || link.target.frame != 0 {
+                let (grid, to) = (Grid { dim: r.id, frame }, Grid { dim: to, frame: link.target.frame });
+                if grid.frame != 0 || to.frame != 0 {
                     continue;
                 }
                 links.push(Link {
-                    space: r.id,
+                    grid,
                     view,
                     to,
                     target: link.target.position.into(),
@@ -120,9 +122,8 @@ impl Server {
         }
         // Regions come in no lasting order.
         links.sort_by(|a, b| {
-            let key = |l: &Link| {
-                (l.space, l.view.center.map(f64::to_bits), l.view.half_right.map(f64::to_bits), l.view.half_up.map(f64::to_bits))
-            };
+            let key =
+                |l: &Link| (l.grid, l.view.center.map(f64::to_bits), l.view.half_right.map(f64::to_bits), l.view.half_up.map(f64::to_bits));
             key(a).cmp(&key(b))
         });
         links
@@ -135,7 +136,7 @@ impl Server {
             let mut seams = Seams::build(links.iter().copied());
             self.light_links = links;
             for d in &mut self.dims {
-                let new = seams.remove(&d.id).map(Arc::new);
+                let new = seams.remove(&Grid::world(d.id)).map(Arc::new);
                 let old = std::mem::replace(&mut d.seams, new.clone());
                 // Cells that are seams no more, became ones, or lead elsewhere.
                 let mut changed: Vec<(IVec3, u8)> = Vec::new();
@@ -157,7 +158,7 @@ impl Server {
                     .flat_map(|cube| (0..27).map(move |i| cube + crate::world::cube::around(i)))
                     .collect();
                 for r in &mut d.regions {
-                    r.space.seams = new.clone().map(|s| (s, d.id));
+                    r.space.seams = new.clone().map(|s| (s, Grid::world(d.id)));
                 }
                 for (p, back) in changed {
                     if let Some(r) = d.region_at(p) {
@@ -170,7 +171,7 @@ impl Server {
         for d in &mut self.dims {
             for r in &mut d.regions {
                 if r.space.seams.is_none() != d.seams.is_none() {
-                    r.space.seams = d.seams.clone().map(|s| (s, d.id));
+                    r.space.seams = d.seams.clone().map(|s| (s, Grid::world(d.id)));
                     let cells = d
                         .seams
                         .iter()
@@ -195,12 +196,14 @@ impl Server {
                 return;
             }
             for m in sent {
-                // A cell not loaded takes its light when it comes (`Dim::insert` mends it).
-                if let Some(d) = self.dims.get(m.space as usize)
+                // A cell not loaded takes its light when it comes (`Dim::insert` mends it). Only
+                // the world's own grid takes light mail: a structure's has no seams.
+                if m.grid.frame == 0
+                    && let Some(d) = self.dims.get(m.grid.dim as usize)
                     && let Some(r) = d.region_index(m.cell)
                     && d.regions[r].space.cubes.contains_key(&cube_of(m.cell))
                 {
-                    mail.entry((m.space, r)).or_default().push(m);
+                    mail.entry((m.grid.dim, r)).or_default().push(m);
                 }
             }
             for ((dim, r), inbox) in mail {

@@ -27,7 +27,7 @@ pub trait CubeMap {
 }
 
 use super::DIRS;
-use super::seam::{Next, Seams};
+use super::seam::{Grid, Next, Seams};
 pub const SKY_FULL: u8 = 15;
 
 /// The one rule light moves by: from a block at `v` into one taking `op` (its opacity, or the
@@ -69,11 +69,11 @@ pub fn arrived(to: &Tight, dir: usize, down: bool, v: u8, c: usize) -> u8 {
     step(v, op, c == SKY && down)
 }
 
-/// Light on its way to a cell this lighter cannot reach: one of another space, or of cubes
+/// Light on its way to a cell this lighter cannot reach: one of another grid, or of cubes
 /// lit apart. Whoever lights that cell takes it in with `Lighter::receive`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cross {
-    pub space: u32,
+    pub grid: Grid,
     pub cell: IVec3,
     /// Direction of arrival.
     pub dir: u8,
@@ -165,14 +165,14 @@ pub fn relight<M: CubeMap>(
     c: &crate::content::Content,
     sky: Sky,
     glow: &rustc_hash::FxHashMap<IVec3, [u8; 3]>,
-    seams: Option<(&Seams, u32)>,
+    seams: Option<(&Seams, Grid)>,
     out: &mut Vec<Cross>,
     pos: IVec3,
     old: Option<u32>,
 ) -> Vec<IVec3> {
     let mut lighter = Lighter::new(map, c, !matches!(sky, Sky::Dark))
         .with_extra(glow)
-        .with_seams(seams.map(|s| s.0), seams.map_or(0, |s| s.1));
+        .with_seams(seams.map(|s| s.0), seams.map_or_else(Grid::default, |s| s.1));
     lighter.open_sky = matches!(sky, Sky::Open);
     match old {
         Some(old) => lighter.block_changed(pos, old),
@@ -188,20 +188,20 @@ pub fn relight<M: CubeMap>(
     lighter.changed.into_iter().collect()
 }
 
-/// Takes in light other spaces sent to cells of this one (`Lighter::receive`); what it sends
+/// Takes in light other grids sent to cells of this one (`Lighter::receive`); what it sends
 /// on in turn goes to `out`.
 pub fn receive<M: CubeMap>(
     map: &mut M,
     c: &crate::content::Content,
     sky: Sky,
     glow: &rustc_hash::FxHashMap<IVec3, [u8; 3]>,
-    seams: Option<(&Seams, u32)>,
+    seams: Option<(&Seams, Grid)>,
     out: &mut Vec<Cross>,
     inbox: &[Cross],
 ) -> Vec<IVec3> {
     let mut lighter = Lighter::new(map, c, !matches!(sky, Sky::Dark))
         .with_extra(glow)
-        .with_seams(seams.map(|s| s.0), seams.map_or(0, |s| s.1));
+        .with_seams(seams.map(|s| s.0), seams.map_or_else(Grid::default, |s| s.1));
     lighter.open_sky = matches!(sky, Sky::Open);
     lighter.receive(inbox);
     out.append(&mut lighter.out);
@@ -234,7 +234,7 @@ pub struct Lighter<'a, M: CubeMap> {
     /// Light from what isn't a block of these cubes: moving bodies going through them.
     extra: Option<&'a rustc_hash::FxHashMap<IVec3, [u8; 3]>>,
     seams: Option<&'a Seams>,
-    space: u32,
+    grid: Grid,
     /// Last cube asked about seams.
     seam_cube: Cell<(IVec3, bool)>,
     /// Light for cells out of reach, for the caller to hand on.
@@ -260,7 +260,7 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
             last_changed: IVec3::MAX,
             extra: None,
             seams: None,
-            space: 0,
+            grid: Grid::default(),
             seam_cube: Cell::new((IVec3::MAX, false)),
             out: Vec::new(),
         }
@@ -271,10 +271,10 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
         self
     }
 
-    /// Light follows the seams of this `space`.
-    pub fn with_seams(mut self, seams: Option<&'a Seams>, space: u32) -> Self {
+    /// Light follows the seams of this `grid`.
+    pub fn with_seams(mut self, seams: Option<&'a Seams>, grid: Grid) -> Self {
         self.seams = seams.filter(|s| !s.is_empty());
-        self.space = space;
+        self.grid = grid;
         self
     }
 
@@ -298,22 +298,22 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
     #[inline]
     fn turn(&self, p: IVec3, d: usize) -> Next {
         match self.seams_at(p) {
-            Some(seams) => match seams.next(self.space, p, d) {
-                // A cell of this space that this lighter does not hold is as far as another's.
-                Next::Here(n, e) if (n != p + DIRS[d]) && self.lookup(n >> 4).is_none() => Next::There(self.space, n, e),
+            Some(seams) => match seams.next(self.grid, p, d) {
+                // A cell of this grid that this lighter does not hold is as far as another's.
+                Next::Here(n, e) if (n != p + DIRS[d]) && self.lookup(n >> 4).is_none() => Next::There(self.grid, n, e),
                 next => next,
             },
             None => Next::Here(p + DIRS[d], d),
         }
     }
 
-    fn send(&mut self, space: u32, cell: IVec3, dir: usize, c: usize, value: u8, kind: CrossKind) {
-        // Sky of another space is not this one's sky.
-        if c == SKY && space != self.space {
+    fn send(&mut self, grid: Grid, cell: IVec3, dir: usize, c: usize, value: u8, kind: CrossKind) {
+        // Sky of another dimension is not this one's sky.
+        if c == SKY && grid.dim != self.grid.dim {
             return;
         }
         self.out
-            .push(Cross { space, cell, dir: dir as u8, channel: c as u8, value, kind });
+            .push(Cross { grid, cell, dir: dir as u8, channel: c as u8, value, kind });
     }
 
     #[inline]
@@ -410,8 +410,8 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
                                 steps += 1;
                             }
                         }
-                        Next::There(space, n, e) if from.seals & (1 << d) == 0 => {
-                            self.send(space, n, e, c, v, CrossKind::Add { down: false })
+                        Next::There(grid, n, e) if from.seals & (1 << d) == 0 => {
+                            self.send(grid, n, e, c, v, CrossKind::Add { down: false })
                         }
                         _ => {}
                     }
@@ -436,8 +436,8 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
             for d in 0..6 {
                 let (n, down) = match self.turn(p, d) {
                     Next::Here(n, _) => (n, d == 2 && n == p + DIRS[2]),
-                    Next::There(space, n, e) => {
-                        self.send(space, n, e, c, v, CrossKind::Remove { down: false });
+                    Next::There(grid, n, e) => {
+                        self.send(grid, n, e, c, v, CrossKind::Remove { down: false });
                         continue;
                     }
                 };
@@ -722,7 +722,7 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
                             self.add.push_back((n, v));
                         }
                     }
-                    Next::There(space, n, e) => self.send(space, n, e, c, 0, CrossKind::Pull),
+                    Next::There(grid, n, e) => self.send(grid, n, e, c, 0, CrossKind::Pull),
                 }
             }
             self.propagate(c);

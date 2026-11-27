@@ -114,11 +114,11 @@ impl Client {
             .iter()
             .map(|world| {
                 let Some(seams) = &world.seams else { return FxHashMap::default() };
-                let read = |space: u32, p: IVec3| {
-                    let there = worlds.iter().find(|w| w.dim == space)?;
+                let read = |grid: seam::Grid, p: IVec3| {
+                    let there = worlds.iter().find(|w| seam::Grid::world(w.dim) == grid)?;
                     Some((there.cube(cube_of(p))?.light_material(c, local_index(p)), there.light_loaded(p)?))
                 };
-                seam::guest_sky(seams, world.dim, &read)
+                seam::guest_sky(seams, seam::Grid::world(world.dim), &read)
                     .into_iter()
                     .filter(|(_, (_, from))| (*from as usize) < SKIES)
                     .map(|(p, (level, from))| (p, (level, from as u8)))
@@ -182,11 +182,12 @@ impl Client {
                     .get(&id)
                     .filter(|_| dim == self.here.world.dim)
                     .map_or(0, |block| block.view.frame);
-                if frame != 0 || link.target.frame != 0 {
+                let (grid, to) = (seam::Grid { dim, frame }, seam::Grid { dim: to, frame: link.target.frame });
+                if grid.frame != 0 || to.frame != 0 {
                     continue;
                 }
                 links.push(Link {
-                    space: dim,
+                    grid,
                     view,
                     to,
                     target: link.target.position.into(),
@@ -195,9 +196,8 @@ impl Client {
             }
         }
         links.sort_by(|a, b| {
-            let key = |l: &Link| {
-                (l.space, l.view.center.map(f64::to_bits), l.view.half_right.map(f64::to_bits), l.view.half_up.map(f64::to_bits))
-            };
+            let key =
+                |l: &Link| (l.grid, l.view.center.map(f64::to_bits), l.view.half_right.map(f64::to_bits), l.view.half_up.map(f64::to_bits));
             key(a).cmp(&key(b))
         });
         if links != self.surfaces.links {
@@ -213,7 +213,7 @@ impl Client {
             .collect();
         for world in &mut worlds {
             // A world shown since then gets them too.
-            world.seams = seams.get(&world.dim).cloned();
+            world.seams = seams.get(&seam::Grid::world(world.dim)).cloned();
         }
         // The half of each cut cell that its pair keeps, for the faces around it.
         let halves: Vec<FxHashMap<IVec3, (u8, u32)>> = worlds
@@ -223,7 +223,9 @@ impl Client {
                 seams
                     .cells()
                     .filter_map(|(cell, seam)| {
-                        let there = worlds.iter().find(|w| w.dim == seam.peer.space)?;
+                        let there = worlds
+                            .iter()
+                            .find(|w| seam::Grid::world(w.dim) == seam.peer.grid)?;
                         Some((cell, (seam.back, there.light_loaded(seam.peer.cell)?)))
                     })
                     .collect()
@@ -261,7 +263,7 @@ impl Client {
                 let inbox: Vec<_> = sent
                     .iter()
                     .copied()
-                    .filter(|m| m.space == world.dim && world.cube(cube_of(m.cell)).is_some())
+                    .filter(|m| m.grid == seam::Grid::world(world.dim) && world.cube(cube_of(m.cell)).is_some())
                     .collect();
                 if !inbox.is_empty() {
                     world.receive_light(&inbox);
