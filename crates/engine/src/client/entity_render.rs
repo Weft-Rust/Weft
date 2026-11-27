@@ -1529,7 +1529,7 @@ impl EntityRenderer {
         gpu: &mut dyn Backend,
         list: &mut CommandList,
         frame: &FrameInfo,
-        cam: &Camera,
+        lens: &super::record::Lens,
         now: u64,
         entities: &FxHashMap<u64, ClientEntity>,
         blocks: &FxHashMap<u64, ClientBlock>,
@@ -1554,7 +1554,7 @@ impl EntityRenderer {
         let sun_model = self.sun_model_pipe;
         let casts_sun = sun.is_some() && (sun_model.is_some() || self.sun_item_pipe.is_some());
         let c = content();
-        let aspect = frame.width as f32 / frame.height.max(1) as f32;
+        let cam = &lens.cam;
         let mut boxes: Vec<GpuBox> = Vec::new();
         if textures.generation() != self.item_generation {
             self.item_generation = textures.generation();
@@ -1583,7 +1583,7 @@ impl EntityRenderer {
             view.camera_kick = (Vec3::ZERO, 0.0, 0.0);
         }
         let mut carried: Vec<Carry> = Vec::new();
-        let planes = super::world_render::frustum_planes(cam.proj(aspect) * cam.view());
+        let planes = super::world_render::frustum_planes(lens.projection * cam.view());
         let frame_count = view.frame_count;
         // The first person: its place in `posed`, its layers before the arms were left out of
         // them and which arms the clips bring up.

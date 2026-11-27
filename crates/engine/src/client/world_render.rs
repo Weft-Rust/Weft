@@ -1110,7 +1110,7 @@ impl WorldRenderer {
         list: &mut CommandList,
         early: &mut CommandList,
         frame: &FrameInfo,
-        cam: &Camera,
+        lens: &super::record::Lens,
         scene: BufferId,
         terrain: &super::lod::Lod,
         frames: &[(u64, crate::physics::Transform)],
@@ -1118,10 +1118,10 @@ impl WorldRenderer {
         dry: &[(crate::physics::Transform, &[(IVec3, IVec3)])],
         sun_depth: Option<BufferId>,
     ) {
+        let cam = &lens.cam;
         self.sun_depth = sun_depth;
         self.sort_translucent(gpu, cam.pos, frames);
-        let aspect = frame.width as f32 / frame.height.max(1) as f32;
-        let view_proj = cam.proj(aspect) * cam.view();
+        let view_proj = lens.projection * cam.view();
         let last_frame = self.occlusion.next_frame(view_proj, cam.pos);
         let cam_block = cam.pos.floor();
         let cam_cube: IVec3 = cam_block.as_ivec3() >> 4i32;

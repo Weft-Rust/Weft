@@ -9,6 +9,7 @@ use weft_abi::entry_kind as ek;
 use weft_abi::sky_kind;
 use weft_render::*;
 
+use super::record::Lens;
 use super::world::ClientWorld;
 use super::world_render::Camera;
 use crate::assets::{Assets, decode_png};
@@ -129,9 +130,9 @@ pub fn warmed_by_glows(dim: usize, d: &DimensionDef, time: f64, fog: Vec3, forwa
 
 /// Directions through the screen's middle and one screen unit right and up of it. From the eye:
 /// bobbing moves the camera by more than the near plane is away from it.
-pub(crate) fn screen_rays(cam: &Camera, aspect: f32) -> (Vec3, Vec3, Vec3) {
-    let view = cam.view();
-    let inverse = (cam.proj(aspect) * view).inverse();
+pub(crate) fn screen_rays(lens: &Lens) -> (Vec3, Vec3, Vec3) {
+    let view = lens.cam.view();
+    let inverse = (lens.projection * view).inverse();
     let eye = view.inverse().w_axis.truncate();
     // Reversed depth: any point on the near plane gives the ray through a screen position.
     let ray = |x: f32, y: f32| inverse.project_point3(Vec3::new(x, y, 1.0)) - eye;
@@ -695,7 +696,7 @@ impl Sky {
         gpu: &mut dyn Backend,
         list: &mut CommandList,
         frame: &FrameInfo,
-        cam: &Camera,
+        lens: &Lens,
         scene: BufferId,
         world_depth: Option<BufferId>,
         world: &ClientWorld,
@@ -710,6 +711,7 @@ impl Sky {
         overlays: &[Overlay],
     ) -> (GpuSky, Option<AtmosphereFrame>) {
         let dim = world.dim as usize;
+        let cam = &lens.cam;
         view.overlay = None;
         view.compute.clear();
         let Some(pipe) = self.pipe else { return (GpuSky::default(), None) };
@@ -737,8 +739,7 @@ impl Sky {
         let night = night_factor(d, time);
 
         self.list.clear();
-        let aspect = frame.width as f32 / frame.height.max(1) as f32;
-        let (o, px, py) = screen_rays(cam, aspect);
+        let (o, px, py) = screen_rays(lens);
         let axes = |m: Mat3| [m.x_axis.extend(0.0).to_array(), m.y_axis.extend(0.0).to_array(), m.z_axis.extend(0.0).to_array()];
         let below = d.sea_level().is_some_and(|sea| eye_y < sea as f64);
         self.list.push(GpuSky {

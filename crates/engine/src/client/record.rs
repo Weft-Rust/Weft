@@ -1,8 +1,24 @@
 //! A world as one camera sees it, recorded and then played into the camera's target.
 
-use weft_render::{Backend, Cmd, CommandList, Target, TextureId};
+use glam::Mat4;
+use weft_render::{Backend, Cmd, CommandList, FrameInfo, Target, TextureId};
 
-use super::world_render::Occlusion;
+use super::world_render::{Camera, Occlusion};
+
+/// A camera and the projection its world is drawn by. What draws and what culls take the
+/// projection from here, so they cannot come to differ.
+pub struct Lens {
+    pub cam: Camera,
+    pub projection: Mat4,
+}
+
+impl Lens {
+    /// The camera's own projection, onto a picture of `frame`'s shape.
+    pub fn of(cam: Camera, frame: &FrameInfo) -> Lens {
+        let aspect = frame.width as f32 / frame.height.max(1) as f32;
+        Lens { cam, projection: cam.proj(aspect) }
+    }
+}
 
 /// Where a camera's world is drawn: the picture, its depth and how big that is.
 pub struct ViewTarget {

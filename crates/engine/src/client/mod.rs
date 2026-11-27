@@ -46,7 +46,7 @@ use crate::ui::text::{Arg, Msg};
 use crate::world::{GameMode, Pose};
 pub use client_dim::ClientDim;
 use entity_render::EntityRenderer;
-use record::Recorded;
+use record::{Lens, Recorded};
 use sun_shadow::SunFit;
 use textures::GameTextures;
 pub use view_state::ViewState;
@@ -3349,11 +3349,11 @@ impl Client {
     }
 
     /// The frame as every world pass sees it (`gpu_layout::Scene`).
-    fn scene(&self, cam: &Camera, frame: &FrameInfo) -> Scene {
+    fn scene(&self, lens: &Lens, frame: &FrameInfo) -> Scene {
+        let cam = &lens.cam;
         let environment = &self.environment.values;
         let (fog_start, fog_end) = (environment.fog_start, environment.fog_end);
         let (lightning_start, lightning_end) = self.here.lightning.lights(cam.pos);
-        let aspect = frame.width as f32 / frame.height.max(1) as f32;
         let view = cam.view();
         let inv = view.inverse();
         // Animated textures follow the game's ticks: between two from the server the client
@@ -3365,7 +3365,7 @@ impl Client {
             .ids(ek::CONFIG)
             .get("core:cloud_impostor_distance")
             .map_or(2048.0, |&id| crate::config::get(id) as f32);
-        let projection = cam.proj(aspect);
+        let projection = lens.projection;
         // Keep voxel detail when a higher resolution or a zoom makes it visible farther away.
         let relative_pixel_scale = (frame.height as f32 / 900.0).clamp(0.5, 2.0) * projection.y_axis.y.abs() * 35.0_f32.to_radians().tan();
         let cloud_lod = (cloud_detail * relative_pixel_scale).max(256.0);
@@ -3420,11 +3420,11 @@ impl Client {
         recorded: &mut Recorded,
     ) {
         self.begin_frame(gpu);
-        let cam = self.render_camera();
-        self.update_lod(gpu, early, frame, textures, cam, animate_lod);
-        let mut scene = self.scene(&cam, frame);
-        let sun = self.fit_sun(gpu, &cam, &mut scene);
-        self.record_world(gpu, early, frame, textures, cam, scene, sun, signs, recorded);
+        let lens = Lens::of(self.render_camera(), frame);
+        self.update_lod(gpu, early, frame, textures, lens.cam, animate_lod);
+        let mut scene = self.scene(&lens, frame);
+        let sun = self.fit_sun(gpu, &lens.cam, &mut scene);
+        self.record_world(gpu, early, frame, textures, &lens, scene, sun, signs, recorded);
         self.here.world.finish_lod_frame();
     }
 
@@ -3603,7 +3603,7 @@ impl Client {
         }
     }
 
-    /// The world as `cam` sees it, `scene` what its passes go by.
+    /// The world as `lens` sees it, `scene` what its passes go by.
     /// Its solid part is `list`; `after` is what is drawn over it once the depth of the solid world
     /// has been taken for the next frame's occlusion culling: the sky, clouds, translucent
     /// things, particles, weather and the hand, none of which hide what is behind them for good.
@@ -3613,7 +3613,7 @@ impl Client {
         early: &mut CommandList,
         frame: &FrameInfo,
         textures: &GameTextures,
-        cam: Camera,
+        lens: &Lens,
         mut scene: Scene,
         sun: SunFit,
         signs: &[crate::gpu_layout::GpuBox],
@@ -3624,6 +3624,7 @@ impl Client {
         after.clear();
         *clear = self.fog_color();
         let SunFit { sun, far_sun, depth, near_reuse, near_update } = sun;
+        let cam = lens.cam;
         while self.scene_bufs.len() < gpu.frames_in_flight() {
             self.scene_bufs.push(gpu.create_buffer(
                 size_of::<Scene>() as u64,
@@ -3655,7 +3656,7 @@ impl Client {
             })
             .collect();
         self.render
-            .draw(gpu, list, early, frame, &cam, scene_buf, &self.lod, &frames, &lights, &dry, depth);
+            .draw(gpu, list, early, frame, lens, scene_buf, &self.lod, &frames, &lights, &dry, depth);
         self.cast_sun(gpu, early, frame, cam, scene, near_update, far_sun, &frames);
         let lit: Vec<u32> = frames
             .iter()
@@ -3697,7 +3698,7 @@ impl Client {
             gpu,
             &mut late,
             frame,
-            &cam,
+            lens,
             scene_buf,
             world_depth,
             &self.here.world,
@@ -3759,7 +3760,7 @@ impl Client {
             gpu,
             list,
             frame,
-            &cam,
+            lens,
             now,
             &self.here.entities,
             &self.here.showing_blocks,
