@@ -434,9 +434,9 @@ pub fn boxes(client: &Client, ui: &mut UiRenderer, gpu: &mut dyn Backend, assets
     let Some(surface) = c.components.id(weft_abi::comp::SIGN_SURFACE) else { return Vec::new() };
     let cam = client.render_camera();
     let mut boxes = Vec::new();
-    for (&id, block) in &client.showing_blocks {
+    for (&id, block) in &client.here.showing_blocks {
         let Some(state) = block.view.animation_state else { continue };
-        let Some(value) = client.entity_components.get(&(id, comp)) else { continue };
+        let Some(value) = client.here.entity_components.get(&(id, comp)) else { continue };
         let Ok(value) = std::str::from_utf8(value) else { continue };
         if value.trim().is_empty() {
             continue;
@@ -474,7 +474,7 @@ pub fn boxes(client: &Client, ui: &mut UiRenderer, gpu: &mut dyn Backend, assets
         for (x, y, size, item) in icons {
             ui.text_icon(c, tex, x, y, size, item);
         }
-        let light = client.world.light(center.floor().as_ivec3());
+        let light = client.here.world.light(center.floor().as_ivec3());
         for q in ui.quads.drain(start..) {
             if !matches!(q.mode, ui_mode::FONT | ui_mode::ICON | ui_mode::TEXTURE) {
                 continue;

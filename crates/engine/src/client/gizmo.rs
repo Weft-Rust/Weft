@@ -113,6 +113,7 @@ impl Gizmos {
                 .camera_has(crate::tag_bits::camera::BODY)
                 .then_some((&client.me, client.player.dims()));
             let near = client
+                .here
                 .entities
                 .values()
                 .filter(|e| (e.pos - me).length_squared() < 64.0 * 64.0)
@@ -142,7 +143,7 @@ impl Gizmos {
                 for dz in -3..=3 {
                     for dx in -3..=3 {
                         let p = feet + IVec3::new(dx, dy, dz);
-                        let Some(state) = client.world.block_or_air(p) else { continue };
+                        let Some(state) = client.here.world.block_or_air(p) else { continue };
                         boxes.clear();
                         crate::physics::boxes(c, state, &mut boxes);
                         let o = p.as_dvec3();
@@ -157,7 +158,7 @@ impl Gizmos {
             // Colored by the hostile spawn rules of this dimension, as the server checks them
             // (light = sky light times daylight, or block light, whichever is more): red where
             // monsters may spawn now, yellow where they may at night, green where never.
-            let dim = client.world.dim;
+            let dim = client.here.world.dim;
             let hostile = |s: &&crate::registry::SpawnRule| {
                 c.game.categories[s.category as usize].name == "core:hostile" && (s.dims.is_empty() || s.dims.contains(&dim))
             };
@@ -184,13 +185,14 @@ impl Gizmos {
                 for dz in -6..=6 {
                     for dx in -6..=6 {
                         let p = feet + IVec3::new(dx, dy, dz);
-                        let (Some(below), Some(here)) = (client.world.block_or_air(p - IVec3::Y), client.world.block_or_air(p)) else {
+                        let (Some(below), Some(here)) = (client.here.world.block_or_air(p - IVec3::Y), client.here.world.block_or_air(p))
+                        else {
                             continue;
                         };
                         if !c.solid(below) || c.solid(here) {
                             continue;
                         }
-                        let block = weft_abi::light::block(client.world.light(p)).min(15);
+                        let block = weft_abi::light::block(client.here.world.light(p)).min(15);
                         let color = if spawns(p, below, day) {
                             0xFF5040FF
                         } else if spawns(p, below, 0.0) {

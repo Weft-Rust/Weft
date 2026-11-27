@@ -463,14 +463,14 @@ impl Context<'_> {
     fn cell(&self, p: glam::IVec3) -> Option<u32> {
         match self {
             Self::Server(d, space_id) => d.get(*space_id, p),
-            Self::Client(cl) => cl.and_then(|cl| cl.world.block_or_air(p)),
+            Self::Client(cl) => cl.and_then(|cl| cl.here.world.block_or_air(p)),
         }
     }
 
     fn placed_at(&self, p: glam::IVec3) -> Option<(u32, &crate::world::placement::CellLayout)> {
         let layout = match self {
             Self::Server(d, id) => d.space(*id).layout(p),
-            Self::Client(cl) => cl.as_ref()?.world.layout(p),
+            Self::Client(cl) => cl.as_ref()?.here.world.layout(p),
         };
         Some((self.cell(p)?, layout))
     }
@@ -479,10 +479,11 @@ impl Context<'_> {
         match self {
             Self::Server(d, space_id) => d.parts(*space_id, p),
             Self::Client(cl) => cl.map_or_else(Vec::new, |cl| {
-                cl.world
+                cl.here
+                    .world
                     .block_or_air(p)
                     .into_iter()
-                    .chain(cl.world.extras(p).iter().copied())
+                    .chain(cl.here.world.extras(p).iter().copied())
                     .collect()
             }),
         }
@@ -491,7 +492,7 @@ impl Context<'_> {
     fn light(&self, p: glam::IVec3) -> u32 {
         match self {
             Self::Server(d, space_id) => d.light(*space_id, p),
-            Self::Client(cl) => cl.map_or(0, |cl| cl.world.light(p)),
+            Self::Client(cl) => cl.map_or(0, |cl| cl.here.world.light(p)),
         }
     }
 
@@ -505,7 +506,7 @@ impl Context<'_> {
     fn enclosed(&self, c: &Content, p: glam::IVec3) -> Option<bool> {
         let dim = match self {
             Self::Server(d, _) => d.id,
-            Self::Client(cl) => cl.as_ref()?.world.dim,
+            Self::Client(cl) => cl.as_ref()?.here.world.dim,
         };
         Some(crate::world::light::enclosed(&c.dims[dim as usize], self.light(p)))
     }

@@ -65,7 +65,8 @@ impl Client {
     fn environment_material(&self, mut layer: Layer, point: DVec3, state: Option<u32>) -> Layer {
         let c = content();
         let state = state.unwrap_or_else(|| {
-            self.world
+            self.here
+                .world
                 .block_or_air(point.floor().as_ivec3())
                 .unwrap_or(0)
         });
@@ -122,6 +123,7 @@ impl Client {
         if !layer.when.is_empty() {
             let Some(condition) = content().condition(&layer.when) else { return };
             let state = self
+                .here
                 .world
                 .block_or_air(point.floor().as_ivec3())
                 .unwrap_or(0);
@@ -150,18 +152,18 @@ impl Client {
 
     pub fn update_environment(&mut self, textures: &GameTextures, dt: f32, audio: bool) {
         let c = content();
-        let d = &c.dims[self.world.dim as usize];
+        let d = &c.dims[self.here.world.dim as usize];
         let cam = self.render_camera();
         if audio {
-            self.soundscape.refresh(&self.world, cam.pos);
+            self.soundscape.refresh(&self.here.world, cam.pos);
         }
         let body = self.smooth_pos() + DVec3::Y * self.player.eye;
         let mut env = std::mem::take(&mut self.environment);
         self.environment.values = env.values;
         env.remote
-            .retain(|id, _| *id == self.player_id || self.entities.contains_key(id) || self.showing_blocks.contains_key(id));
+            .retain(|id, _| *id == self.player_id || self.here.entities.contains_key(id) || self.here.showing_blocks.contains_key(id));
         env.static_entities
-            .retain(|id| self.entities.contains_key(id) || self.showing_blocks.contains_key(id));
+            .retain(|id| self.here.entities.contains_key(id) || self.here.showing_blocks.contains_key(id));
         for active in env.active.values_mut() {
             active.seen = false;
         }
@@ -203,7 +205,7 @@ impl Client {
             night_vision: self.night_vision,
             ..Default::default()
         };
-        let dim_layers = env.layers(c, components::DIMENSION, self.world.dim);
+        let dim_layers = env.layers(c, components::DIMENSION, self.here.world.dim);
         self.environment_layers(&mut env, &dim_layers, "dimension", 0, cam.pos);
 
         let mut weather = Layer::new("core:weather".into());
@@ -221,10 +223,11 @@ impl Client {
 
         for (point, observer) in [(cam.pos, abi::environment::observer::CAMERA), (body, abi::environment::observer::BODY)] {
             let block = self
+                .here
                 .world
                 .block_or_air(point.floor().as_ivec3())
                 .unwrap_or(0);
-            if let Some(biome) = self.world.biome_at(point.floor().as_ivec3()) {
+            if let Some(biome) = self.here.world.biome_at(point.floor().as_ivec3()) {
                 let layers = env.layers(c, abi::entry_kind::BIOME as usize, biome as u32);
                 for layer in layers.iter().filter(|l| l.observer == observer) {
                     self.environment_source(&mut env, format!("biome/{observer}/{biome}/{}", layer.name), layer.clone(), 0, point);
@@ -262,6 +265,7 @@ impl Client {
         }
         if !self.player.noclip {
             if let Some(block) = self
+                .here
                 .world
                 .block_or_air(cam.pos.floor().as_ivec3())
                 .filter(|&s| c.solid(s) && c.tight[s as usize].opacity >= 15)
@@ -299,7 +303,7 @@ impl Client {
             if owner == self.player_id {
                 continue;
             }
-            let Some(e) = self.entities.get(&owner) else {
+            let Some(e) = self.here.entities.get(&owner) else {
                 continue;
             };
             let layers = env.layers(c, components::ENTITY, e.kind);
@@ -324,9 +328,9 @@ impl Client {
         for (&owner, layers) in &remote {
             let center = if owner == self.player_id {
                 body
-            } else if let Some(e) = self.entities.get(&owner) {
+            } else if let Some(e) = self.here.entities.get(&owner) {
                 e.pos
-            } else if let Some(block) = self.showing_blocks.get(&owner) {
+            } else if let Some(block) = self.here.showing_blocks.get(&owner) {
                 self.frame_place(block.view.frame)
                     .to_world(block.view.local)
             } else {
@@ -365,7 +369,7 @@ impl Client {
                 *old = abi::environment::mix_value(*old, object.weight, active.layer.blend, active.weight);
             }
         }
-        values.fog_color = sky::warmed_by_glows(self.world.dim as usize, d, self.smooth_time(), fog, cam.forward(), &sky_weights)
+        values.fog_color = sky::warmed_by_glows(self.here.world.dim as usize, d, self.smooth_time(), fog, cam.forward(), &sky_weights)
             .powf(2.2)
             .to_array();
         for (_, active) in &ordered {

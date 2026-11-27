@@ -1645,6 +1645,7 @@ impl Running {
         let mine = g.client.me.args(g.client.player_id, dt);
         let all: Vec<abi::ClientEntityArgs> = g
             .client
+            .here
             .entities
             .iter()
             .filter(|(_, e)| e.item.is_empty() && e.structure.is_none())
@@ -1662,6 +1663,7 @@ impl Running {
         }
         if let Some(g) = &mut self.game {
             g.client
+                .here
                 .entities
                 .retain(|_, e| !e.dying.is_some_and(|d| d >= 1.0));
         }
@@ -2189,6 +2191,7 @@ fn frame(r: &mut Running, opts: &Options, now: Instant) -> bool {
     // Block items in slots take the colors of the biome the player is in.
     let biome = r.game.as_ref().and_then(|g| {
         g.client
+            .here
             .world
             .biome_at(g.client.player.pos.floor().as_ivec3())
     });
@@ -2389,9 +2392,10 @@ fn reload_assets(r: &mut Running, opts: &Options) {
         g.client.weather_render.reload(&mut *r.gpu, &r.assets);
         g.client.wake_render.reload(&mut *r.gpu, &r.assets);
         g.client.sky.reload(&mut *r.gpu, &r.assets);
-        g.client.world.remesh_all();
+        g.client.here.world.remesh_all();
         g.client.lod.reload();
         g.client
+            .here
             .entities
             .values_mut()
             .filter_map(|e| e.structure.as_mut())
@@ -2908,7 +2912,7 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
     if let Some(g) = &mut r.game {
         g.client
             .entity_render
-            .preload(&mut *r.gpu, &r.assets, &g.client.entities, &g.client.me);
+            .preload(&mut *r.gpu, &r.assets, &g.client.here.entities, &g.client.me);
         if g.client
             .entity_render
             .draw_icons(&mut *r.gpu, &mut r.list, info)
@@ -2978,7 +2982,7 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         let cam = g.client.render_camera();
         g.client
             .particles
-            .simulate(&mut *r.gpu, &mut r.list, info.slot, &r.textures, &g.client.world, &cam);
+            .simulate(&mut *r.gpu, &mut r.list, info.slot, &r.textures, &g.client.here.world, &cam);
         g.client.update_wires(&mut *r.gpu, &r.textures);
     }
     // What the world's draws go by has to be done before its pass, and is known only making them.
@@ -3032,8 +3036,8 @@ fn report_frame(r: &mut Running, dt: f64) {
             frame_ms: dt as f32 * 1000.0,
             cpu: &r.prof,
             gpu: r.gpu.gpu_times(),
-            client_cubes: g.client.world.len(),
-            client_entities: g.client.entities.len(),
+            client_cubes: g.client.here.world.len(),
+            client_entities: g.client.here.entities.len(),
             pending_meshes: if crate::log::on(crate::log::Channel::Mesh, log::Level::Debug) { g.client.pending_meshes() } else { 0 },
             server: g.server.as_ref().map(|s| &*s.shared),
         });
@@ -3049,13 +3053,13 @@ fn report_frame(r: &mut Running, dt: f64) {
                     g.client.player.pos.x,
                     g.client.player.pos.y,
                     g.client.player.pos.z,
-                    g.client.world.len(),
+                    g.client.here.world.len(),
                     g.client.render.drawn,
                     g.client.render.faces_drawn / 1000,
                     g.client.lod_stats().0,
                     g.client.lod_stats().2 / 1000,
                     g.client.render.lod_drawn / 1000,
-                    g.client.entities.len(),
+                    g.client.here.entities.len(),
                     g.server.as_ref().map_or(0, |s| s.regions())
                 ),
                 None => String::new(),

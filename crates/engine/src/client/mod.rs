@@ -1,5 +1,6 @@
 mod acoustics;
 pub mod camera;
+mod client_dim;
 pub mod ctm;
 pub mod entity_render;
 pub mod environment;
@@ -40,6 +41,7 @@ use crate::net::{self, ClientConn, ToClient, ToServer};
 use crate::physics::{self, Hit};
 use crate::ui::text::{Arg, Msg};
 use crate::world::{GameMode, Pose};
+pub use client_dim::ClientDim;
 use entity_render::EntityRenderer;
 use textures::GameTextures;
 use world::ClientWorld;
@@ -604,7 +606,8 @@ pub(crate) struct ClientBlock {
 pub struct Client {
     conn: ClientConn,
     skin: Option<crate::net::Skin>,
-    pub world: ClientWorld,
+    /// The dimension the player is in: what goes when another takes its place.
+    pub here: ClientDim,
     pub(crate) local_music: crate::audio::LocalMusic,
     pub render: WorldRenderer,
     pub entity_render: EntityRenderer,
@@ -632,13 +635,7 @@ pub struct Client {
     /// evenly: following each arrival's jitter would step bodies back and forth.
     tick_offset: Option<f64>,
     offset_target: f64,
-    /// Structures whose cubes are uploaded for drawing.
-    drawn_frames: FxHashSet<u64>,
-    landings: FxHashMap<u64, receive::Landing>,
     start: Instant,
-    /// Ticks counted since the server last said the time.
-    since_time: f64,
-    visual_clock: visual_clock::VisualClock,
     /// Ticks a second the server runs at.
     tick_rate: f64,
     /// Particle kind per block state shown around the player (`ambient`), `u32::MAX` none.
@@ -665,25 +662,16 @@ pub struct Client {
     grab_turn: Vec2,
     pub(crate) controller_edit: Option<(u64, u8, crate::controller::Settings)>,
     pub view_radius: i32,
-    /// Makes the world in view from the seed (`terrain`); the server's cubes go through it.
-    pub terrain: terrain::TerrainHandle,
     pub gpu_terrain: terrain_gpu::GpuTerrain,
     /// Distant terrain beyond the view.
     pub(crate) lod: lod::Lod,
     seed: u64,
-    /// Resets sent to the terrain thread: batches of an older one are dropped.
-    terrain_resets: u64,
-    terrain_view: (IVec3, i32),
-    /// The rest of a batch from the terrain thread cut at the frame's budget.
-    terrain_left: Option<terrain::Batch>,
     /// Time each of taking terrain and uploading meshes may take this frame (`FRAME_TARGET`),
     /// and how long they took in the last one.
     budget: std::time::Duration,
     spent: f64,
     /// The rest of a frame (seconds), smoothed.
     rest: f64,
-    /// Finished meshes not uploaded yet (the frame's budget ran out).
-    meshes: std::collections::VecDeque<world::MeshResult>,
     pub fov: f32,
     /// Share of the widening by sprinting and flying that shows (`core:fov_effects`).
     pub fov_effects: f32,
@@ -691,8 +679,6 @@ pub struct Client {
     pub camera_bob: bool,
     /// Brightness setting, 0 moody .. 1 bright.
     pub brightness: f32,
-    pub entities: FxHashMap<u64, ClientEntity>,
-    pub(crate) showing_blocks: FxHashMap<u64, ClientBlock>,
     pub inventory: Vec<ItemStack>,
     pub max_health: f32,
     pub mode: GameMode,
@@ -772,21 +758,17 @@ pub struct Client {
     /// Sounds to play this frame (from the server and from here).
     pub sounds: Vec<crate::audio::Play>,
     soundscape: acoustics::Soundscape,
+    /// The weather at the camera.
+    pub weather_id: u16,
     rng: weft_noise::Rng,
     pub dead: bool,
-    /// A server override and the weather at the camera.
-    weather_override: Option<u16>,
-    pub weather_id: u16,
     /// How much of it there is by now, 0..1 over about five seconds.
     /// The weather's look as it is by now, going over to the weather's own (`weather_effects`).
     look: weft_abi::WeatherLook,
     pub environment: environment::Environment,
     frame_dt: f32,
-    lightning: lightning::LightningEffects,
     /// Holding the use button on an item that takes time: ticks held, ticks in all.
     using: Option<(f32, f32)>,
-    /// Who else is mining what, and how far along.
-    others_mining: Vec<crate::net::Crack>,
     /// What the server was last told this player mines.
     told_mining: Option<(u64, IVec3, crate::world::placement::Part)>,
     /// What the server says this player may do (`abi::permission`).
@@ -798,8 +780,6 @@ pub struct Client {
     pub events: Vec<ClientEvent>,
     /// Mod channel messages waiting for their client handler.
     pub packets: Vec<(u32, Vec<u8>)>,
-    /// Components of other entities the server shares.
-    pub entity_components: FxHashMap<(u64, u32), Vec<u8>>,
     /// Formatted when drawn, in the language shown then.
     pub chat: Vec<(crate::net::Shown, Instant)>,
     /// Text on the screen other than the chat, some of it possibly over by now.
@@ -837,15 +817,15 @@ impl LookOnce {
 
 impl Client {
     fn space(&self, frame: u64) -> Option<&ClientWorld> {
-        if frame == 0 { Some(&self.world) } else { self.entities.get(&frame)?.structure.as_deref() }
+        if frame == 0 { Some(&self.here.world) } else { self.here.entities.get(&frame)?.structure.as_deref() }
     }
 
     fn space_mut(&mut self, frame: u64) -> Option<&mut ClientWorld> {
-        if frame == 0 { Some(&mut self.world) } else { self.entities.get_mut(&frame)?.structure.as_deref_mut() }
+        if frame == 0 { Some(&mut self.here.world) } else { self.here.entities.get_mut(&frame)?.structure.as_deref_mut() }
     }
 
     pub(crate) fn music_source_position(&self, source: weft_abi::MusicSource) -> Option<DVec3> {
-        if source.dimension != self.world.dim {
+        if source.dimension != self.here.world.dim {
             return None;
         }
         let p = crate::world::ivec(source.pos);
@@ -887,7 +867,8 @@ impl Client {
         let c = content();
         let eye = self.render_camera().pos;
         let opaque = |p: IVec3| {
-            self.world
+            self.here
+                .world
                 .block_or_air(p)
                 .map(|s| if c.states[s as usize].flags & bf::OPAQUE != 0 { s } else { crate::content::AIR })
         };
@@ -980,13 +961,17 @@ impl Client {
         let (gpu_tx, gpu_rx) = crossbeam_channel::unbounded();
         let gpu_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gpu_terrain = terrain_gpu::GpuTerrain::new(gpu, assets, gpu_rx, gpu_on.clone());
+        let wake_render = wake::Wakes::new(gpu, assets);
+        let here = ClientDim::new(terrain::spawn(gpu_tx, gpu_on.clone()));
         Ok(Client {
+            particles,
+            wires,
             weather_render,
-            wake_render: wake::Wakes::new(gpu, assets),
+            wake_render,
+            here,
             frame_dt: 0.0,
             conn,
             skin,
-            world: ClientWorld::new(0),
             local_music: crate::audio::LocalMusic::default(),
             render,
             entity_render,
@@ -1034,11 +1019,7 @@ impl Client {
             body_clock: 0.0,
             tick_offset: None,
             offset_target: 0.0,
-            drawn_frames: FxHashSet::default(),
-            landings: FxHashMap::default(),
             start: Instant::now(),
-            since_time: 0.0,
-            visual_clock: visual_clock::VisualClock::default(),
             tick_rate: crate::world::TPS as f64,
             ambient_kinds: None,
             scene_bufs: Vec::new(),
@@ -1060,14 +1041,9 @@ impl Client {
             grab_turn: Vec2::ZERO,
             controller_edit: None,
             view_radius,
-            terrain: terrain::spawn(gpu_tx, gpu_on.clone()),
             lod: lod::Lod::new(gpu_terrain.lod_tx.clone(), cache_dir.join("lod"), gpu_terrain.lod_shader),
             gpu_terrain,
             seed: 0,
-            terrain_resets: 0,
-            terrain_view: (IVec3::MAX, 0),
-            meshes: std::collections::VecDeque::new(),
-            terrain_left: None,
             budget: std::time::Duration::from_secs_f64(MIN_BUDGET),
             spent: 0.0,
             rest: 0.0,
@@ -1075,12 +1051,8 @@ impl Client {
             fov_effects: 1.0,
             camera_bob: true,
             brightness: 0.5,
-            entities: FxHashMap::default(),
-            showing_blocks: FxHashMap::default(),
             inventory: vec![ItemStack::EMPTY; content().game.player_layout.slots as usize],
             max_health: 20.0,
-            particles,
-            wires,
             sky,
             pulls: Vec::new(),
             frames: Vec::new(),
@@ -1089,6 +1061,7 @@ impl Client {
             hit_dust: 0.0,
             sounds: Vec::new(),
             soundscape: acoustics::Soundscape::default(),
+            weather_id: 0,
             rng: weft_noise::Rng(0x9E37_79B9_7F4A_7C15),
             drag: None,
             sweep: Vec::new(),
@@ -1128,20 +1101,15 @@ impl Client {
             moved_over: 0.0,
             dead: false,
             permission: 0,
-            weather_override: None,
-            weather_id: 0,
             look: Default::default(),
             environment: Default::default(),
-            lightning: lightning::LightningEffects::default(),
             using: None,
-            others_mining: Vec::new(),
             told_mining: None,
             dead_for: None,
             components: FxHashMap::default(),
             menu: None,
             events: Vec::new(),
             packets: Vec::new(),
-            entity_components: FxHashMap::default(),
             chat: Vec::new(),
             shown: Vec::new(),
             shown_changes: 0,
@@ -1233,23 +1201,6 @@ impl Client {
     }
 
     /// Starts the terrain over for dimension `dim` (joined, or moved to another dimension).
-    fn reset_terrain(&mut self, dim: u32, fwd: &mut Vec<terrain::In>) {
-        self.grabbed_body = None;
-        self.grab_turn = Vec2::ZERO;
-        self.world.clear();
-        self.wires.clear();
-        self.meshes.clear();
-        self.landings.clear();
-        self.weather_override = None;
-        self.lightning.clear();
-        self.sounds.clear();
-        self.soundscape = acoustics::Soundscape::default();
-        self.world.dim = dim;
-        self.terrain_resets += 1;
-        self.terrain_view = (IVec3::MAX, 0);
-        fwd.push(terrain::In::Reset { dim, seed: self.seed });
-    }
-
     /// Distant terrain: tiles shown, made, their quads, asked for and not back.
     pub fn lod_stats(&self) -> (usize, usize, usize, usize) {
         let (made, quads) = self.render.lod_counts();
@@ -1260,6 +1211,7 @@ impl Client {
     pub fn relight(&mut self) {
         let center = crate::world::cube_of(self.player.pos.floor().as_ivec3());
         let _ = self
+            .here
             .terrain
             .tx
             .send(terrain::In::Relight { center, reach: self.view_radius + 2 });
@@ -1267,7 +1219,7 @@ impl Client {
 
     /// Meshes still to come or to upload.
     pub fn pending_meshes(&self) -> usize {
-        self.world.pending_meshes() + self.meshes.len()
+        self.here.world.pending_meshes() + self.here.meshes.len()
     }
 
     /// The key that swaps what is in the two hands.
@@ -1298,7 +1250,7 @@ impl Client {
             | if m.has(crate::tag_bits::camera::NO_INTERACT) { k::HANDS } else { 0 };
         let input = &*input;
         let was_joined = self.joined;
-        self.visual_clock.advance(dt);
+        self.here.visual_clock.advance(dt);
         self.take_messages(dt);
         // The frame that receives the welcome may include time spent loading.
         let dt = if !was_joined && self.joined { 0.0 } else { dt };
@@ -1310,7 +1262,7 @@ impl Client {
         let moved = self.animate_player(input, dt);
         self.frame_dt = dt as f32;
         self.weather_effects(dt as f32);
-        self.lightning.advance();
+        self.here.lightning.advance();
         // Night vision comes and goes over about half a second, not at once.
         let night = self
             .attribute(crate::registry::attr::NIGHT_VISION)
@@ -1591,7 +1543,7 @@ impl Client {
 
     fn step_physics(&mut self, input: &Input, dt: f64) -> f64 {
         let c = content();
-        let world = &self.world;
+        let world = &self.here.world;
         let block = world::SeenCells { world, air_if_missing: false };
         // Walking waits for the ground under the player to arrive; flying goes on, taking cubes
         // that are not here yet for air (the next ones are usually on their way).
@@ -1609,12 +1561,13 @@ impl Client {
             self.accum += dt.min(0.25);
             while self.accum >= STEP {
                 self.accum -= STEP;
-                self.since_time = (self.since_time + STEP * self.tick_rate).min(crate::world::TPS as f64);
+                self.here.since_time = (self.here.since_time + STEP * self.tick_rate).min(crate::world::TPS as f64);
                 ambient_steps += 1;
                 // A rider is where it is on its body: if moves arrived late and the body's past
                 // changed, the rider moves with it, not over the deck.
                 if let Some(e) = self.player.riding.and_then(|(b, _, now)| {
-                    self.entities
+                    self.here
+                        .entities
                         .get(&b)
                         .map(|e| e.known(self.body_tick(self.body_clock)).to_world(now))
                 }) {
@@ -1633,7 +1586,7 @@ impl Client {
                 let mut bodies = Vec::new();
                 let mut dry = Vec::new();
                 let mut push = DVec3::ZERO;
-                for (&id, e) in &self.entities {
+                for (&id, e) in &self.here.entities {
                     let k = &c.game.entities[e.kind as usize];
                     if !e.is_body() {
                         continue;
@@ -1661,7 +1614,7 @@ impl Client {
                 // On a mount the seat carries it; in one that steers its keys move the mount.
                 if let Some((mount, seat)) = self.me.vehicle {
                     let moved = ride_step(
-                        &self.entities,
+                        &self.here.entities,
                         &mut self.player,
                         &mut self.drive,
                         &mut self.conn,
@@ -1673,7 +1626,7 @@ impl Client {
                         seat,
                     );
                     drop(bodies);
-                    if let (Some((pos, yaw)), Some(e)) = (moved, self.entities.get_mut(&mount)) {
+                    if let (Some((pos, yaw)), Some(e)) = (moved, self.here.entities.get_mut(&mount)) {
                         (e.pos, e.target, e.yaw, e.target_yaw) = (pos, pos, yaw, yaw);
                     }
                     self.me.body_target = physics::turn_body(self.me.body_target, self.player.yaw, DVec3::ZERO);
@@ -1689,7 +1642,7 @@ impl Client {
                     let seen = physics::ObservedCells { cells: block, dry: &dry, bodies: &bodies };
                     step_player(&mut self.player, input, &seen, gravity, &bodies);
                 }
-                let entities = &self.entities;
+                let entities = &self.here.entities;
                 let p = &self.player;
                 self.player.riding = p.support.and_then(|b| {
                     entities
@@ -1743,7 +1696,7 @@ impl Client {
             let egg = || {
                 self.target_entity
                     .filter(|_| self.mode.has(crate::tag_bits::game_mode::NO_COSTS))
-                    .and_then(|e| c.spawn_egg_of(self.entities.get(&e)?.kind))
+                    .and_then(|e| c.spawn_egg_of(self.here.entities.get(&e)?.kind))
             };
             if let Some(item) = self.target.and_then(|h| c.pick_item(h.state)).or_else(egg) {
                 let hotbar = &self.inventory[..content().game.player_layout.hotbar as usize];
@@ -1977,6 +1930,7 @@ impl Client {
                     let column = at + IVec3::new(x, 0, z);
                     !view.column(column)
                         || self
+                            .here
                             .world
                             .column_shown(glam::IVec2::new(column.x, column.z), self.seed, false)
                 })
@@ -1984,7 +1938,7 @@ impl Client {
     }
 
     pub(crate) fn lod_ready_for_entry(&self) -> bool {
-        self.lod.ready_for_entry(self.world.dim, self.seed)
+        self.lod.ready_for_entry(self.here.world.dim, self.seed)
     }
 
     fn placement_target(&self, hit: &Hit, at: [f32; 3], look: [f32; 3], sneak: bool) -> Option<(IVec3, crate::world::placement::Part)> {
@@ -2170,19 +2124,19 @@ impl Client {
         let shown = self.body_clock - STEP + self.accum;
         let mut pulls = std::mem::take(&mut self.pulls);
         pulls.clear();
-        pulls.extend(self.entities.iter().filter_map(|(&id, e)| {
+        pulls.extend(self.here.entities.iter().filter_map(|(&id, e)| {
             let (_, by, _) = e.pulled?;
-            let to = if by == self.player_id { self.smooth_pos() } else { self.entities.get(&by).map_or(e.pos, |t| t.pos) };
+            let to = if by == self.player_id { self.smooth_pos() } else { self.here.entities.get(&by).map_or(e.pos, |t| t.pos) };
             Some((id, to))
         }));
         for &(id, to) in &pulls {
-            let Some(e) = self.entities.get_mut(&id) else { continue };
+            let Some(e) = self.here.entities.get_mut(&id) else { continue };
             let Some((from, _, t)) = &mut e.pulled else { continue };
             *t += dt as f32;
             e.pos = from.lerp(to, (*t / PULL_SECS).min(1.0) as f64);
             e.target = e.pos;
             if *t >= PULL_SECS {
-                self.entities.remove(&id);
+                self.here.entities.remove(&id);
             }
         }
         self.pulls = pulls;
@@ -2191,13 +2145,15 @@ impl Client {
         frames.clear();
         let at = self.body_tick(shown);
         frames.extend(
-            self.entities
+            self.here
+                .entities
                 .iter()
                 .filter(|(_, e)| c.game.entities[e.kind as usize].is(crate::tag_bits::entity::SOLID))
                 .map(|(&id, e)| (id, e.place_at(at))),
         );
         // A crowd's worth on all cores: nothing here depends on another entity.
         let mut moving: Vec<&mut ClientEntity> = self
+            .here
             .entities
             .values_mut()
             .filter(|e| e.pulled.is_none())
@@ -2270,6 +2226,7 @@ impl Client {
     /// and go when it does. Bones are last frame's, taken over by where the host is now.
     fn hold_stuck(&mut self) {
         let stuck: Vec<u64> = self
+            .here
             .entities
             .iter()
             .filter(|e| e.1.stuck.is_some())
@@ -2282,15 +2239,18 @@ impl Client {
             DVec3::new(-sy * cp, sp, -cy * cp)
         };
         for id in stuck {
-            let Some(mut st) = self.entities.get(&id).and_then(|e| e.stuck) else { continue };
+            let Some(mut st) = self.here.entities.get(&id).and_then(|e| e.stuck) else { continue };
             let host = if st.host == self.player_id {
                 Some((self.me.pos, self.me.body_yaw))
             } else {
-                self.entities.get(&st.host).map(|h| (h.pos, h.body_yaw))
+                self.here
+                    .entities
+                    .get(&st.host)
+                    .map(|h| (h.pos, h.body_yaw))
             };
             let Some((pos, body)) = host else {
                 if st.leaving {
-                    self.entities.remove(&id);
+                    self.here.entities.remove(&id);
                 }
                 continue;
             };
@@ -2319,7 +2279,7 @@ impl Client {
                 }
             }
             st.last = Some((pos, body));
-            let Some(e) = self.entities.get_mut(&id) else { continue };
+            let Some(e) = self.here.entities.get_mut(&id) else { continue };
             if st.pitch.is_nan() {
                 st.pitch = e.target_pitch;
             }
@@ -2338,6 +2298,7 @@ impl Client {
         let c = content();
         let tick = self.anim_tick();
         let riders: Vec<u64> = self
+            .here
             .entities
             .iter()
             .filter(|e| e.1.vehicle.is_some())
@@ -2345,15 +2306,16 @@ impl Client {
             .collect();
         for _ in 0..4 {
             for &id in &riders {
-                let Some((mount, seat)) = self.entities.get(&id).and_then(|e| e.vehicle) else { continue };
+                let Some((mount, seat)) = self.here.entities.get(&id).and_then(|e| e.vehicle) else { continue };
                 let Some(at) = self
+                    .here
                     .entities
                     .get(&mount)
                     .and_then(|m| physics::seat_at(c, m.kind, m.pos, m.yaw, seat, Some(m.place_at(tick)), m.helm))
                 else {
                     continue;
                 };
-                if let Some(e) = self.entities.get_mut(&id) {
+                if let Some(e) = self.here.entities.get_mut(&id) {
                     e.pos = at;
                 }
             }
@@ -2386,7 +2348,7 @@ impl Client {
                             block: hit.state,
                             ..weft_abi::ParticleBurst::DEFAULT
                         },
-                        &self.world,
+                        &self.here.world,
                     );
                 }
             }
@@ -2398,49 +2360,52 @@ impl Client {
         // Wide enough for every column the server keeps sent (view radius + 2).
         let reach = self.view_radius + 3;
         if self.render.set_tint_tiles(gpu, (reach * 2 + 1) as u32) {
-            self.world.retint_all();
+            self.here.world.retint_all();
         }
         for (col, tints) in self
+            .here
             .world
             .take_tints(glam::IVec2::new(center.x, center.z), reach)
         {
             self.render.upload_tints(gpu, col, &tints);
         }
-        if self.has_world() && self.terrain_view != (center, self.view_radius) {
-            self.terrain_view = (center, self.view_radius);
+        if self.has_world() && self.here.terrain_view != (center, self.view_radius) {
+            self.here.terrain_view = (center, self.view_radius);
             let _ = self
+                .here
                 .terrain
                 .tx
                 .send(terrain::In::View { center, radius: self.view_radius });
         }
         self.update_glow(crate::content::content());
         // Start the terrain jobs before updating the visibility data on the render thread.
-        self.world
+        self.here
+            .world
             .schedule_meshing(center, crate::meshing().current_num_threads() * 512);
-        self.render.update_solid(gpu, &self.world, center);
-        self.world.set_eye(center.y);
-        let (now, later) = self.world.take_meshes(center);
+        self.render.update_solid(gpu, &self.here.world, center);
+        self.here.world.set_eye(center.y);
+        let (now, later) = self.here.world.take_meshes(center);
         for result in now {
             self.render
                 .upload(gpu, textures, (0, result.pos), &result.mesh);
-            self.world.mark_shown(result.pos);
+            self.here.world.mark_shown(result.pos);
         }
-        self.meshes.extend(later);
+        self.here.meshes.extend(later);
         // Uploads too, oldest first; the rest wait for the next frame (dropped if their cube
         // changed or left meanwhile). Edits and what is around the player go right away.
-        if !self.meshes.is_empty() {
+        if !self.here.meshes.is_empty() {
             gpu.prepare_uploads();
         }
         let start = Instant::now();
         while start.elapsed() < self.budget {
-            let Some(r) = self.meshes.pop_front() else { break };
-            if self.world.current(&r) {
+            let Some(r) = self.here.meshes.pop_front() else { break };
+            if self.here.world.current(&r) {
                 self.render.upload(gpu, textures, (0, r.pos), &r.mesh);
-                self.world.mark_shown(r.pos);
+                self.here.world.mark_shown(r.pos);
             }
         }
         self.spent += start.elapsed().as_secs_f64();
-        for (&id, entity) in &mut self.entities {
+        for (&id, entity) in &mut self.here.entities {
             let Some(space) = entity.structure.as_mut() else { continue };
             space.schedule_meshing(IVec3::ZERO, 64);
             let (now, later) = space.take_meshes(IVec3::ZERO);
@@ -2451,11 +2416,12 @@ impl Client {
             for pos in space.removed.drain(..) {
                 self.render.remove((id, pos));
             }
-            self.drawn_frames.insert(id);
+            self.here.drawn_frames.insert(id);
         }
         self.finish_landings();
-        let entities = &self.entities;
+        let entities = &self.here.entities;
         let gone: Vec<u64> = self
+            .here
             .drawn_frames
             .iter()
             .copied()
@@ -2463,7 +2429,7 @@ impl Client {
             .collect();
         for id in gone {
             self.render.remove_frame(id);
-            self.drawn_frames.remove(&id);
+            self.here.drawn_frames.remove(&id);
         }
         self.render.set_textures(gpu, textures);
     }
@@ -2481,7 +2447,7 @@ impl Client {
             return;
         }
         let now = self.ticks();
-        let e = if me { Some(&self.me) } else { self.entities.get(&id) };
+        let e = if me { Some(&self.me) } else { self.here.entities.get(&id) };
         let colors: Vec<u32> = e
             .into_iter()
             .flat_map(|e| &e.effects)
@@ -2515,13 +2481,14 @@ impl Client {
                 color: rgb,
                 ..weft_abi::ParticleBurst::DEFAULT
             },
-            &self.world,
+            &self.here.world,
         );
     }
 
     fn sprint_dust(&mut self, pos: DVec3, vel: DVec3, half_width: f32, dt: f32) {
         let c = content();
         let under = self
+            .here
             .world
             .block_or_air((pos - DVec3::Y * 0.2).floor().as_ivec3())
             .unwrap_or(0);
@@ -2543,7 +2510,7 @@ impl Client {
                 velocity: velocity.into(),
                 ..weft_abi::ParticleBurst::DEFAULT
             },
-            &self.world,
+            &self.here.world,
         );
     }
 
@@ -2585,7 +2552,7 @@ impl Client {
         for _ in 0..TRIES {
             let r = self.rng.next();
             let p = center + IVec3::new((r % 33) as i32 - 16, ((r >> 8) % 33) as i32 - 16, ((r >> 16) % 33) as i32 - 16);
-            let state = self.world.block(p);
+            let state = self.here.world.block(p);
             let Some((own, drip)) = kinds.get(state as usize) else { continue };
             for &kind in own {
                 // A wall torch's tip is still on the support side of its cell.
@@ -2606,7 +2573,7 @@ impl Client {
             }
             // Through a ceiling: a solid block under the liquid, air under that.
             if let Some(kind) = drip.filter(|_| (r >> 24) % 8 == 0) {
-                let (below, air) = (self.world.block(p - IVec3::Y), self.world.block(p - IVec3::Y * 2));
+                let (below, air) = (self.here.world.block(p - IVec3::Y), self.here.world.block(p - IVec3::Y * 2));
                 // The cube under a liquid at the edge of what has arrived may not be here yet.
                 if below != u32::MAX && c.solid(below) && air == 0 {
                     let pos = [p.x as f64 + 0.5, p.y as f64 - 1.05, p.z as f64 + 0.5];
@@ -2621,7 +2588,7 @@ impl Client {
             }
         }
         for b in bursts {
-            self.particles.spawn(&b, &self.world);
+            self.particles.spawn(&b, &self.here.world);
         }
     }
 
@@ -2652,7 +2619,7 @@ impl Client {
                         count: 20,
                         ..weft_abi::ParticleBurst::DEFAULT
                     },
-                    &self.world,
+                    &self.here.world,
                 );
             }
             return;
@@ -2676,12 +2643,13 @@ impl Client {
                     )
                 })
         } else {
-            self.others_mining
+            self.here
+                .others_mining
                 .iter()
                 .find(|m| m.0 == a.entity)
-                .map(|m| (m.1.as_dvec3() + DVec3::splat(0.5), self.world.block_or_air(m.1).unwrap_or(0)))
+                .map(|m| (m.1.as_dvec3() + DVec3::splat(0.5), self.here.world.block_or_air(m.1).unwrap_or(0)))
         };
-        let Some(e) = (if me { Some(&mut self.me) } else { self.entities.get_mut(&a.entity) }) else { return };
+        let Some(e) = (if me { Some(&mut self.me) } else { self.here.entities.get_mut(&a.entity) }) else { return };
         let mut sounds = Vec::new();
         if a.walked > e.next_step {
             // Vanilla: a step every 1/0.6 blocks walked, the first as it sets off.
@@ -2689,7 +2657,8 @@ impl Client {
             let sound = if k.effects[entity_event::STEP].sound != u32::MAX {
                 k.effects[entity_event::STEP].sound
             } else {
-                self.world
+                self.here
+                    .world
                     .block_or_air((pos - DVec3::Y * 0.2).floor().as_ivec3())
                     .map_or(u32::MAX, |s| c.states[s as usize].effects[block_event::STEP].sound)
             };
@@ -2732,7 +2701,7 @@ impl Client {
                     speed: 0.5,
                     ..weft_abi::ParticleBurst::DEFAULT
                 },
-                &self.world,
+                &self.here.world,
             );
         }
         if k.effects[entity_event::AMBIENT].sound != u32::MAX && self.chance() < a.dt / 12.0 {
@@ -2756,7 +2725,7 @@ impl Client {
                 feedback: if self.soundscape.reverb > 0.005 { self.soundscape.feedback } else { 0.85 },
                 damping: if self.soundscape.reverb > 0.005 { self.soundscape.damping } else { 0.60 },
             },
-            dim: self.world.dim,
+            dim: self.here.world.dim,
             holds: c
                 .game
                 .music
@@ -2802,14 +2771,14 @@ impl Client {
                 None => found.push((biome, distance)),
             }
         };
-        note(self.world.biome_at(at), 0.0);
+        note(self.here.world.biome_at(at), 0.0);
         let mut ring = BIOME_SAMPLE_GAP;
         while ring <= reach {
             let n = ((std::f32::consts::TAU * ring / BIOME_SAMPLE_GAP).ceil() as usize).max(8);
             for k in 0..n {
                 let angle = k as f32 / n as f32 * std::f32::consts::TAU;
                 let offset = IVec3::new((angle.cos() * ring).round() as i32, 0, (angle.sin() * ring).round() as i32);
-                note(self.world.biome_at(at + offset), ring);
+                note(self.here.world.biome_at(at + offset), ring);
             }
             ring += BIOME_SAMPLE_GAP;
         }
@@ -2823,7 +2792,7 @@ impl Client {
         listener: DVec3,
         other: impl IntoIterator<Item = crate::audio::Play>,
     ) {
-        let liquids = world::LiquidSampler { world: &self.world, entities: &self.entities, tick: self.anim_tick() };
+        let liquids = world::LiquidSampler { world: &self.here.world, entities: &self.here.entities, tick: self.anim_tick() };
         self.soundscape
             .play(liquids, listener, audio, assets, self.sounds.drain(..).chain(other));
     }
@@ -2844,13 +2813,13 @@ impl Client {
     pub fn enclosed(&self) -> bool {
         let c = content();
         let eye = self.camera().pos.floor().as_ivec3();
-        crate::world::light::enclosed(&c.dims[self.world.dim as usize], self.world.light(eye))
+        crate::world::light::enclosed(&c.dims[self.here.world.dim as usize], self.here.world.light(eye))
     }
 
     fn pick_entity(&self, eye: DVec3, dir: DVec3, max: f64) -> Option<u64> {
         let mut best: Option<(f64, u64)> = None;
         let mut scratch = crate::hitbox::Scratch::default();
-        for (&id, e) in &self.entities {
+        for (&id, e) in &self.here.entities {
             // Structures are aimed at by their blocks.
             if !e.is_body() || id == self.player_id || e.structure.is_some() {
                 continue;
@@ -2902,7 +2871,7 @@ impl Client {
                 self.environment.remote.insert(id, layers);
             }
         }
-        if let Some(block) = self.showing_blocks.get_mut(&id) {
+        if let Some(block) = self.here.showing_blocks.get_mut(&id) {
             if comp == shown {
                 block.shown = Vec::<ItemStack>::from_bytes(bytes).unwrap_or_default();
             } else if Some(comp) == c.components.id(weft_abi::comp::block::ANIMATION_PROGRESS) {
@@ -2925,7 +2894,7 @@ impl Client {
             self.entity_render.changed_items.insert(id);
         }
         let mine = id == self.player_id;
-        let other = self.entities.get_mut(&id);
+        let other = self.here.entities.get_mut(&id);
         let Some(e) = (if mine { Some(&mut self.me) } else { other }) else { return };
         if let Some(hp) = &hp {
             // Lower health out of a lower maximum, or on joining, isn't a hit.
@@ -3040,7 +3009,7 @@ impl Client {
         let (now, light) = (self.ticks(), c.ids.light.unwrap_or(u32::MAX));
         let mut sources = Vec::new();
         let mine = (!self.mode.has(crate::tag_bits::game_mode::HIDDEN) && !self.dead).then_some((&self.player_id, &self.me));
-        let all = mine.into_iter().chain(self.entities.iter());
+        let all = mine.into_iter().chain(self.here.entities.iter());
         let hidden = |e: &ClientEntity| {
             e.effects.iter().any(|f| {
                 f.until > now
@@ -3051,13 +3020,14 @@ impl Client {
             })
         };
         for (id, e) in all.filter(|e| e.1.dying.is_none() && !hidden(e.1)) {
-            let stored = if *id == self.player_id { self.components.get(&light) } else { self.entity_components.get(&(*id, light)) }
+            let stored = if *id == self.player_id { self.components.get(&light) } else { self.here.entity_components.get(&(*id, light)) }
                 .map(Vec::as_slice);
             let pos = if *id == self.player_id { self.player.pos } else { e.pos };
             sources.push(glow::entity_glow(c, e, now, pos, e.body_yaw, stored));
         }
-        for (&id, block) in &self.showing_blocks {
+        for (&id, block) in &self.here.showing_blocks {
             let own = self
+                .here
                 .entity_components
                 .get(&(id, light))
                 .and_then(|b| b.as_slice().try_into().ok())
@@ -3074,25 +3044,26 @@ impl Client {
             ));
         }
         let eye = self.player.pos;
-        self.world.set_glow(c, eye, sources);
+        self.here.world.set_glow(c, eye, sources);
     }
 
     /// Wire of the world and of bodies, before the frame's passes.
     pub fn update_wires(&mut self, gpu: &mut dyn weft_render::Backend, textures: &textures::GameTextures) {
-        self.wires.update(gpu, 0, &mut self.world, textures);
-        for (&id, e) in &mut self.entities {
+        self.wires.update(gpu, 0, &mut self.here.world, textures);
+        for (&id, e) in &mut self.here.entities {
             if let Some(s) = e.structure.as_deref_mut() {
                 self.wires.update(gpu, id, s, textures);
             }
         }
-        let entities = &self.entities;
+        let entities = &self.here.entities;
         self.wires
             .keep_frames(gpu, |id| entities.get(&id).is_some_and(|e| e.structure.is_some()));
     }
 
     /// Where `frame`'s space is drawn: a structure's pose, the world as it is at 0.
     pub fn frame_place(&self, frame: u64) -> physics::Transform {
-        self.entities
+        self.here
+            .entities
             .get(&frame)
             .filter(|_| frame != 0)
             .map_or(physics::Transform::default(), |e| e.place_at(self.anim_tick()))
@@ -3104,9 +3075,10 @@ impl Client {
     }
 
     fn raycast_blocks(&self, eye: DVec3, look: DVec3, reach: f64, flags: u32) -> Option<Hit> {
-        let world = &self.world;
+        let world = &self.here.world;
         let now = self.body_tick(self.body_clock - STEP + self.accum);
         let structures: Vec<(u64, physics::Transform, &dyn physics::Blocks)> = self
+            .here
             .entities
             .iter()
             .filter_map(|(&id, e)| {
@@ -3119,7 +3091,7 @@ impl Client {
     }
 
     pub fn player_tag_anchor(&self, id: u64) -> Option<DVec3> {
-        let e = self.entities.get(&id)?;
+        let e = self.here.entities.get(&id)?;
         let c = content();
         if e.hidden_mode
             || e.dying.is_some()
@@ -3164,7 +3136,11 @@ impl Client {
     /// it is shown now.
     pub fn smooth_pos(&self) -> DVec3 {
         if let Some((id, seat)) = self.me.vehicle
-            && let Some(mount) = self.entities.get(&id).filter(|m| m.structure.is_some())
+            && let Some(mount) = self
+                .here
+                .entities
+                .get(&id)
+                .filter(|m| m.structure.is_some())
             && let Some(at) =
                 physics::seat_at(content(), mount.kind, mount.pos, mount.yaw, seat, Some(mount.place_at(self.anim_tick())), mount.helm)
         {
@@ -3172,7 +3148,7 @@ impl Client {
         }
         let t = (self.accum / STEP).clamp(0.0, 1.0);
         if let Some((b, before, now)) = self.player.riding {
-            if let Some(e) = self.entities.get(&b) {
+            if let Some(e) = self.here.entities.get(&b) {
                 return e.place_at(self.anim_tick()).to_world(before.lerp(now, t));
             }
         }
@@ -3214,7 +3190,7 @@ impl Client {
     }
 
     fn liquid_sampler(&self) -> world::LiquidSampler<'_> {
-        world::LiquidSampler { world: &self.world, entities: &self.entities, tick: self.anim_tick() }
+        world::LiquidSampler { world: &self.here.world, entities: &self.here.entities, tick: self.anim_tick() }
     }
 
     /// With the view not bobbing walking (`core:camera_bob` off) where it would, the bob the hand
@@ -3315,7 +3291,7 @@ impl Client {
 
     /// Simulation daylight used by conditions and prediction, independent of perception overrides.
     pub fn daylight(&self) -> f32 {
-        content().dims[self.world.dim as usize].daylight_at(self.smooth_time()) * (1.0 - self.look.darkness)
+        content().dims[self.here.world.dim as usize].daylight_at(self.smooth_time()) * (1.0 - self.look.darkness)
     }
 
     /// Blend the weather at the camera and play its ambient sound.
@@ -3345,7 +3321,7 @@ impl Client {
     }
 
     fn weather_field(&self, ticks: f64) -> crate::weather::WeatherField {
-        crate::weather::WeatherField::new(content(), self.world.dim, self.seed, ticks, self.weather_override)
+        crate::weather::WeatherField::new(content(), self.here.world.dim, self.seed, ticks, self.here.weather_override)
     }
 
     pub(crate) fn weather_at(&self, pos: DVec3) -> u16 {
@@ -3354,19 +3330,19 @@ impl Client {
 
     /// Ticks the dimension ran by now, what entity effects end by.
     pub fn ticks(&self) -> u64 {
-        self.world.ticks + self.since_time as u64
+        self.here.world.ticks + self.here.since_time as u64
     }
 
     /// Game ticks now, with the fraction of the current one.
     fn smooth_time(&self) -> f64 {
-        self.visual_clock.time
+        self.here.visual_clock.time
     }
 
     /// The frame as every world pass sees it (`gpu_layout::Scene`).
     fn scene(&self, cam: &Camera, frame: &FrameInfo) -> Scene {
         let environment = &self.environment.values;
         let (fog_start, fog_end) = (environment.fog_start, environment.fog_end);
-        let (lightning_start, lightning_end) = self.lightning.lights(cam.pos);
+        let (lightning_start, lightning_end) = self.here.lightning.lights(cam.pos);
         let aspect = frame.width as f32 / frame.height.max(1) as f32;
         let view = cam.view();
         let inv = view.inverse();
@@ -3411,13 +3387,13 @@ impl Client {
     /// Toward the glowing body that lights the sky, including its configured orbit.
     fn sun(&self) -> [f32; 4] {
         let time = self.smooth_time();
-        if let Some((direction, opacity)) = sky::sun_vector(self.world.dim as usize, time, &self.environment.sky) {
+        if let Some((direction, opacity)) = sky::sun_vector(self.here.world.dim as usize, time, &self.environment.sky) {
             let values = &self.environment.values;
             return direction
                 .extend(direction.y.max(0.0) * values.sunlight * values.sky_opacity * opacity)
                 .to_array();
         }
-        let a = content().dims[self.world.dim as usize].day_turn(time) * std::f64::consts::TAU;
+        let a = content().dims[self.here.world.dim as usize].day_turn(time) * std::f64::consts::TAU;
         [a.cos() as f32, a.sin() as f32, 0.0, 0.0]
     }
 
@@ -3448,7 +3424,7 @@ impl Client {
             self.lod.update(
                 gpu,
                 &mut self.render,
-                &mut self.world,
+                &mut self.here.world,
                 textures,
                 self.seed,
                 &lod_cam,
@@ -3489,7 +3465,7 @@ impl Client {
                 let interval = self.smooth_time() / step;
                 let start = interval.floor();
                 let key_directions = [start * step, (start + 1.0) * step].map(|time| {
-                    sky::sun_vector(self.world.dim as usize, time, &self.environment.sky)
+                    sky::sun_vector(self.here.world.dim as usize, time, &self.environment.sky)
                         .map(|(toward, _)| toward)
                         .filter(|&toward| toward.y > 0.0 && toward.dot(direction) > 0.999)
                         .unwrap_or(direction)
@@ -3518,7 +3494,7 @@ impl Client {
             self.sun_shadow.as_ref().unwrap().depth
         });
         let near_reuse = sun.is_some_and(|view| cached && self.render.sun_cacheable(view.range))
-            && self.entities.is_empty()
+            && self.here.entities.is_empty()
             && (self.dead || self.mode.has(crate::tag_bits::game_mode::NO_INTERACT));
         let near_update =
             sun.filter(|&view| !near_reuse || !self.render.sun_cache_valid(0) || self.sun_shadow.as_ref().unwrap().needs_map(view, 0));
@@ -3533,6 +3509,7 @@ impl Client {
         // Opaque blocks, then entities and cutout particles, then what is seen through:
         // translucent blocks, cracks and gizmo fills, blended particles, and the hand.
         let frames: Vec<(u64, physics::Transform)> = self
+            .here
             .entities
             .iter()
             .filter(|(_, e)| e.structure.is_some())
@@ -3541,13 +3518,13 @@ impl Client {
         // The world's light on each, as the server worked it out when it got there.
         let lights: rustc_hash::FxHashMap<(u64, IVec3), u32> = frames
             .iter()
-            .filter_map(|(id, _)| self.entities.get(id).map(|e| (*id, e)))
+            .filter_map(|(id, _)| self.here.entities.get(id).map(|e| (*id, e)))
             .flat_map(|(id, e)| e.world_light.iter().map(move |(cp, l)| ((id, *cp), *l)))
             .collect();
         let dry: Vec<_> = frames
             .iter()
             .filter_map(|(id, place)| {
-                let e = self.entities.get(id)?;
+                let e = self.here.entities.get(id)?;
                 (!e.dry_boxes.is_empty()).then_some((*place, e.dry_boxes.as_slice()))
             })
             .collect();
@@ -3589,7 +3566,8 @@ impl Client {
         let lit: Vec<u32> = frames
             .iter()
             .map(|(id, _)| {
-                self.entities
+                self.here
+                    .entities
                     .get(id)
                     .map_or(crate::world::light::SKY_FULL as u32, |e| {
                         e.world_light
@@ -3606,7 +3584,7 @@ impl Client {
         // The sky fills what the opaque world left, and translucent things are seen against it.
         let overlays = self.overlays(textures);
         let ticks = self.smooth_time();
-        let weather_ticks = ticks - self.world.time as f64 + self.world.ticks as f64;
+        let weather_ticks = ticks - self.here.world.time as f64 + self.here.world.ticks as f64;
         let weather = self.weather_field(weather_ticks);
         let environment = &self.environment.values;
         let world_depth = (self.sky.has_atmosphere()
@@ -3626,14 +3604,14 @@ impl Client {
             &cam,
             scene_buf,
             world_depth,
-            &self.world,
+            &self.here.world,
             ticks,
             weather,
             self.render.occlusion.has_pyramid(),
             scene.cloud_lod[1].min(environment.cloud_fog_end),
             self.camera().pos.y,
             &self.environment.values,
-            &self.lightning,
+            &self.here.lightning,
             &self.environment.sky,
             &overlays,
         );
@@ -3660,11 +3638,12 @@ impl Client {
         let has_body = self.camera_has(crate::tag_bits::camera::BODY);
         let own_shadow = alive && sun.is_some() && self.camera_has(crate::tag_bits::camera::HAND);
         let me = (alive && (has_body || hand.is_some() || own_shadow)).then_some(&self.me);
-        let world = &self.world;
+        let world = &self.here.world;
         let light = |p: IVec3| world.light_shown(p);
         let mut hand_late = std::mem::take(&mut self.hand_late);
         hand_late.clear();
         let mut cracks: Vec<entity_render::Crack> = self
+            .here
             .others_mining
             .iter()
             .map(|&(_, pos, part, progress)| entity_render::Crack { pos, progress, place: physics::Transform::default(), part })
@@ -3684,14 +3663,14 @@ impl Client {
             frame,
             &cam,
             self.ticks(),
-            &self.entities,
-            &mut self.showing_blocks,
+            &self.here.entities,
+            &mut self.here.showing_blocks,
             body_tick,
             me,
             hand,
             textures,
             &light,
-            &|p: IVec3| self.world.biome_at(p),
+            &|p: IVec3| self.here.world.biome_at(p),
             &scene,
             scene_buf,
             target,
@@ -3715,7 +3694,7 @@ impl Client {
         }
         self.particles.draw(list, &mut late, scene_buf);
         self.weather_render
-            .draw(gpu, &mut late, frame, &cam, scene_buf, &self.world, weather, weather_ticks, self.frame_dt);
+            .draw(gpu, &mut late, frame, &cam, scene_buf, &self.here.world, weather, weather_ticks, self.frame_dt);
         self.sky.draw_overlay(&mut hand_late, scene_buf);
         after.append(&mut late);
         after.append(&mut hand_late);

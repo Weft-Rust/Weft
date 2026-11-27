@@ -23,13 +23,13 @@ impl Client {
             self.receive_message(msg, &mut fwd);
         }
         if !fwd.is_empty() {
-            let _ = self.terrain.tx.send(terrain::In::Many(fwd));
+            let _ = self.here.terrain.tx.send(terrain::In::Many(fwd));
         }
         self.take_terrain();
         if self.conn.is_closed() && self.disconnected.is_none() {
             self.disconnected = Some("connection lost".into());
         }
-        for pos in std::mem::take(&mut self.world.removed) {
+        for pos in std::mem::take(&mut self.here.world.removed) {
             self.render.remove((0, pos));
         }
     }
@@ -60,7 +60,9 @@ impl Client {
                 self.player.pos = pos;
                 self.player.prev = pos;
                 self.seed = seed;
-                self.reset_terrain(dim, fwd);
+                self.forget_surroundings();
+                self.clear_drawn();
+                self.here.reset_terrain(dim, seed, fwd);
             }
             ToClient::Welcome { player, vel, selected, flying } => {
                 self.player_id = player;
@@ -70,36 +72,37 @@ impl Client {
                 self.tick_accum = 0.0;
                 self.joined = true;
             }
-            ToClient::Cube { dim, frame, pos, cube, edit } if dim == self.world.dim => {
+            ToClient::Cube { dim, frame, pos, cube, edit } if dim == self.here.world.dim => {
                 if frame == 0 {
                     fwd.push(terrain::In::Cube { pos, cube, edit });
                 } else if let Some(space) = self.space_mut(frame) {
                     space.apply_update(terrain::Out::Cube { pos, cube, around: Default::default() });
                 }
             }
-            ToClient::Unload { dim, pos } if dim == self.world.dim => {
+            ToClient::Unload { dim, pos } if dim == self.here.world.dim => {
                 self.wires.cube_gone(0, pos);
                 fwd.push(terrain::In::Unload(pos));
             }
-            ToClient::Blocks { dim, frame, changes, extras } if dim == self.world.dim => {
+            ToClient::Blocks { dim, frame, changes, extras } if dim == self.here.world.dim => {
                 if frame == 0 {
                     fwd.push(terrain::In::Blocks(changes, extras));
                 } else if let Some(space) = self.space_mut(frame) {
                     space.apply_update(terrain::Out::Blocks(changes, extras));
                 }
             }
-            ToClient::SpaceLanded { dim, frame, destination, cubes } if dim == self.world.dim => {
-                if self.space(frame).is_some() && !self.landings.contains_key(&frame) {
+            ToClient::SpaceLanded { dim, frame, destination, cubes } if dim == self.here.world.dim => {
+                if self.space(frame).is_some() && !self.here.landings.contains_key(&frame) {
                     let ready = destination != 0 || cubes.is_empty();
-                    self.landings
+                    self.here
+                        .landings
                         .insert(frame, Landing { destination, cubes, ready, despawned: false, started: Instant::now() });
                     if !ready {
                         fwd.push(terrain::In::SpaceLanded(frame));
                     }
                 }
             }
-            ToClient::Saved { dim, cubes } if dim == self.world.dim => fwd.push(terrain::In::Saved(cubes)),
-            ToClient::Edits { dim, specs, all } if dim == self.world.dim => {
+            ToClient::Saved { dim, cubes } if dim == self.here.world.dim => fwd.push(terrain::In::Saved(cubes)),
+            ToClient::Edits { dim, specs, all } if dim == self.here.world.dim => {
                 let c = content();
                 let edits = specs
                     .iter()
@@ -108,16 +111,16 @@ impl Client {
                 self.lod.set_edits(dim, all, &edits);
                 fwd.push(terrain::In::Edits { edits, all });
             }
-            ToClient::Signals { dim, frame, changes } if dim == self.world.dim => self.wires.power_changed(frame, &changes),
-            ToClient::BodyGlow { dim, cells } if dim == self.world.dim => self.world.body_glow_changed(cells),
+            ToClient::Signals { dim, frame, changes } if dim == self.here.world.dim => self.wires.power_changed(frame, &changes),
+            ToClient::BodyGlow { dim, cells } if dim == self.here.world.dim => self.here.world.body_glow_changed(cells),
             ToClient::Clock { dim, time, ticks, weather, rate } => {
                 let rate = rate.max(1) as f64;
-                if dim == self.world.dim {
-                    self.visual_clock.synchronize(dim, time, ticks, rate);
-                    self.world.time = time;
-                    self.world.ticks = ticks;
-                    self.since_time = 0.0;
-                    self.weather_override = u16::try_from(weather)
+                if dim == self.here.world.dim {
+                    self.here.visual_clock.synchronize(dim, time, ticks, rate);
+                    self.here.world.time = time;
+                    self.here.world.ticks = ticks;
+                    self.here.since_time = 0.0;
+                    self.here.weather_override = u16::try_from(weather)
                         .ok()
                         .filter(|&id| (id as usize) < content().game.weathers.len());
                 }
@@ -127,12 +130,12 @@ impl Client {
             ToClient::Spawn(list) => self.spawn_entities(list),
             ToClient::Moves { tick, moves } => self.receive_moves(tick, moves),
             ToClient::BodyLight { frame, lights } => {
-                if let Some(e) = self.entities.get_mut(&frame) {
+                if let Some(e) = self.here.entities.get_mut(&frame) {
                     e.world_light = lights.into_iter().collect();
                 }
             }
             ToClient::BodyAir { frame, boxes } => {
-                if let Some(e) = self.entities.get_mut(&frame) {
+                if let Some(e) = self.here.entities.get_mut(&frame) {
                     e.dry_boxes = boxes;
                 }
             }
@@ -145,19 +148,22 @@ impl Client {
             }
             ToClient::Taken(list) => {
                 for (item, by) in list {
-                    if let Some(e) = self.entities.get_mut(&item) {
+                    if let Some(e) = self.here.entities.get_mut(&item) {
                         e.pulled = Some((e.pos, by, 0.0));
                     }
                 }
             }
-            ToClient::BlockViews { dim, changed, removed } if dim == self.world.dim => {
+            ToClient::BlockViews { dim, changed, removed } if dim == self.here.world.dim => {
                 for id in removed {
-                    self.showing_blocks.remove(&id);
+                    self.here.showing_blocks.remove(&id);
                     self.environment.remote.remove(&id);
-                    self.entity_components.retain(|(owner, _), _| *owner != id);
+                    self.here
+                        .entity_components
+                        .retain(|(owner, _), _| *owner != id);
                 }
                 for view in changed {
-                    self.showing_blocks
+                    self.here
+                        .showing_blocks
                         .entry(view.id)
                         .and_modify(|block| block.view = view)
                         .or_insert_with(|| super::ClientBlock { view, shown: Vec::new(), animation_target: 0.0, animation_pose: None });
@@ -172,25 +178,35 @@ impl Client {
                     self.grab_turn = glam::Vec2::ZERO;
                 }
                 let arriving = self.arriving_tick();
-                self.entity_components
+                self.here
+                    .entity_components
                     .retain(|(e, _), _| !ids.iter().any(|g| g.0 == *e));
                 for &(id, killed) in &ids {
                     self.environment.remote.remove(&id);
                     self.environment.static_entities.remove(&id);
-                    if let Some(landing) = self.landings.get_mut(&id) {
+                    if let Some(landing) = self.here.landings.get_mut(&id) {
                         landing.despawned = true;
                         continue;
                     }
                     // What is stuck in one that died goes down with it.
-                    let host = self.entities.get(&id).and_then(|e| e.stuck).map(|s| s.host);
+                    let host = self
+                        .here
+                        .entities
+                        .get(&id)
+                        .and_then(|e| e.stuck)
+                        .map(|s| s.host);
                     let host_dies = host.is_some_and(|h| {
                         ids.contains(&(h, true))
-                            || self.entities.get(&h).is_some_and(|h| h.dying.is_some())
+                            || self
+                                .here
+                                .entities
+                                .get(&h)
+                                .is_some_and(|h| h.dying.is_some())
                             || (h == self.player_id && self.me.dying.is_some())
                     });
                     // Killed mobs stay a moment for the death animation, taken items until
                     // they reach the taker.
-                    match self.entities.get_mut(&id) {
+                    match self.here.entities.get_mut(&id) {
                         Some(e) if e.pulled.is_some() => {}
                         Some(e) if host_dies => {
                             if let Some(s) = &mut e.stuck {
@@ -201,7 +217,7 @@ impl Client {
                             (e.dying, e.died_at) = (Some(0.0), arriving);
                         }
                         _ => {
-                            self.entities.remove(&id);
+                            self.here.entities.remove(&id);
                         }
                     }
                 }
@@ -276,7 +292,7 @@ impl Client {
 
             ToClient::EntitySwing { id, off } => {
                 let arriving = self.arriving_tick();
-                if let Some(e) = self.entities.get_mut(&id) {
+                if let Some(e) = self.here.entities.get_mut(&id) {
                     // Past halfway it starts over, as vanilla's.
                     if e.arm_swing.is_none_or(|p| p >= 0.5) {
                         e.swing_at = Some(arriving);
@@ -284,7 +300,7 @@ impl Client {
                     e.swing_off = off;
                 }
             }
-            ToClient::Cracks(list) => self.others_mining = list,
+            ToClient::Cracks(list) => self.here.others_mining = list,
             ToClient::StopSprint => self.sprint_stopped = true,
             ToClient::LodColumns { dim, all, cols } => self.lod.set_columns(dim, all, &cols),
             ToClient::Camera { mode, locked, transition, easing } => self.camera_from_server(mode, locked, transition, easing),
@@ -324,7 +340,7 @@ impl Client {
             ToClient::SharedComponents(list) => {
                 for (id, comp, bytes) in list {
                     self.engine_field(id, comp, &bytes);
-                    self.entity_components.insert((id, comp), bytes);
+                    self.here.entity_components.insert((id, comp), bytes);
                 }
             }
             // The same values in one process; a remote server's win while joined.
@@ -347,7 +363,7 @@ impl Client {
                 for (id, name, looping) in list {
                     if id == self.player_id {
                         self.me.action = (!name.is_empty()).then(|| (name, self.me.age, looping));
-                    } else if let Some(e) = self.entities.get_mut(&id) {
+                    } else if let Some(e) = self.here.entities.get_mut(&id) {
                         let start = ((arriving - e.born).max(0.0) / crate::world::TPS as f64) as f32;
                         e.action = (!name.is_empty()).then(|| (name, start, looping));
                     }
@@ -359,33 +375,49 @@ impl Client {
                         .map(|(sound, pos, volume, pitch)| crate::audio::Play { sound, pos, volume, pitch }),
                 );
             }
-            ToClient::Lightning(strike) if strike.dim == self.world.dim => {
-                let late = (self.world.ticks.saturating_sub(strike.tick) as f64 / self.tick_rate) as f32;
+            ToClient::Lightning(strike) if strike.dim == self.here.world.dim => {
+                let late = (self.here.world.ticks.saturating_sub(strike.tick) as f64 / self.tick_rate) as f32;
                 let listener = self.render_camera().pos;
-                self.lightning
+                self.here
+                    .lightning
                     .receive(strike, late, listener, &mut self.soundscape);
             }
             ToClient::Particles(list) => {
                 for b in &list {
-                    self.particles.spawn(b, &self.world);
+                    self.particles.spawn(b, &self.here.world);
                 }
             }
             _ => {}
         }
     }
 
+    /// Lets go of what the player had of the place around: the body grabbed, the sounds about to
+    /// play and how the place sounds. With the dimension itself (`ClientDim::reset_terrain`).
+    fn forget_surroundings(&mut self) {
+        self.grabbed_body = None;
+        self.grab_turn = Vec2::ZERO;
+        self.sounds.clear();
+        self.soundscape = acoustics::Soundscape::default();
+    }
+
+    /// Empties the particles, the wire and the wakes drawn. There is one renderer of each, for
+    /// the dimension shown and kept beside it: another dimension shown starts them from nothing.
+    pub(super) fn clear_drawn(&mut self) {
+        self.particles.clear();
+        self.wires.clear();
+        self.wake_render.clear();
+    }
+
     fn teleported(&mut self, dim: u32, pos: DVec3, frame: Option<(u64, DVec3)>, fwd: &mut Vec<terrain::In>) {
-        if dim != self.world.dim {
-            self.reset_terrain(dim, fwd);
-            self.entities.clear();
-            self.showing_blocks.clear();
-            self.particles.clear();
-            self.wake_render.clear();
-            self.entity_components.clear();
+        if dim != self.here.world.dim {
+            self.forget_surroundings();
+            self.clear_drawn();
+            self.here.leave_for(dim, self.seed, fwd);
         }
         let at = self.body_tick(self.body_clock);
         let on = frame.and_then(|(id, rel)| {
-            self.entities
+            self.here
+                .entities
                 .get(&id)
                 .map(|b| (id, b.known(at).to_world(rel)))
         });
@@ -417,14 +449,14 @@ impl Client {
             let mut shown = ClientEntity::new(e.kind, e.pos, e.yaw, e.pitch);
             shown.hidden_mode = e.hidden_mode;
             if e.has_space {
-                self.landings.remove(&e.id);
+                self.here.landings.remove(&e.id);
                 self.render.remove_frame(e.id);
-                shown.structure = Some(Box::new(ClientWorld::structure(self.world.dim)));
+                shown.structure = Some(Box::new(ClientWorld::structure(self.here.world.dim)));
             }
             shown.target_rotation = entity_rotation(e.rotation);
             (shown.born, shown.body_yaw, shown.body_target) = (e.born as f64, e.body_yaw, e.body_yaw);
             (shown.walk, shown.walk_target, shown.swing, shown.swing_target) = (e.strode, e.strode, e.stride, e.stride);
-            self.entities.insert(e.id, shown);
+            self.here.entities.insert(e.id, shown);
         }
     }
 
@@ -440,7 +472,7 @@ impl Client {
         let keep = ((self.tick_rate * STEP).ceil() as usize * 2 + 4).max(8);
         // The mount this client steers goes where it moves it.
         let driving = self.me.vehicle.and_then(|(id, seat)| {
-            let mount = self.entities.get(&id)?;
+            let mount = self.here.entities.get(&id)?;
             content().game.entities[mount.kind as usize]
                 .seats
                 .get(seat as usize)?
@@ -449,7 +481,7 @@ impl Client {
         });
         use crate::net::move_flags;
         for crate::net::Move { id, pos, yaw, pitch, body_yaw, strode, stride, pose, flags, frame, rotation } in list.iter().copied() {
-            if let Some(e) = self.entities.get_mut(&id) {
+            if let Some(e) = self.here.entities.get_mut(&id) {
                 e.hidden_mode = flags & move_flags::HIDDEN_MODE != 0;
                 (e.body_target, e.walk_target, e.swing_target) = (body_yaw, strode, stride);
                 let crouching = pose == Pose::CROUCH;
@@ -493,11 +525,12 @@ impl Client {
         let drawn_at = self.anim_tick();
         for &crate::net::Move { id, pos, frame, .. } in &list {
             let body = self
+                .here
                 .entities
                 .get(&frame)
                 .filter(|_| frame != 0)
                 .map(|b| (crate::physics::Transform::rotated(b.target, b.target_rotation), b.place_at(drawn_at)));
-            let Some(e) = self.entities.get_mut(&id) else { continue };
+            let Some(e) = self.here.entities.get_mut(&id) else { continue };
             match body {
                 Some((target, shown)) => {
                     if e.rel_target.is_none() {
@@ -517,33 +550,33 @@ impl Client {
     fn take_terrain(&mut self) {
         let start = Instant::now();
         while start.elapsed() < self.budget {
-            let batch = match self.terrain_left.take() {
+            let batch = match self.here.terrain_left.take() {
                 Some(b) => b,
-                None => match self.terrain.rx.try_recv() {
+                None => match self.here.terrain.rx.try_recv() {
                     Ok(b) => b,
                     Err(_) => break,
                 },
             };
-            if batch.resets != self.terrain_resets {
+            if batch.resets != self.here.terrain_resets {
                 continue;
             }
             let (resets, whole) = (batch.resets, batch.whole);
             let mut landings = batch.landings;
-            self.world.begin_batch(whole);
+            self.here.world.begin_batch(whole);
             let mut items = batch.out.into_iter();
             while let Some(o) = items.next() {
-                self.world.apply_update(o);
+                self.here.world.apply_update(o);
                 if !whole && start.elapsed() >= self.budget {
                     let out: Vec<terrain::Out> = items.collect();
                     if !out.is_empty() {
-                        self.terrain_left = Some(terrain::Batch { resets, whole, out, landings: std::mem::take(&mut landings) });
+                        self.here.terrain_left = Some(terrain::Batch { resets, whole, out, landings: std::mem::take(&mut landings) });
                     }
                     break;
                 }
             }
-            self.world.end_batch();
+            self.here.world.end_batch();
             for frame in landings {
-                if let Some(landing) = self.landings.get_mut(&frame) {
+                if let Some(landing) = self.here.landings.get_mut(&frame) {
                     landing.ready = true;
                 }
             }
@@ -552,6 +585,7 @@ impl Client {
 
     pub(super) fn finish_landings(&mut self) {
         let shown: Vec<_> = self
+            .here
             .landings
             .iter()
             .filter_map(|(&frame, landing)| {
@@ -561,18 +595,19 @@ impl Client {
                             .is_some_and(|space| space.mesh_pending(pos))
                             || landing.destination == 0
                                 && self
+                                    .here
                                     .meshes
                                     .iter()
-                                    .any(|mesh| mesh.pos == pos && self.world.current(mesh))
+                                    .any(|mesh| mesh.pos == pos && self.here.world.current(mesh))
                     });
                 (!waiting || landing.started.elapsed() >= world::HOLD_MAX).then_some(frame)
             })
             .collect();
         for frame in shown {
-            let landing = self.landings.remove(&frame).unwrap();
+            let landing = self.here.landings.remove(&frame).unwrap();
             if landing.despawned {
-                self.entities.remove(&frame);
-            } else if let Some(entity) = self.entities.get_mut(&frame) {
+                self.here.entities.remove(&frame);
+            } else if let Some(entity) = self.here.entities.get_mut(&frame) {
                 entity.structure = None;
             }
         }

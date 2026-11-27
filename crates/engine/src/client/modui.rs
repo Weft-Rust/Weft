@@ -639,7 +639,7 @@ pub unsafe extern "C" fn client_using(c: *mut abi::ClientCtx) -> f32 {
 }
 
 pub unsafe extern "C" fn client_day_time(c: *mut abi::ClientCtx) -> u64 {
-    unsafe { view(c).map_or(0, |cl| cl.world.time) }
+    unsafe { view(c).map_or(0, |cl| cl.here.world.time) }
 }
 
 pub unsafe extern "C" fn client_weather(c: *mut abi::ClientCtx) -> u32 {
@@ -652,7 +652,11 @@ pub unsafe extern "C" fn client_component(c: *mut abi::ClientCtx, id: u64, comp:
         let found = match view(c) {
             Some(cl) if own => cl.components.get(&comp).map(|v| v.as_ptr()),
             // Other entities' components the server shares (`SYNC_WATCHERS`, `SYNC_MENU`).
-            Some(cl) => cl.entity_components.get(&(id, comp)).map(|v| v.as_ptr()),
+            Some(cl) => cl
+                .here
+                .entity_components
+                .get(&(id, comp))
+                .map(|v| v.as_ptr()),
             None => None,
         };
         if found.is_none() && view(c).is_some() {
@@ -733,7 +737,7 @@ pub unsafe extern "C" fn client_entity(c: *mut abi::ClientCtx, id: u64, out: *mu
             *out = state;
             return 1;
         }
-        match cl.entities.get(&id) {
+        match cl.here.entities.get(&id) {
             Some(e) => {
                 let state = abi::EntityState {
                     kind: e.kind,
@@ -743,7 +747,8 @@ pub unsafe extern "C" fn client_entity(c: *mut abi::ClientCtx, id: u64, out: *mu
                     moved: e.swing,
                     health: e.health,
                     max_health: {
-                        cl.entity_components
+                        cl.here
+                            .entity_components
                             .get(&(id, content.game.fields.health))
                             .and_then(|b| <crate::net::HealthField as crate::net::codec::Wire>::from_bytes(b))
                             .map(|h| h.maximum)
