@@ -28,6 +28,7 @@ impl Stages {
     pub const STRUCTURES: Self = Self(1 << 1);
     /// What the terrain and the actors cast on the sun's maps. It goes by what `TERRAIN` left.
     pub const SUN_CAST: Self = Self(1 << 2);
+    /// Wire on the blocks of the dimension the player is in, and on the structures drawn.
     pub const WIRES: Self = Self(1 << 3);
     /// The sky and the clouds.
     pub const SKY: Self = Self(1 << 4);
@@ -93,12 +94,11 @@ pub(super) enum Shown {
 }
 
 impl Shown {
-    /// What only the dimension the player is in has: the structures that move, wires, wakes
-    /// and particles are simulated there alone.
-    const HERE_ONLY: Stages = Stages::STRUCTURES
-        .with(Stages::WIRES)
-        .with(Stages::WAKE)
-        .with(Stages::PARTICLES);
+    /// What only the dimension the player is in has: wakes and particles are simulated there
+    /// alone. The structures that move are told of in a scene as they are there, and drawn
+    /// from the same meshes, the wire on them too; the wire on a scene's own blocks is not
+    /// drawn (`Wires::draw`).
+    const HERE_ONLY: Stages = Stages::WAKE.with(Stages::PARTICLES);
 
     /// Of `asked`, the stages a world of this dimension can be recorded with.
     pub fn stages(self, asked: Stages) -> Stages {
@@ -123,6 +123,16 @@ impl Shown {
                 .map(|scene| (&scene.world, &scene.entities)),
         }
     }
+}
+
+/// The structures among `entities` and where each is drawn at tick `at`: what a camera on their
+/// dimension draws of them (`Stages::STRUCTURES`).
+pub fn structures(entities: &FxHashMap<u64, ClientEntity>, at: f64) -> Vec<(u64, Transform)> {
+    entities
+        .iter()
+        .filter(|(_, e)| e.structure.is_some())
+        .map(|(&id, e)| (id, e.place_at(at)))
+        .collect()
 }
 
 /// What the player's own look at the world adds to it: the hand, what is aimed at, where a block

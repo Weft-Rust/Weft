@@ -129,8 +129,9 @@ impl WorldRenderer {
         }
         let keys: Vec<_> = self.meshes.keys().copied().collect();
         for key in keys {
+            // A structure's cubes are kept by its entity, whichever dimension is shown: they
+            // stay as they are, for the camera and for the views of either dimension.
             if key.0 != 0 {
-                self.remove(key);
                 continue;
             }
             if let Some(mesh) = self.take_mesh(key) {
@@ -227,7 +228,8 @@ impl WorldRenderer {
     }
 
     /// `draw` from the region lists: the cubes of `dimension` within `view_radius` of the
-    /// camera, all their layers, and the distant terrain in `state` around them. What is
+    /// camera, all their layers, the structures `frames` of that dimension among them, and the
+    /// distant terrain in `state` around them. What is
     /// translucent of them is left for `draw_translucent`, as the table's draw leaves it.
     pub(super) fn draw_regions(
         &self,
@@ -239,6 +241,9 @@ impl WorldRenderer {
         scene: BufferId,
         dimension: u32,
         view_radius: i32,
+        frames: &[(u64, crate::physics::Transform)],
+        lights: &FxHashMap<MeshKey, u32>,
+        dry: &[(crate::physics::Transform, &[(IVec3, IVec3)])],
     ) {
         let Cubes::Regions(kept) = &mut state.cubes else { return };
         state.bound = None;
@@ -265,7 +270,7 @@ impl WorldRenderer {
                     .iter()
                     .all(|p| p.dot(midpoint.extend(1.)) >= -side * 0.8661)
         };
-        let mut cube = |p: IVec3, mesh: &GpuMesh| {
+        let cube = |records: &mut Vec<DrawRecord>, p: IVec3, mesh: &GpuMesh| {
             let d = p - eye;
             if d.x.abs().max(d.z.abs()) > radius {
                 return;
@@ -287,17 +292,37 @@ impl WorldRenderer {
             for (&region, group) in &indexed.regions {
                 if region_visible(region) {
                     for (p, mesh) in group {
-                        cube(*p, mesh);
+                        cube(records, *p, mesh);
                     }
                 }
             }
         }
-        if foreign_dimension.is_none() {
-            for (&(frame, region), group) in &self.regions {
-                if frame == 0 && region_visible(region) {
+        let (offsets, rotations, cube_pick) =
+            Self::place_structures(gpu, &mut state.offsets, &mut state.rotations, slot, eye, frames, lights);
+        for (&(frame, region), group) in &self.regions {
+            if frame == 0 {
+                // The cubes of the dimension shown that have something translucent.
+                if foreign_dimension.is_none() && region_visible(region) {
                     for ((_, p), mesh) in group {
-                        cube(*p, mesh);
+                        cube(records, *p, mesh);
                     }
+                }
+                continue;
+            }
+            // A structure's cubes are in its own coordinates, and drawn moved by its pose. The
+            // structures of every dimension held are in the lists: `frames` are this one's.
+            let Some(k) = frames.iter().position(|f| f.0 == frame) else { continue };
+            let place = frames[k].1;
+            for &(key, ref mesh) in group {
+                let at = (key.1 * 16).as_dvec3();
+                let lo = (at - place.to_local(cam.pos)).as_vec3();
+                let middle = (place.to_world(at + DVec3::splat(8.0)) - cam.pos).as_vec3();
+                if planes
+                    .iter()
+                    .all(|plane| plane.dot(middle.extend(1.)) >= -13.86)
+                {
+                    let pick = cube_pick.get(&key).copied().unwrap_or(k as i32 + 1);
+                    mesh_draws(mesh, key, lo, middle, pick, eye, None, true, records);
                 }
             }
         }
@@ -352,11 +377,13 @@ impl WorldRenderer {
         let buf = crate::gpu_layout::frame_buffer;
         let origins = buf(gpu, &mut state.origins, slot, n, 16, usage::STORAGE, "origins");
         let indirect = buf(gpu, &mut state.indirect, slot, n, 20, usage::INDIRECT | usage::STORAGE, "indirect");
-        // No structure is drawn from here: the world's own place and turn alone (index 0).
-        let offsets = buf(gpu, &mut state.offsets, slot, 1, 16, usage::STORAGE, "frame offsets");
-        gpu.mapped(offsets)[..16].fill(0);
-        let rotations = buf(gpu, &mut state.rotations, slot, 1, 16, usage::STORAGE, "body rotations");
-        gpu.mapped(rotations)[..16].copy_from_slice(bytemuck::bytes_of(&glam::Quat::IDENTITY.to_array()));
+        // The volumes structures keep water out of, about this camera. With no structure in
+        // sight there is none, and nothing of the main camera's stands in for them.
+        let dry = if frames.is_empty() || dry.is_empty() {
+            empty
+        } else {
+            Self::upload_dry_volumes(gpu, &mut state.dry_volumes, slot, cam.pos, dry)
+        };
         let kinds = crate::content::content().tint_kinds.len();
         let empty_tile = (self.biome_table.len() / kinds) as u32 + self.tint_tiles * self.tint_tiles * 256;
         let globals = Globals {
@@ -385,7 +412,7 @@ impl WorldRenderer {
             offsets,
             scene,
             rotations,
-            dry: empty,
+            dry,
             solid: empty,
             no_air: empty,
             opaque_air: true,

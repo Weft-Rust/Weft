@@ -2452,44 +2452,33 @@ impl Client {
         if !self.here.meshes.is_empty() {
             gpu.prepare_uploads();
         }
-        let start = Instant::now();
-        while start.elapsed() < self.budget {
+        let mut budget = client_dim::UploadBudget::new(self.budget);
+        while budget.left() {
             let Some(r) = self.here.meshes.pop_front() else { break };
             if self.here.world.current(&r) {
                 self.render.upload(gpu, textures, (0, r.pos), &r.mesh);
                 self.here.world.mark_shown(r.pos);
             }
         }
-        self.spent += start.elapsed().as_secs_f64();
-        for (&id, entity) in &mut self.here.entities {
-            let Some(space) = entity.structure.as_mut() else { continue };
-            space.schedule_meshing(IVec3::ZERO, 64);
-            let (now, later) = space.take_meshes(IVec3::ZERO);
-            for result in now.into_iter().chain(later) {
-                self.render
-                    .upload(gpu, textures, (id, result.pos), &result.mesh);
-            }
-            for pos in space.removed.drain(..) {
-                self.render.remove((id, pos));
-            }
-            self.here.drawn_frames.insert(id);
+        // The structures of every dimension held, by the same code and out of the same time:
+        // those of the dimension shown first.
+        self.here
+            .upload_structures(&mut self.render, gpu, textures, &mut budget, true);
+        for scene in self.surfaces.scenes.values_mut() {
+            scene
+                .dim
+                .upload_structures(&mut self.render, gpu, textures, &mut budget, false);
         }
+        self.spent += budget.spent();
         self.here.finish_landings();
         for scene in self.surfaces.scenes.values_mut() {
             scene.dim.finish_landings();
         }
-        let entities = &self.here.entities;
-        let gone: Vec<u64> = self
-            .here
-            .drawn_frames
-            .iter()
-            .copied()
-            .filter(|id| !entities.get(id).is_some_and(|e| e.structure.is_some()))
-            .collect();
-        for id in gone {
-            self.render.remove_frame(id);
-            self.here.drawn_frames.remove(&id);
-        }
+        // What the renderer has of a structure goes once no dimension held has it: it left or
+        // landed, or the scene it was in closed.
+        let (here, scenes) = (&self.here, &self.surfaces.scenes);
+        self.render
+            .keep_frames(|id| here.has_structure(id) || scenes.values().any(|scene| scene.has_structure(id)));
         self.render.set_textures(gpu, textures);
     }
 
@@ -3045,14 +3034,21 @@ impl Client {
     /// Wire of the world and of bodies, before the frame's passes.
     pub fn update_wires(&mut self, gpu: &mut dyn weft_render::Backend, textures: &textures::GameTextures) {
         self.wires.update(gpu, 0, &mut self.here.world, textures);
-        for (&id, e) in &mut self.here.entities {
-            if let Some(s) = e.structure.as_deref_mut() {
-                self.wires.update(gpu, id, s, textures);
+        let scenes = self
+            .surfaces
+            .scenes
+            .values_mut()
+            .map(|scene| &mut scene.dim);
+        for dim in std::iter::once(&mut self.here).chain(scenes) {
+            for (&id, e) in &mut dim.entities {
+                if let Some(s) = e.structure.as_deref_mut() {
+                    self.wires.update(gpu, id, s, textures);
+                }
             }
         }
-        let entities = &self.here.entities;
+        let (here, scenes) = (&self.here, &self.surfaces.scenes);
         self.wires
-            .keep_frames(gpu, |id| entities.get(&id).is_some_and(|e| e.structure.is_some()));
+            .keep_frames(gpu, |id| here.has_structure(id) || scenes.values().any(|scene| scene.has_structure(id)));
     }
 
     /// Where `frame`'s space is drawn: a structure's pose, the world as it is at 0.
@@ -3247,6 +3243,11 @@ impl Client {
         me.sprinting = self.player.sprinting && self.player.on_ground;
         me.age = self.start.elapsed().as_secs_f32();
         self.player.swims_in = crate::content::swims_in(content(), self.me.kind, &self.me.worn);
+    }
+
+    /// Dimension `dim` as it is held while seen through a surface, if it is.
+    pub fn scene_of(&self, dim: u32) -> Option<&remote_scene::RemoteScene> {
+        self.surfaces.scenes.get(&dim)
     }
 
     /// Columns distant terrain takes from saved cubes.
@@ -3713,28 +3714,39 @@ impl Client {
         };
         let scene_buf = state.scene_buf(gpu, frame.slot);
         let body_tick = self.anim_tick();
-        // Opaque blocks, then entities and cutout particles, then what is seen through:
-        // translucent blocks, cracks and gizmo fills, blended particles, and the hand.
-        let frames: Vec<(u64, physics::Transform)> = self
-            .here
-            .entities
-            .iter()
-            .filter(|(_, e)| stages.has(Stages::STRUCTURES) && e.structure.is_some())
-            .map(|(&id, e)| (id, e.place_at(body_tick)))
-            .collect();
+        // The structures of the dimension shown, the one the player is in or one elsewhere: the
+        // server tells of both alike, and both move by the same ticks.
+        let Some((_, bodies)) = shown.world(&self.here.world, &self.here.entities, &self.surfaces.scenes) else { return false };
+        let frames = if stages.has(Stages::STRUCTURES) { record::structures(bodies, body_tick) } else { Vec::new() };
         // The world's light on each, as the server worked it out when it got there.
         let lights: rustc_hash::FxHashMap<(u64, IVec3), u32> = frames
             .iter()
-            .filter_map(|(id, _)| self.here.entities.get(id).map(|e| (*id, e)))
+            .filter_map(|(id, _)| bodies.get(id).map(|e| (*id, e)))
             .flat_map(|(id, e)| e.world_light.iter().map(move |(cp, l)| ((id, *cp), *l)))
             .collect();
         let dry: Vec<_> = frames
             .iter()
             .filter_map(|(id, place)| {
-                let e = self.here.entities.get(id)?;
+                let e = bodies.get(id)?;
                 (!e.dry_boxes.is_empty()).then_some((*place, e.dry_boxes.as_slice()))
             })
             .collect();
+        let lit: Vec<u32> = frames
+            .iter()
+            .map(|(id, _)| {
+                bodies
+                    .get(id)
+                    .map_or(crate::world::light::SKY_FULL as u32, |e| {
+                        e.world_light
+                            .values()
+                            .copied()
+                            .max()
+                            .unwrap_or(crate::world::light::SKY_FULL as u32)
+                    })
+            })
+            .collect();
+        // Opaque blocks, then entities and cutout particles, then what is seen through:
+        // translucent blocks, cracks and gizmo fills, blended particles, and the hand.
         if stages.has(Stages::TERRAIN) {
             let Some((world, _)) = shown.world(&self.here.world, &self.here.entities, &self.surfaces.scenes) else { return false };
             self.render.draw(
@@ -3762,23 +3774,9 @@ impl Client {
             }
             self.cast_sun(&state.terrain, gpu, early, frame, cam, scene, near_update, far_sun, &frames);
         }
-        let lit: Vec<u32> = frames
-            .iter()
-            .map(|(id, _)| {
-                self.here
-                    .entities
-                    .get(id)
-                    .map_or(crate::world::light::SKY_FULL as u32, |e| {
-                        e.world_light
-                            .values()
-                            .copied()
-                            .max()
-                            .unwrap_or(crate::world::light::SKY_FULL as u32)
-                    })
-            })
-            .collect();
         if stages.has(Stages::WIRES) {
-            self.wires.draw(list, &cam, scene_buf, &frames, &lit);
+            self.wires
+                .draw(list, &cam, scene_buf, shown == Shown::Here, &frames, &lit);
         }
         let mut late = std::mem::take(&mut self.late);
         late.clear();

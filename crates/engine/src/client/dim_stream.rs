@@ -288,6 +288,7 @@ impl ClientDim {
             shown.hidden_mode = e.hidden_mode;
             if e.has_space {
                 self.landings.remove(&e.id);
+                self.new_bodies.push(e.id);
                 shown.structure = Some(Box::new(ClientWorld::structure(self.world.dim)));
             }
             shown.target_rotation = entity_rotation(e.rotation);

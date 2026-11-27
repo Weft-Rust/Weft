@@ -73,9 +73,12 @@ impl Client {
         std::mem::swap(surfaces, &mut self.surfaces.views);
         // Wire keeps the power the server said it has in either world: it says so once. The
         // renderer has it for the world shown, and draws that world's wire from nothing, as it
-        // does the particles and the wakes.
+        // does the particles and the wakes. The wire on bodies stays: those of both dimensions
+        // are kept, and drawn on.
         let power = std::mem::replace(wire_power, self.wires.take_power());
-        self.clear_drawn();
+        self.particles.clear();
+        self.wires.clear_world();
+        self.wake_render.clear();
         self.wires.restore_power(power);
         *center = crate::world::cube_of(self.player.pos.floor().as_ivec3());
         // The clock of a scene runs from when the server last said the time, the one of the

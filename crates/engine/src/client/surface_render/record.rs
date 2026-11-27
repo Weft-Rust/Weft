@@ -9,7 +9,20 @@ use super::*;
 /// The shadows are those of the main camera's maps, where they reach: a view casts none.
 /// `Stages::AIR` is added for a view drawn into a target of its own, and
 /// `Stages::PRECIPITATION` where something falls around its camera.
+/// The structures that move are drawn in a view of any dimension, with the wire on them. The
+/// wire on a world's own blocks and the wakes on water are drawn in a view of the dimension
+/// the player is in; a scene elsewhere has neither (`Shown::stages`, `Wires::draw`).
+/// Left out, and what each waits for:
+/// - `PARTICLES`: the simulation leaves their places about the camera it ran for
+///   (`Particles::simulate`), and their draw has nothing to move them by for another.
+/// - `SUN_CAST`: the maps are fitted around one camera a frame.
+/// - `OVERLAY`, and the hand and gizmos among the marks: they are of the player's own eye.
+/// - `VIEWS`: the views seen inside a view are planned with it (`SurfacePlan`), not recorded
+///   from within it.
 pub(super) const VIEW: Stages = Stages::TERRAIN
+    .with(Stages::STRUCTURES)
+    .with(Stages::WIRES)
+    .with(Stages::WAKE)
     .with(Stages::SKY)
     .with(Stages::ACTORS)
     .with(Stages::BODY_SECTIONS)

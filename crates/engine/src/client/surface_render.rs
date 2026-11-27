@@ -206,6 +206,11 @@ impl Client {
         }
         for scene in self.surfaces.scenes.values_mut() {
             scene.world.remesh_all();
+            scene
+                .entities
+                .values_mut()
+                .filter_map(|e| e.structure.as_mut())
+                .for_each(|blocks| blocks.remesh_all());
         }
     }
 

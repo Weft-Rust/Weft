@@ -22,8 +22,9 @@ pub struct ClientDim {
     /// loaded before a view of it is drawn.
     pub(super) looks: u64,
     pub(crate) showing_blocks: FxHashMap<u64, ClientBlock>,
-    /// Structures whose cubes are uploaded for drawing.
-    pub(super) drawn_frames: FxHashSet<u64>,
+    /// Structures that came since the last upload: what the renderer has under their names is
+    /// of bodies gone, and goes before their cubes are uploaded.
+    pub(super) new_bodies: Vec<u64>,
     pub(super) landings: FxHashMap<u64, dim_stream::Landing>,
     /// Who else is mining what, and how far along.
     pub(super) others_mining: Vec<crate::net::Crack>,
@@ -49,7 +50,75 @@ pub(super) struct SceneCache<'a> {
     pub shown: u64,
 }
 
+/// The time a frame has for uploading meshes: one for the terrain of the dimension shown and
+/// the structures of every dimension held, begun before the first of them. The dimension shown
+/// is served first, its terrain and then its structures, which are uploaded whatever the time
+/// (a ship the player stands on is not left half built). The structures of the dimensions seen
+/// through surfaces have what is left, and past that one of them a frame, so that none waits
+/// for as long as the terrain of the dimension shown loads.
+pub(super) struct UploadBudget {
+    start: std::time::Instant,
+    time: std::time::Duration,
+    /// The structure a frame out of time still uploads has been uploaded.
+    late: bool,
+}
+
+impl UploadBudget {
+    pub(super) fn new(time: std::time::Duration) -> Self {
+        UploadBudget { start: std::time::Instant::now(), time, late: false }
+    }
+
+    pub(super) fn left(&self) -> bool {
+        self.start.elapsed() < self.time
+    }
+
+    /// Seconds since it began.
+    pub(super) fn spent(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+}
+
 impl ClientDim {
+    /// Meshes what changed of its structures and uploads their cubes, under the names of their
+    /// entities: for the dimension shown and for one seen through a surface alike. The
+    /// renderer keeps one mesh of a cube of a structure, whichever cameras draw it.
+    /// `shown`: it is the dimension shown, which does not wait for `budget`.
+    pub(super) fn upload_structures(
+        &mut self,
+        render: &mut world_render::WorldRenderer,
+        gpu: &mut dyn Backend,
+        textures: &GameTextures,
+        budget: &mut UploadBudget,
+        shown: bool,
+    ) {
+        for id in self.new_bodies.drain(..) {
+            render.remove_frame(id);
+        }
+        for (&id, entity) in &mut self.entities {
+            let Some(space) = entity.structure.as_mut() else { continue };
+            if shown || budget.left() || !budget.late {
+                space.schedule_meshing(IVec3::ZERO, 64);
+                let (now, later) = space.take_meshes(IVec3::ZERO);
+                let mut uploaded = false;
+                for result in now.into_iter().chain(later) {
+                    render.upload(gpu, textures, (id, result.pos), &result.mesh);
+                    uploaded = true;
+                }
+                budget.late |= uploaded && !shown && !budget.left();
+            }
+            for pos in space.removed.drain(..) {
+                render.remove((id, pos));
+            }
+        }
+    }
+
+    /// Whether `id` is a structure in it.
+    pub(super) fn has_structure(&self, id: u64) -> bool {
+        self.entities
+            .get(&id)
+            .is_some_and(|e| e.structure.is_some())
+    }
+
     /// Nothing of it here yet. The one shown starts as dimension 0: the server says which it is
     /// when the player joins.
     pub(super) fn new(dim: u32, terrain: terrain::TerrainHandle) -> Self {
@@ -59,7 +128,7 @@ impl ClientDim {
             entity_components: FxHashMap::default(),
             looks: 0,
             showing_blocks: FxHashMap::default(),
-            drawn_frames: FxHashSet::default(),
+            new_bodies: Vec::new(),
             landings: FxHashMap::default(),
             others_mining: Vec::new(),
             since_time: 0.0,
@@ -110,8 +179,9 @@ impl ClientDim {
             lightning: _,
             terrain: _,
             terrain_view: _,
-            // The next upload takes off the GPU what the entities gone had there.
-            drawn_frames: _,
+            // The next upload takes off the GPU what the entities gone had there
+            // (`WorldRenderer::keep_frames`), and a body that comes clears its name first.
+            new_bodies: _,
             // Only counts on.
             looks: _,
             // The server's next clock sets these.
@@ -133,15 +203,17 @@ impl ClientDim {
     pub(super) fn shown_in_place_of(&mut self, former: &mut ClientDim, cache: SceneCache<'_>, ticks: f64, rate: f64, back: bool) {
         let Self {
             world,
-            entities,
-            drawn_frames,
             since_time,
             visual_clock,
             terrain_view,
             meshes,
             lightning,
             // The server told of these while it was seen from outside as it does now, and goes
-            // on from what the client has: its entities stay as they are shown.
+            // on from what the client has: its entities stay as they are shown. The renderer
+            // keeps the cubes of a body by its entity, whichever dimension that is in: they are
+            // drawn on as they were, and those still to upload are uploaded as they would be.
+            entities: _,
+            new_bodies: _,
             entity_components: _,
             looks: _,
             showing_blocks: _,
@@ -156,15 +228,9 @@ impl ClientDim {
         world.retint_all();
         world.redraw_wires();
         // The renderer keeps the meshes of a dimension not shown, and those waiting to be
-        // uploaded with them. It keeps none of bodies, whose cubes are made again.
+        // uploaded with them.
         let SceneCache { render, former: left, shown } = cache;
         *meshes = render.switch_dimension(former.world.dim, world.dim, left, shown, std::mem::take(&mut former.meshes));
-        drawn_frames.clear();
-        for body in entities.values_mut() {
-            if let Some(blocks) = &mut body.structure {
-                blocks.remesh_all();
-            }
-        }
         if !back {
             lightning.clear();
         }

@@ -142,7 +142,19 @@ impl Client {
                 let edits = self.here.world.set_area_edits(all, specs);
                 fwd.push(terrain::In::Edits { edits, all });
             }
-            ToClient::Signals { dim, frame, changes } if dim == self.here.world.dim => self.wires.power_changed(frame, &changes),
+            // Of the world shown, and of a body in any dimension held: the wire on bodies is
+            // kept under their entities.
+            ToClient::Signals { dim, frame, changes }
+                if dim == self.here.world.dim
+                    || frame != 0
+                        && self
+                            .surfaces
+                            .scenes
+                            .get(&dim)
+                            .is_some_and(|scene| scene.has_structure(frame)) =>
+            {
+                self.wires.power_changed(frame, &changes)
+            }
             ToClient::BodyGlow { dim, cells } if dim == self.here.world.dim => self.here.world.body_glow_changed(cells),
             // Of a dimension seen through a surface, `route` took the rest.
             ToClient::Clock { dim, time, ticks, weather, rate } => {
@@ -362,7 +374,7 @@ impl Client {
     /// What the server tells of the entities of the dimension shown: the dimension takes it as
     /// one seen through a surface does (`ClientDim::tell`), and what only the dimension shown
     /// has is kept in step here: the timeline of the server's ticks, the environment its
-    /// entities bring, the meshes of a body that comes anew.
+    /// entities bring.
     fn tell_here(&mut self, msg: ToClient, at: &Timeline, fwd: &mut Vec<terrain::In>) -> Option<ToClient> {
         if dim_stream::told_of(&msg) != Some(self.here.world.dim) {
             return Some(msg);
@@ -378,9 +390,6 @@ impl Client {
                             .is_some()
                     }) {
                         self.environment.static_entities.insert(e.id);
-                    }
-                    if e.has_space {
-                        self.render.remove_frame(e.id);
                     }
                 }
             }

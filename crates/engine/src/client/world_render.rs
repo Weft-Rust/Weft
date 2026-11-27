@@ -549,6 +549,11 @@ pub struct WorldRenderer {
     /// meshes of the ones seen, nearest first, in parallel.
     meshes: FxHashMap<MeshKey, usize>,
     regions: FxHashMap<(u64, IVec3), Vec<(MeshKey, GpuMesh)>>,
+    /// The structures that have had cubes in `regions`, of whichever dimension the client holds:
+    /// a structure is known by its entity, and the server numbers entities across dimensions.
+    bodies: FxHashSet<u64>,
+    /// Cubes of structures uploaded since the start, empty ones too.
+    body_uploads: u64,
     /// Meshes the CPU has nothing to do for each frame, there being no translucent draws: they are
     /// in `table` and not in `regions`.
     table_only: TerrainMeshes,
@@ -697,6 +702,8 @@ impl WorldRenderer {
             quads: Pool { words: QUAD_WORDS, pages: Vec::new(), label: "quad page" },
             meshes: FxHashMap::default(),
             regions: FxHashMap::default(),
+            bodies: FxHashSet::default(),
+            body_uploads: 0,
             table_only: TerrainMeshes::default(),
             remote_meshes: FxHashMap::default(),
             table: CubeTable::new(gpu),
@@ -1108,6 +1115,7 @@ impl WorldRenderer {
 
     /// Every cube of structure `frame` goes (it left).
     pub fn remove_frame(&mut self, frame: u64) {
+        self.bodies.remove(&frame);
         let keys: Vec<MeshKey> = self
             .regions
             .iter()
@@ -1117,6 +1125,35 @@ impl WorldRenderer {
         for k in keys {
             self.remove(k);
         }
+    }
+
+    /// The cubes of structures that are not `there` any more go: one that left or landed, or
+    /// was in a dimension the client no longer holds.
+    pub fn keep_frames(&mut self, there: impl Fn(u64) -> bool) {
+        let gone: Vec<u64> = self
+            .bodies
+            .iter()
+            .copied()
+            .filter(|&frame| !there(frame))
+            .collect();
+        for frame in gone {
+            self.remove_frame(frame);
+        }
+    }
+
+    /// How many times a cube of a structure has been uploaded. A structure's cube is uploaded
+    /// when it comes and when it changes, in whichever dimension it is and whoever looks.
+    pub fn structure_uploads(&self) -> u64 {
+        self.body_uploads
+    }
+
+    /// How many cubes of structure `frame` there are to draw.
+    pub fn frame_cubes(&self, frame: u64) -> usize {
+        self.regions
+            .iter()
+            .filter(|(region, _)| region.0 == frame)
+            .map(|(_, cubes)| cubes.len())
+            .sum()
     }
 
     /// Translucent quads near the camera go far to near again when it has come into another block
@@ -1164,6 +1201,7 @@ impl WorldRenderer {
 
     pub fn upload(&mut self, gpu: &mut dyn Backend, textures: &GameTextures, key: MeshKey, mesh: &Mesh) {
         self.remove(key);
+        self.body_uploads += u64::from(key.0 != 0);
         if mesh.is_empty() {
             return;
         }
@@ -1195,6 +1233,8 @@ impl WorldRenderer {
                 self.table_only.insert(key.1, allocated);
                 return;
             }
+        } else {
+            self.bodies.insert(key.0);
         }
         let list = self.regions.entry(region_of(key)).or_default();
         self.meshes.insert(key, list.len());
@@ -1276,7 +1316,7 @@ impl WorldRenderer {
         state.sun_depth = sun_depth;
         match state.cubes {
             Cubes::Table { .. } => self.draw_table(state, gpu, list, early, frame, lens, scene, terrain, frames, lights, dry),
-            Cubes::Regions(_) => self.draw_regions(state, gpu, list, frame.slot, lens, scene, dimension, radius),
+            Cubes::Regions(_) => self.draw_regions(state, gpu, list, frame.slot, lens, scene, dimension, radius, frames, lights, dry),
         }
     }
 
@@ -1332,25 +1372,8 @@ impl WorldRenderer {
         let dry_buf = Self::upload_dry_volumes(gpu, &mut state.dry_volumes, frame.slot, cam.pos, dry);
 
         let planes = frustum_planes(view_proj);
-        // Camera-relative offset of each structure drawn (k + 1 its index; 0 the world).
-        let frame_offsets: Vec<Vec3> = frames
-            .iter()
-            .map(|f| (f.1.origin() - (cam_cube * 16).as_dvec3()).as_vec3())
-            .collect();
-        // What a structure's meshes pick: its place and the world's light on that cube of it,
-        // full sky until it is known.
-        let mut picks: Vec<(usize, u32)> = frame_offsets
-            .iter()
-            .enumerate()
-            .map(|(k, _)| (k, crate::world::light::SKY_FULL as u32))
-            .collect();
-        let mut cube_pick: FxHashMap<MeshKey, i32> = FxHashMap::default();
-        for (&key, &light) in lights {
-            if let Some(k) = frames.iter().position(|f| f.0 == key.0) {
-                picks.push((k, light));
-                cube_pick.insert(key, picks.len() as i32);
-            }
-        }
+        let (fbuf, rbuf, cube_pick) =
+            Self::place_structures(gpu, &mut state.offsets, &mut state.rotations, frame.slot, cam_cube, frames, lights);
         // Regions in view, nearest first: what is drawn first then hides what is behind it.
         let side = (16 << REGION) as f32;
         let mut seen: Vec<(f32, &Vec<(MeshKey, GpuMesh)>)> = self
@@ -1476,37 +1499,6 @@ impl WorldRenderer {
         runs.clear();
         // After the draws' origins, two more for each distant tile: the corners of its box.
         let obuf = crate::gpu_layout::frame_buffer(gpu, &mut state.origins, frame.slot, n + 2 * lods, 16, usage::STORAGE, "origins");
-        let fbuf = crate::gpu_layout::frame_buffer(
-            gpu,
-            &mut state.offsets,
-            frame.slot,
-            picks.len() as u32 + 1,
-            16,
-            usage::STORAGE,
-            "frame offsets",
-        );
-        let offs = gpu.mapped(fbuf);
-        offs[..16].fill(0);
-        for (k, &(i, light)) in picks.iter().enumerate() {
-            let o = frame_offsets[i];
-            offs[(k + 1) * 16..(k + 1) * 16 + 12].copy_from_slice(bytemuck::cast_slice(&o.to_array()));
-            offs[(k + 1) * 16 + 12..(k + 1) * 16 + 16].copy_from_slice(&light.to_le_bytes());
-        }
-        let rbuf = crate::gpu_layout::frame_buffer(
-            gpu,
-            &mut state.rotations,
-            frame.slot,
-            picks.len() as u32 + 1,
-            16,
-            usage::STORAGE,
-            "body rotations",
-        );
-        let rotations = gpu.mapped(rbuf);
-        rotations[..16].copy_from_slice(bytemuck::bytes_of(&glam::Quat::IDENTITY.to_array()));
-        for (k, &(i, _)) in picks.iter().enumerate() {
-            let rotation = frames[i].1.rotation().as_quat().to_array();
-            rotations[(k + 1) * 16..(k + 2) * 16].copy_from_slice(bytemuck::bytes_of(&rotation));
-        }
         let ibuf =
             crate::gpu_layout::frame_buffer(gpu, &mut state.indirect, frame.slot, n, 20, usage::INDIRECT | usage::STORAGE, "indirect");
         let origins = Mapped(gpu.mapped(obuf)[..n as usize * 16].as_mut_ptr());
@@ -1905,6 +1897,57 @@ impl WorldRenderer {
             list.bind(b::RAIN_DEPTH, bound.no_air);
             list.bind(b::RAIN_COVER, bound.no_air);
         }
+    }
+
+    /// Writes where the structures `frames` are from the cube of a camera and how each is
+    /// turned, into that camera's buffers of frame slot `slot`, and answers with the two
+    /// buffers and what the cubes of a structure pick in them where the world's light on one is
+    /// known (`lights`); the others pick their structure's place, its index and one. Index 0
+    /// is the world's own: no offset, no turn.
+    fn place_structures(
+        gpu: &mut dyn Backend,
+        offsets: &mut Vec<(BufferId, u32)>,
+        rotations: &mut Vec<(BufferId, u32)>,
+        slot: usize,
+        cam_cube: IVec3,
+        frames: &[(u64, crate::physics::Transform)],
+        lights: &FxHashMap<MeshKey, u32>,
+    ) -> (BufferId, BufferId, FxHashMap<MeshKey, i32>) {
+        // Camera-relative offset of each structure drawn (k + 1 its index; 0 the world).
+        let frame_offsets: Vec<Vec3> = frames
+            .iter()
+            .map(|f| (f.1.origin() - (cam_cube * 16).as_dvec3()).as_vec3())
+            .collect();
+        // What a structure's meshes pick: its place and the world's light on that cube of it,
+        // full sky until it is known.
+        let mut picks: Vec<(usize, u32)> = frame_offsets
+            .iter()
+            .enumerate()
+            .map(|(k, _)| (k, crate::world::light::SKY_FULL as u32))
+            .collect();
+        let mut cube_pick: FxHashMap<MeshKey, i32> = FxHashMap::default();
+        for (&key, &light) in lights {
+            if let Some(k) = frames.iter().position(|f| f.0 == key.0) {
+                picks.push((k, light));
+                cube_pick.insert(key, picks.len() as i32);
+            }
+        }
+        let fbuf = crate::gpu_layout::frame_buffer(gpu, offsets, slot, picks.len() as u32 + 1, 16, usage::STORAGE, "frame offsets");
+        let offs = gpu.mapped(fbuf);
+        offs[..16].fill(0);
+        for (k, &(i, light)) in picks.iter().enumerate() {
+            let o = frame_offsets[i];
+            offs[(k + 1) * 16..(k + 1) * 16 + 12].copy_from_slice(bytemuck::cast_slice(&o.to_array()));
+            offs[(k + 1) * 16 + 12..(k + 1) * 16 + 16].copy_from_slice(&light.to_le_bytes());
+        }
+        let rbuf = crate::gpu_layout::frame_buffer(gpu, rotations, slot, picks.len() as u32 + 1, 16, usage::STORAGE, "body rotations");
+        let turns = gpu.mapped(rbuf);
+        turns[..16].copy_from_slice(bytemuck::bytes_of(&glam::Quat::IDENTITY.to_array()));
+        for (k, &(i, _)) in picks.iter().enumerate() {
+            let rotation = frames[i].1.rotation().as_quat().to_array();
+            turns[(k + 1) * 16..(k + 2) * 16].copy_from_slice(bytemuck::bytes_of(&rotation));
+        }
+        (fbuf, rbuf, cube_pick)
     }
 
     fn upload_dry_volumes(
