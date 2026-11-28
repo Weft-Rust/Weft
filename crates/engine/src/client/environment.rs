@@ -1,6 +1,7 @@
 //! Sources contribute independently to one frame's perception; renderers and audio read only its result.
 
 use super::textures::GameTextures;
+use super::world::LiquidSampler;
 use super::{Client, sky};
 use crate::{
     components,
@@ -102,6 +103,69 @@ fn base_values(d: &crate::content::DimensionDef, time: f64, fog_day: f32, view_r
     (values, fog)
 }
 
+/// `layer` with what it takes from the block of `state` filled in: the fog of its color and the
+/// overlays of its faces.
+fn material(sky: &sky::Sky, mut layer: Layer, state: u32) -> Layer {
+    let c = content();
+    if layer.fog_from_block {
+        layer.values.fog_color = sky.block_color(state).to_array();
+        layer.fog_from_block = false;
+    }
+    for overlay in &mut layer.overlays {
+        if !(0..6).contains(&overlay.block_face) {
+            continue;
+        }
+        let block = &c.states[state as usize];
+        let look = super::looks::current();
+        let tex = look.drawn(state, block).textures[overlay.block_face as usize];
+        let tex = c.layers(tex).first().map_or(tex, |l| l.tex);
+        overlay.texture = look.texture_name(c, tex).unwrap_or_default().to_string();
+        overlay.block_face = -1;
+        if overlay.lit && block.tint != 0 {
+            let tint = sky::rgb(crate::content::item_tint(block.tint))
+                .powf(2.2)
+                .to_array();
+            for (color, tint) in overlay.color[..3].iter_mut().zip(tint) {
+                *color *= tint;
+            }
+        }
+    }
+    layer
+}
+
+/// What the liquid at `point` does to the air for `observer` there: the liquid and its layers,
+/// with the look of its block. It is asked for any camera, of the world `liquids` samples.
+/// Where a hull keeps the point dry a camera still sees the liquid outside, so it has the fog
+/// alone, and a body has nothing.
+fn liquid_layers(sky: &sky::Sky, liquids: &LiquidSampler<'_>, point: DVec3, observer: u32) -> Option<(u16, Vec<Layer>)> {
+    let (liquid, dry) = liquids.observation(point)?;
+    if dry && observer != abi::environment::observer::CAMERA {
+        return None;
+    }
+    let def = &content().liquids[liquid as usize];
+    let layers = def
+        .environment
+        .iter()
+        .filter(|l| l.observer == observer)
+        .map(|layer| {
+            let mut layer = material(sky, layer.clone(), def.first_state);
+            if dry {
+                layer.values = Values {
+                    fog_color: layer.values.fog_color,
+                    fog_start: layer.values.fog_start,
+                    fog_end: layer.values.fog_end,
+                    ..Values::unset()
+                };
+                layer.sky.clear();
+                layer.post.clear();
+                layer.replace_post = false;
+            }
+            layer
+        })
+        .collect();
+    Some((liquid, layers))
+}
+
 impl Environment {
     /// Incident daylight has no observer-specific effects. Dimension and weather layers apply.
     pub(super) fn light_climate(&mut self, world: &super::world::ClientWorld, weather: u32) -> super::surface_light::Climate {
@@ -129,17 +193,20 @@ impl Environment {
         super::surface_light::Climate::new(values.daylight, values.ambient, values.sunlight)
     }
 
-    /// A scene camera observes the target world's dimension, current weather and voxel.
-    /// Local effects worn by the player belong to the primary camera.
+    /// A scene camera observes the target world's dimension, current weather and voxel, and
+    /// the liquid it is in (`liquids`, of that world, with `colors` for its fog), by the layers
+    /// the primary camera has of one. Local effects worn by the player belong to the primary camera.
     pub(super) fn surface_values(
         &mut self,
-        world: &super::world::ClientWorld,
+        colors: &sky::Sky,
+        liquids: &LiquidSampler<'_>,
         time: f64,
         weather: u32,
         camera: &super::world_render::Camera,
         view_radius: i32,
     ) -> (Values, FxHashMap<String, f32>) {
         let c = content();
+        let world = liquids.world;
         let d = &c.dims[world.dim as usize];
         let look = c
             .game
@@ -169,9 +236,12 @@ impl Environment {
             .flatten()
             .map(|(kind, id)| self.layers(c, kind, id))
             .collect();
+        let liquid =
+            liquid_layers(colors, liquids, camera.pos, abi::environment::observer::CAMERA).map_or(Vec::new(), |(_, layers)| layers);
         let mut layers: Vec<_> = groups
             .iter()
             .flat_map(|layers| layers.iter())
+            .chain(&liquid)
             .filter(|l| l.when.is_empty())
             .collect();
         layers.sort_by_key(|l| l.priority);
@@ -194,38 +264,14 @@ impl Environment {
 }
 
 impl Client {
-    fn environment_material(&self, mut layer: Layer, point: DVec3, state: Option<u32>) -> Layer {
-        let c = content();
+    fn environment_material(&self, layer: Layer, point: DVec3, state: Option<u32>) -> Layer {
         let state = state.unwrap_or_else(|| {
             self.here
                 .world
                 .block_or_air(point.floor().as_ivec3())
                 .unwrap_or(0)
         });
-        if layer.fog_from_block {
-            layer.values.fog_color = self.sky.block_color(state).to_array();
-            layer.fog_from_block = false;
-        }
-        for overlay in &mut layer.overlays {
-            if !(0..6).contains(&overlay.block_face) {
-                continue;
-            }
-            let block = &c.states[state as usize];
-            let look = super::looks::current();
-            let tex = look.drawn(state, block).textures[overlay.block_face as usize];
-            let tex = c.layers(tex).first().map_or(tex, |l| l.tex);
-            overlay.texture = look.texture_name(c, tex).unwrap_or_default().to_string();
-            overlay.block_face = -1;
-            if overlay.lit && block.tint != 0 {
-                let tint = sky::rgb(crate::content::item_tint(block.tint))
-                    .powf(2.2)
-                    .to_array();
-                for (color, tint) in overlay.color[..3].iter_mut().zip(tint) {
-                    *color *= tint;
-                }
-            }
-        }
-        layer
+        material(&self.sky, layer, state)
     }
 
     fn environment_source(&self, env: &mut Environment, key: String, layer: Layer, owner: u64, center: DVec3) {
@@ -334,28 +380,8 @@ impl Client {
             for layer in block_layers.iter().filter(|l| l.observer == observer) {
                 self.environment_source(&mut env, format!("block/{observer}/{block}/{}", layer.name), layer.clone(), 0, point);
             }
-            if let Some((liquid, dry)) = self.liquid_sampler().observation(point) {
-                if dry && observer != abi::environment::observer::CAMERA {
-                    continue;
-                }
-                for layer in c.liquids[liquid as usize]
-                    .environment
-                    .iter()
-                    .filter(|l| l.observer == observer)
-                {
-                    let mut layer = self.environment_material(layer.clone(), point, Some(c.liquids[liquid as usize].first_state));
-                    if dry {
-                        // The camera can see the liquid outside a dry hull.
-                        layer.values = Values {
-                            fog_color: layer.values.fog_color,
-                            fog_start: layer.values.fog_start,
-                            fog_end: layer.values.fog_end,
-                            ..Values::unset()
-                        };
-                        layer.sky.clear();
-                        layer.post.clear();
-                        layer.replace_post = false;
-                    }
+            if let Some((liquid, layers)) = liquid_layers(&self.sky, &self.liquid_sampler(), point, observer) {
+                for layer in layers {
                     self.environment_source(&mut env, format!("liquid/{observer}/{liquid}/{}", layer.name), layer, 0, point);
                 }
             }

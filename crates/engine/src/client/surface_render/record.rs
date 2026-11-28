@@ -90,19 +90,23 @@ impl Client {
         height: u32,
         stages: Stages,
     ) -> Option<ViewScene> {
-        let (world, time, ticks, forced) = match shown {
-            Shown::Here => (&self.here.world, self.smooth_time(), self.ticks(), self.here.weather_override),
+        let (world, entities, time, ticks, forced) = match shown {
+            Shown::Here => (&self.here.world, &self.here.entities, self.smooth_time(), self.ticks(), self.here.weather_override),
             Shown::Scene(dim) => {
                 let remote = self.surfaces.scenes.get(&dim)?;
                 let fraction = remote.clock_received.elapsed().as_secs_f64().min(1.0) * remote.rate as f64;
-                (&remote.world, remote.world.time as f64 + fraction, remote.world.ticks, u16::try_from(remote.weather()).ok())
+                let weather = u16::try_from(remote.weather()).ok();
+                (&remote.world, &remote.entities, remote.world.time as f64 + fraction, remote.world.ticks, weather)
             }
         };
         let field = crate::weather::WeatherField::new(crate::content::content(), world.dim, self.seed, ticks as f64, forced);
         let weather = u32::from(field.at_pos(view.camera.pos));
+        // The liquid its camera is in is one of the world it shows, or of a structure there:
+        // those move by the same ticks in every dimension.
+        let liquids = crate::client::world::LiquidSampler { world, entities, tick: self.anim_tick() };
         let (values, sky) = self
             .environment
-            .surface_values(world, time, weather, &view.camera, self.view_radius);
+            .surface_values(&self.sky, &liquids, time, weather, &view.camera, self.view_radius);
         let mut scene = Self::scene_for(lens, height, world.dim, time, &values, &sky, self.brightness);
         scene.guest = self.surfaces.climates;
         if shown == Shown::Here {
