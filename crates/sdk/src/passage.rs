@@ -208,9 +208,13 @@ impl Passages {
     /// outlives the holder's unloading but the opening: set it again when the holder loads.
     pub fn set(&self, w: &World, holder: impl Into<Holder>, passage: &Passage) {
         let holder = holder.into();
-        // The scene asked for is where the way leads. On a structure that is said in its grid,
-        // and the scene is asked around the same numbers in the world: see `SceneInterest`.
-        let interest = SceneInterest { target: passage.target.position, dimension: passage.target.dimension, reach: passage.reach };
+        // The scene asked for is around where the way leads: on a structure, wherever that goes.
+        let interest = SceneInterest {
+            target: passage.target.position,
+            dimension: passage.target.dimension,
+            reach: passage.reach,
+            frame: passage.target.frame,
+        };
         put(w, holder, &SURFACE_VIEW, passage.opening);
         put(w, holder, &SURFACE_LINK, passage.link());
         put(w, holder, &SCENE_INTEREST, interest);

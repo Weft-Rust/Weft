@@ -43,7 +43,13 @@ impl Server {
                             let source = surface.or_else(|| r.entities.holder_pos(id))?;
                             let target = c.dim_by_key(view.dimension)?;
                             let reach = crate::settings::scene_reach(Some(view.reach)) + MARGIN;
-                            Some((source, target, cube_of(DVec3::from_array(view.target).floor().as_ivec3()), reach))
+                            // Around where the exit is in the world: on a structure, where the
+                            // structure has it now. The area is of whole cubes, so it follows the
+                            // structure a cube at a time, and with it what is sent.
+                            let exit = self
+                                .frame_pose(target, view.frame)?
+                                .to_world(DVec3::from_array(view.target));
+                            Some((source, target, cube_of(exit.floor().as_ivec3()), reach))
                         })
                     })
                     .collect()

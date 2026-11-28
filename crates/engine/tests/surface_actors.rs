@@ -50,7 +50,7 @@ fn display_at(at: DVec3, half: [f64; 2], seen: DVec3, reach: f64) -> Vec<(u32, V
     let c = content();
     let center = START + at;
     let surface = SurfaceView { center: center.to_array(), half_right: [half[0], 0., 0.], half_up: [0., half[1], 0.] };
-    let interest = SceneInterest { dimension: weft_abi::fnv(c.dims[origin()].name.as_bytes()), target: seen.to_array(), reach };
+    let interest = SceneInterest { dimension: weft_abi::fnv(c.dims[origin()].name.as_bytes()), target: seen.to_array(), reach, frame: 0 };
     vec![(c.ids.surface_view.unwrap(), bytes_of(&surface)), (c.ids.scene_interest.unwrap(), bytes_of(&interest))]
 }
 

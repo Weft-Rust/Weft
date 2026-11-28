@@ -284,6 +284,83 @@ fn a_scene_is_told_of_its_entities_as_the_dimension_shown_is() {
         "its block is in the scene"
     );
 
+    // The exit on the body: the area seen is around where the body has it, and goes with the
+    // body a cube at a time. Within a cube nothing is said or sent again.
+    let key = c.ids.scene_interest.unwrap();
+    let region = w.server.dims[primary as usize]
+        .entity_region(w.player)
+        .unwrap();
+    let holder = region
+        .entities
+        .comps
+        .keys()
+        .find(|k| k.1 == key)
+        .expect("the holder that looks out on the exit")
+        .0;
+    let fixed = region.entities.comps[&(holder, key)].clone();
+    let on_body = SceneInterest {
+        target: [0.5; 3],
+        frame: body,
+        dimension: weft_abi::fnv(c.dims[foreign as usize].name.as_bytes()),
+        ..SceneInterest::default()
+    };
+    region
+        .entities
+        .comps
+        .insert((holder, key), bytes_of(&on_body).into());
+    let shift = |w: &mut World, by: DVec3| {
+        w.server.dims[foreign as usize]
+            .entity_region(body)
+            .unwrap()
+            .entities
+            .get_mut(body)
+            .unwrap()
+            .pos += by;
+    };
+    let seen = |heard: &[ToClient]| {
+        heard
+            .iter()
+            .filter_map(|msg| match msg {
+                ToClient::SurfaceScene { dim, centers } if *dim == foreign => Some(centers.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let cubes = |heard: &[ToClient]| {
+        heard
+            .iter()
+            .filter(|msg| matches!(msg, ToClient::Cube { dim, frame: 0, .. } if *dim == foreign))
+            .count()
+    };
+    let heard = w.run(8);
+    assert!(seen(&heard).is_empty(), "the body is in the cube the scene was around: {:?}", seen(&heard));
+    shift(&mut w, DVec3::X * 2.);
+    let heard = w.run(8);
+    assert!(seen(&heard).is_empty() && cubes(&heard) == 0, "it moved within its cube, and the scene was told again");
+    shift(&mut w, DVec3::X * 16.);
+    let heard = w.run(8);
+    assert_eq!(seen(&heard), [vec![EXIT + IVec3::X]], "the scene goes with the body");
+    assert!(cubes(&heard) <= 49, "{} cubes sent for one step of the area", cubes(&heard));
+    // Without the body there is nothing to look out on.
+    let gone = SceneInterest { frame: body + 1_000_000, ..on_body };
+    w.server.dims[primary as usize]
+        .entity_region(holder)
+        .unwrap()
+        .entities
+        .comps
+        .insert((holder, key), bytes_of(&gone).into());
+    let heard = w.run(8);
+    assert_eq!(seen(&heard), [Vec::<IVec3>::new()], "an exit on a structure that is not there");
+    shift(&mut w, DVec3::X * -18.);
+    w.server.dims[primary as usize]
+        .entity_region(holder)
+        .unwrap()
+        .entities
+        .comps
+        .insert((holder, key), fixed);
+    let heard = w.run(8);
+    assert_eq!(seen(&heard), [vec![EXIT]]);
+
     // The player goes there. A surface at the exit looks back, and a mob stands where the
     // player was: both dimensions stay with the client, each with what it was told of it.
     let home = w.mob(primary, w.origin + DVec3::Z * 3.);

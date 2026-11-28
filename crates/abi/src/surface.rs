@@ -138,9 +138,11 @@ pub struct ClientCrossingArgs {
 }
 
 /// A bounded scene subscription requested near the owning entity, independent of rendering.
-/// `target` is a position of the target dimension's world, whatever grid the holder is in: a
-/// scene is an area of cubes of the world, and there is none of a structure's own grid. A link
-/// that leads onto a structure says so in its own target (`SurfaceLink::target`, a `Place`).
+/// `target`, `frame` and `dimension` are a place as a link's target is (`Place`): a position in
+/// the world's own grid of the dimension (`frame` 0), or in the grid of a moving structure
+/// there. A scene is an area of the world's cubes, around where that place is in the world: the
+/// area of an exit on a structure goes with the structure, and there is none while the
+/// structure is not there.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneInterest {
@@ -153,17 +155,19 @@ pub struct SceneInterest {
     /// server sends the scene from a little farther, for it to be there by then, and no world
     /// lets it open farther than its rule `core:scene_reach`. `REACH` unless set.
     pub reach: f64,
+    /// The grid `target` is in: 0 for the world's own, or the entity of a moving structure.
+    pub frame: u64,
 }
 
 impl Default for SceneInterest {
     /// No subscription: no dimension. `reach` is `REACH`, for `..Default::default()`.
     fn default() -> Self {
-        Self { target: [0.; 3], dimension: 0, reach: Self::REACH }
+        Self { target: [0.; 3], dimension: 0, reach: Self::REACH, frame: 0 }
     }
 }
 
 impl crate::Schema for SceneInterest {
-    const SCHEMA: &'static str = "{target:[f64;3],dimension:u64,reach:f64}";
+    const SCHEMA: &'static str = "{target:[f64;3],dimension:u64,reach:f64,frame:u64}";
 }
 
 impl SceneInterest {

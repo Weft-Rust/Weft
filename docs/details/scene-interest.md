@@ -11,10 +11,13 @@ For each the server sends every changed and saved cube of the area and the dimen
 terrain, and the client generates the rest of the area at full resolution: a holder near a
 player costs about as much as a small second view.
 
-`target` is a position in the world of the target dimension, also when the holder is a block
-of a moving structure: a scene is an area of the world's cubes. The distance to the holder's
-surface is measured to where the surface is in the world, which for a holder on a structure
-is where the structure has carried it.
+`target` is a position in the grid `frame` names in the target dimension: the world's own for
+0, or that of a moving structure (its entity), as the target of a [link](surface-link.md) is.
+A scene is an area of the world's cubes around where that place is in the world, so the area
+of an exit on a structure follows the structure, a cube at a time: what is sent again is the
+cubes that come into the area, not the scene. While the structure is not loaded there is no
+subscription. The distance to the holder's surface is measured to where the surface is in the
+world, which for a holder on a structure is where the structure has carried it.
 
 ## How far a scene opens
 

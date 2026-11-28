@@ -105,6 +105,7 @@ impl World {
             target: (exit * 16 + IVec3::splat(8)).as_dvec3().to_array(),
             dimension: weft_abi::fnv(c.dims[self.foreign].name.as_bytes()),
             reach,
+            frame: 0,
         };
         self.server.dims[self.primary]
             .entity_region(id)
