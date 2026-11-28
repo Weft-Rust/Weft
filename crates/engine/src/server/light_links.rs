@@ -73,7 +73,9 @@ impl Server {
         }) || self.body_seams.iter().any(|(grid, s)| guests(s, *grid));
         if !between {
             for r in self.dims.iter_mut().flat_map(|d| &mut d.regions) {
-                r.space.guest = None;
+                if r.space.guest.take().is_some_and(|had| !had.is_empty()) && !r.bodies.is_empty() {
+                    r.bodies_see_sky();
+                }
                 for b in r.bodies.values_mut() {
                     b.guest = None;
                 }
@@ -123,7 +125,13 @@ impl Server {
             for r in &mut d.regions {
                 r.space.guest_day = day.clone();
                 if let Some(fields) = &fields {
-                    r.space.guest = Some(fields.get(&Grid::world(d.id)).cloned().unwrap_or_default());
+                    let now = fields.get(&Grid::world(d.id)).cloned().unwrap_or_default();
+                    let had = r.space.guest.replace(now.clone());
+                    // What it gives the cells structures stand in may have changed, with the
+                    // cells it reaches or with the hour of its sky.
+                    if !r.bodies.is_empty() && (!now.is_empty() || had.is_some_and(|had| !had.is_empty())) {
+                        r.bodies_see_sky();
+                    }
                 }
                 for (&frame, b) in &mut r.bodies {
                     if b.seams.is_none() {

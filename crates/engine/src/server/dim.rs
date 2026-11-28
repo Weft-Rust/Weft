@@ -977,24 +977,7 @@ impl Dim {
     }
 
     pub fn light(&self, space_id: u64, p: IVec3) -> u32 {
-        let space = self.space(space_id);
-        let light = space
-            .cubes
-            .get(&cube_of(p))
-            .map_or(0, |cube| cube.light(local_index(p)));
-        // Another dimension's sky is not this one's: what asks sees it as light of its own
-        // strength now, whatever the hour here.
-        match space.guest.as_ref().and_then(|g| g.get(&p)) {
-            Some(&(level, from)) => {
-                let day = space.guest_day.get(from as usize).copied().unwrap_or(0.);
-                let lit = (f32::from(level) * day) as u32;
-                (0..3).fold(light, |l, ch| {
-                    let shift = 8 + ch * 8;
-                    if (l >> shift) & 0xFF < lit { l & !(0xFF << shift) | lit << shift } else { l }
-                })
-            }
-            None => light,
-        }
+        self.space(space_id).light_seen(p).unwrap_or(0)
     }
 
     /// 0..1 strength of the sun.

@@ -328,6 +328,21 @@ impl Space {
             .or(self.finite.then_some(AIR))
     }
 
+    /// The light of the cell at `p` as what asks about it sees it, `None` where no cube is: a
+    /// mod, a mob, a structure that stands there.
+    pub(super) fn light_seen(&self, p: IVec3) -> Option<u32> {
+        let light = self.cubes.get(&cube_of(p))?.light(local_index(p));
+        // A sky come through an opening as a guest is not this space's own: what asks sees it
+        // as light of its own strength now, whatever the hour here.
+        let Some(&(level, from)) = self.guest.as_ref().and_then(|g| g.get(&p)) else { return Some(light) };
+        let day = self.guest_day.get(from as usize).copied().unwrap_or(0.);
+        let lit = (f32::from(level) * day) as u32;
+        Some((0..3).fold(light, |l, ch| {
+            let shift = 8 + ch * 8;
+            if (l >> shift) & 0xFF < lit { l & !(0xFF << shift) | lit << shift } else { l }
+        }))
+    }
+
     /// What else is in the cell at `p`.
     pub fn extras(&self, p: IVec3) -> &[u32] {
         &self.layout(p).extras

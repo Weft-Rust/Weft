@@ -22,6 +22,10 @@ dimension's daylight now, so nothing is rebuilt as either day goes on. To the se
 as block light of the strength that sky has at the moment. Within one dimension sky crosses as
 any light does, except that full sky no longer keeps its strength going down past an opening.
 
+A moving structure that stands in such cells takes that light with the rest of the world's
+light on it, as the server counts it: a value for each cube of its hull, told again as the
+other dimension's day goes on, about once a second.
+
 ## An opening on a moving structure
 
 A structure's blocks are in a grid of their own, lit by itself. An opening that a block of a
