@@ -18,8 +18,13 @@ use crate::net::ToClient;
 pub struct RemoteScene {
     /// Read and written through the scene itself (`Deref`): `scene.world`, `scene.entities`.
     pub dim: ClientDim,
-    /// The views its surfaces show. Of the dimension shown, `Surfaces::views`.
+    /// The views its surfaces show, as their holders say them. Of the dimension shown,
+    /// `Surfaces::views`.
     pub(super) surfaces: FxHashMap<u64, weft_abi::SurfaceView>,
+    /// The same in the scene's world this frame, and of those held on a structure its frame and
+    /// where it is (`Client::place_surfaces`), as `Surfaces::placed` and `framed`.
+    pub(super) placed: FxHashMap<u64, weft_abi::SurfaceView>,
+    pub(super) framed: FxHashMap<u64, (u64, crate::physics::Transform)>,
     /// The power of its wire as the server said it, for when this scene becomes the world shown.
     /// Of the dimension shown, the wire renderer has it.
     pub(super) wire_power: FxHashMap<crate::wire::Site, [u8; 6]>,
@@ -53,6 +58,8 @@ impl RemoteScene {
             dim: ClientDim::open(dim, seed, generator),
             center: IVec3::ZERO,
             surfaces: Default::default(),
+            placed: Default::default(),
+            framed: Default::default(),
             wire_power: Default::default(),
             rate: 1,
             clock_received: Instant::now(),

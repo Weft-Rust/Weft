@@ -207,7 +207,7 @@ impl Client {
         collect(self.here.world.dim, &mut self.surfaces.placed.keys().copied(), &self.here.entities);
         for (&dim, scene) in &self.surfaces.scenes {
             if dim != self.here.world.dim {
-                collect(dim, &mut scene.surfaces.keys().copied(), &scene.entities);
+                collect(dim, &mut scene.placed.keys().copied(), &scene.entities);
             }
         }
         for cuts in result.crossings.values_mut() {

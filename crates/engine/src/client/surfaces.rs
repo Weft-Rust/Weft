@@ -36,31 +36,46 @@ pub(crate) struct Surfaces {
     pub(super) rested: Option<(u64, DVec3)>,
 }
 
-impl Client {
-    /// Puts the surfaces of the dimension shown where their holders are drawn this frame: once
-    /// before anything looks at them in the world (the aim, the cameras, the cut models), all
-    /// with the pose the structures themselves are drawn at (`frame_place`).
-    pub(super) fn place_surfaces(&mut self) {
-        let mut placed = std::mem::take(&mut self.surfaces.placed);
-        let mut framed = std::mem::take(&mut self.surfaces.framed);
-        placed.clear();
-        framed.clear();
-        for (&id, &view) in &self.surfaces.views {
-            let frame = self
-                .here
-                .showing_blocks
-                .get(&id)
-                .map_or(0, |block| block.view.frame);
-            if frame == 0 {
-                placed.insert(id, view);
-            } else if self.here.entities.contains_key(&frame) {
-                let place = self.frame_place(frame);
-                placed.insert(id, crate::opening::placed(view, place));
-                framed.insert(id, (frame, place));
-            }
+/// The surfaces of one dimension as their holders say them (`views`), put where the holders are
+/// drawn at `tick`: `placed` in the world, and of those on a structure its frame and pose.
+fn place(
+    dim: &ClientDim,
+    views: &FxHashMap<u64, weft_abi::SurfaceView>,
+    tick: f64,
+    placed: &mut FxHashMap<u64, weft_abi::SurfaceView>,
+    framed: &mut FxHashMap<u64, (u64, physics::Transform)>,
+) {
+    placed.clear();
+    framed.clear();
+    for (&id, &view) in views {
+        let frame = dim
+            .showing_blocks
+            .get(&id)
+            .map_or(0, |block| block.view.frame);
+        if frame == 0 {
+            placed.insert(id, view);
+        } else if let Some(structure) = dim.entities.get(&frame) {
+            let place = structure.place_at(tick);
+            placed.insert(id, crate::opening::placed(view, place));
+            framed.insert(id, (frame, place));
         }
-        self.surfaces.placed = placed;
-        self.surfaces.framed = framed;
+    }
+}
+
+impl Client {
+    /// Puts the surfaces of the dimension shown, and of every scene, where their holders are
+    /// drawn this frame: once before anything looks at them in the world (the aim, the cameras,
+    /// the cut models), all with the pose the structures themselves are drawn at (`frame_place`).
+    /// A scene is told its blocks with their frames and its structures as the dimension shown
+    /// is, so a holder on a structure there is placed the same way.
+    pub(super) fn place_surfaces(&mut self) {
+        let tick = self.anim_tick();
+        let Surfaces { views, placed, framed, scenes, .. } = &mut self.surfaces;
+        place(&self.here, views, tick, placed, framed);
+        for scene in scenes.values_mut() {
+            let remote_scene::RemoteScene { dim, surfaces, placed, framed, .. } = scene;
+            place(dim, surfaces, tick, placed, framed);
+        }
     }
 
     /// The surfaces of the dimension shown whose link asks to be told of crossings, for the
@@ -132,13 +147,20 @@ impl Client {
         }
     }
 
-    /// Where the grid of `frame` in dimension `dim` is drawn this frame, when the client has it:
-    /// a scene elsewhere is sent no structures.
+    /// Where the surface `holder` of the dimension shown holds is in the world this frame: for a
+    /// holder on a structure, on the structure as it is drawn (`frame_place`).
+    pub fn surface_placed(&self, holder: u64) -> Option<weft_abi::SurfaceView> {
+        self.surfaces.placed.get(&holder).copied()
+    }
+
+    /// Where the grid of `frame` in dimension `dim` is drawn this frame, when the client has its
+    /// structure: in the dimension shown or in a scene.
     pub(super) fn frame_drawn(&self, dim: u32, frame: u64) -> Option<physics::Transform> {
         if frame == 0 {
             return Some(physics::Transform::default());
         }
-        (dim == self.here.world.dim && self.here.entities.contains_key(&frame)).then(|| self.frame_place(frame))
+        let entities = if dim == self.here.world.dim { &self.here.entities } else { &self.surfaces.scenes.get(&dim)?.entities };
+        Some(entities.get(&frame)?.place_at(self.anim_tick()))
     }
 
     /// The surface `holder` of dimension `dim` holds as an opening for a reader of `through`, in
@@ -156,7 +178,12 @@ impl Client {
             (*self.surfaces.views.get(&holder)?, here, &self.here.entity_components)
         } else {
             let scene = self.surfaces.scenes.get(&dim)?;
-            (*scene.surfaces.get(&holder)?, Default::default(), &scene.entity_components)
+            scene.placed.get(&holder)?;
+            let here = scene
+                .framed
+                .get(&holder)
+                .map_or_else(Default::default, |f| f.1);
+            (*scene.surfaces.get(&holder)?, here, &scene.entity_components)
         };
         crate::opening::Opening::new(c, view, components.get(&(holder, key))?, through, here, |dim, frame| self.frame_drawn(dim, frame))
     }

@@ -68,9 +68,12 @@ impl Client {
             .unwrap_or_else(|| remote_scene::RemoteScene::new(dim, self.seed, &self.here.terrain));
         std::mem::swap(&mut self.here, &mut scene.dim);
         // The scene is the former dimension's from here on.
-        let remote_scene::RemoteScene { dim: former, surfaces, wire_power, center, rate, clock_received, generation } = &mut scene;
-        // The views of surfaces are kept beside the dimension shown.
+        let remote_scene::RemoteScene { dim: former, surfaces, placed, framed, wire_power, center, rate, clock_received, generation } =
+            &mut scene;
+        // The views of surfaces are kept beside the dimension shown, with where they are placed.
         std::mem::swap(surfaces, &mut self.surfaces.views);
+        std::mem::swap(placed, &mut self.surfaces.placed);
+        std::mem::swap(framed, &mut self.surfaces.framed);
         // Wire keeps the power the server said it has in either world: it says so once. The
         // renderer has it for the world shown, and draws that world's wire from nothing, as it
         // does the particles and the wakes. The wire on bodies stays: those of both dimensions

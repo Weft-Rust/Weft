@@ -127,12 +127,11 @@ impl Client {
         let cameras = if own.is_some() { own.as_slice() } else { content.surface_cameras.as_slice() };
         // A mod is asked in the grid of the holder, as it wrote the rectangle and its link, and
         // answers in the grid of where it shows: the engine alone knows where the grids stand.
-        let framed = self
-            .surfaces
-            .framed
-            .get(&holder)
-            .filter(|_| client.scene_dimension.is_none());
-        let (surface, viewer) = match (framed, self.surfaces.views.get(&holder)) {
+        let (framed, views) = match client.remote_scene(self) {
+            Some(scene) => (&scene.framed, &scene.surfaces),
+            None => (&self.surfaces.framed, &self.surfaces.views),
+        };
+        let (surface, viewer) = match (framed.get(&holder), views.get(&holder)) {
             (Some(&(_, place)), Some(&held)) => (held, crate::opening::pose_in(viewer, place)),
             _ => (surface, viewer),
         };
@@ -200,7 +199,7 @@ impl Client {
             .scenes
             .get(&dim)
             .filter(|_| dim != self.here.world.dim);
-        let surfaces = remote.map_or(&self.surfaces.placed, |s| &s.surfaces);
+        let surfaces = remote.map_or(&self.surfaces.placed, |s| &s.placed);
         if surfaces.is_empty() {
             return Vec::new();
         }

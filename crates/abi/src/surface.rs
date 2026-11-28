@@ -138,6 +138,9 @@ pub struct ClientCrossingArgs {
 }
 
 /// A bounded scene subscription requested near the owning entity, independent of rendering.
+/// `target` is a position of the target dimension's world, whatever grid the holder is in: a
+/// scene is an area of cubes of the world, and there is none of a structure's own grid. A link
+/// that leads onto a structure says so in its own target (`SurfaceLink::target`, a `Place`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneInterest {

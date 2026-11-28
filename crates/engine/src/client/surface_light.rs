@@ -159,13 +159,14 @@ impl Client {
         use crate::world::seam::{Link, Seams};
         let c = content();
         let mut links = Vec::new();
-        let sources = std::iter::once((self.here.world.dim, &self.surfaces.views, &self.here.entity_components)).chain(
-            self.surfaces
-                .scenes
-                .iter()
-                .map(|(&id, s)| (id, &s.surfaces, &s.entity_components)),
-        );
-        for (dim, surfaces, components) in sources {
+        let sources = std::iter::once((self.here.world.dim, &self.surfaces.views, &self.here.entity_components, &self.here.showing_blocks))
+            .chain(
+                self.surfaces
+                    .scenes
+                    .iter()
+                    .map(|(&id, s)| (id, &s.surfaces, &s.entity_components, &s.showing_blocks)),
+            );
+        for (dim, surfaces, components, blocks) in sources {
             for (&id, &view) in surfaces {
                 let Some(link) = components
                     .get(&(id, key))
@@ -176,12 +177,7 @@ impl Client {
                 let Some(to) = c.dim_by_key(link.target.dimension) else { continue };
                 // By cells, so by the grids as the holder says them. A structure's space is lit by
                 // itself, as on the server: only the world's own grid has seams.
-                let frame = self
-                    .here
-                    .showing_blocks
-                    .get(&id)
-                    .filter(|_| dim == self.here.world.dim)
-                    .map_or(0, |block| block.view.frame);
+                let frame = blocks.get(&id).map_or(0, |block| block.view.frame);
                 let (grid, to) = (seam::Grid { dim, frame }, seam::Grid { dim: to, frame: link.target.frame });
                 if grid.frame != 0 || to.frame != 0 {
                     continue;

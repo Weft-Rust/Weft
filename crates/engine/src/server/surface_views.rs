@@ -35,12 +35,11 @@ impl Server {
                         r.entities.scene_observers.iter().filter_map(|&id| {
                             let view = abi::SceneInterest::from_bytes(r.entities.comps.get(&(id, comp))?)?;
                             // Measured as the client measures what it shows: to the middle of
-                            // the surface, of a holder that has one.
-                            let surface = c
-                                .ids
-                                .surface_view
-                                .and_then(|key| abi::SurfaceView::from_bytes(r.entities.comps.get(&(id, key))?))
-                                .map(|surface| DVec3::from_array(surface.center));
+                            // the surface, of a holder that has one, where that is in the world
+                            // (a holder on a structure says it in the structure's grid).
+                            let surface = r
+                                .surface(c, id)
+                                .map(|(surface, here)| here.to_world(DVec3::from_array(surface.center)));
                             let source = surface.or_else(|| r.entities.holder_pos(id))?;
                             let target = c.dim_by_key(view.dimension)?;
                             let reach = crate::settings::scene_reach(Some(view.reach)) + MARGIN;
