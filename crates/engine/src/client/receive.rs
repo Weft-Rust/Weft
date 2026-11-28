@@ -25,9 +25,6 @@ impl Client {
         if self.conn.is_closed() && self.disconnected.is_none() {
             self.disconnected = Some("connection lost".into());
         }
-        for pos in std::mem::take(&mut self.here.world.removed) {
-            self.render.remove((0, pos));
-        }
     }
 
     pub(super) fn flush_terrain(&self, fwd: &mut Vec<terrain::In>) {

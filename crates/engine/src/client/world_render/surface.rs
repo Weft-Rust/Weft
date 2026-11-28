@@ -53,12 +53,14 @@ impl RegionDraws {
     }
 }
 
-/// Resident geometry indexed by region for secondary frustum culling.
+/// Meshes of the cubes of a dimension's terrain, by region: what looks through them culls a
+/// region as a whole first.
 #[derive(Default)]
 pub(super) struct TerrainMeshes {
     /// A list each: a view walks all of a region it sees, and a list is walked several times
-    /// as fast as a table.
-    pub(super) regions: FxHashMap<IVec3, Vec<(IVec3, GpuMesh)>>,
+    /// as fast as a table. Each cube under the world's name (0), as the cubes of structures are
+    /// listed under theirs: the main camera goes through the lists of both alike.
+    pub(super) regions: FxHashMap<IVec3, Vec<(MeshKey, GpuMesh)>>,
 }
 
 impl TerrainMeshes {
@@ -66,14 +68,14 @@ impl TerrainMeshes {
         self.regions
             .entry(pos >> REGION)
             .or_default()
-            .push((pos, mesh));
+            .push(((0, pos), mesh));
     }
 
     pub(super) fn get(&self, pos: IVec3) -> Option<&GpuMesh> {
         self.regions
             .get(&(pos >> REGION))?
             .iter()
-            .find(|(p, _)| *p == pos)
+            .find(|(key, _)| key.1 == pos)
             .map(|(_, mesh)| mesh)
     }
 
@@ -82,7 +84,7 @@ impl TerrainMeshes {
         let group = self.regions.get_mut(&region)?;
         let mesh = group
             .iter()
-            .position(|(p, _)| *p == pos)
+            .position(|(key, _)| key.1 == pos)
             .map(|i| group.swap_remove(i).1);
         if group.is_empty() {
             self.regions.remove(&region);
@@ -90,145 +92,43 @@ impl TerrainMeshes {
         mesh
     }
 
-    fn drain(&mut self) -> impl Iterator<Item = (IVec3, GpuMesh)> + '_ {
-        self.regions.drain().flat_map(|(_, group)| group)
+    pub(super) fn len(&self) -> usize {
+        self.regions.values().map(Vec::len).sum()
     }
 }
 
+/// The meshes of a dimension's terrain: of the one shown and of one seen through a surface,
+/// kept alike (`WorldRenderer::terrain`). A view draws from both lists (`draw_regions`). Of
+/// the dimension shown every cube is in the cube table besides, by `GpuMesh::slots`, which
+/// the main camera draws what is opaque from (`draw_table`).
 #[derive(Default)]
-pub(super) struct RemoteTerrain {
-    generation: u64,
-    meshes: TerrainMeshes,
-    sorted: FxHashMap<IVec3, SortedQuads>,
-    pending: std::collections::VecDeque<crate::client::world::MeshResult>,
+pub(super) struct DimMeshes {
+    /// Those with nothing translucent. For the main camera the CPU has nothing to do for them
+    /// each frame.
+    pub(super) solid: TerrainMeshes,
+    /// Those with something translucent, which the main camera draws from the farthest.
+    pub(super) translucent: TerrainMeshes,
+    /// Translucent quads by cube, to keep them in order.
+    pub(super) sorted: FxHashMap<IVec3, SortedQuads>,
+}
+
+impl DimMeshes {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &(MeshKey, GpuMesh)> {
+        [&self.solid, &self.translucent]
+            .into_iter()
+            .flat_map(|meshes| meshes.regions.values().flatten())
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut (MeshKey, GpuMesh)> {
+        [&mut self.solid, &mut self.translucent]
+            .into_iter()
+            .flat_map(|meshes| meshes.regions.values_mut().flatten())
+    }
 }
 
 impl WorldRenderer {
-    /// Swap the resident allocations with the incoming scene before the next primary draw.
-    pub(in crate::client) fn switch_dimension(
-        &mut self,
-        from: u32,
-        to: u32,
-        from_generation: u64,
-        to_generation: u64,
-        pending: std::collections::VecDeque<super::super::world::MeshResult>,
-    ) -> std::collections::VecDeque<super::super::world::MeshResult> {
-        if from == to {
-            return pending;
-        }
-        // Another world's cubes stand where the sun's maps were drawn.
-        self.sun_dirty.fill(true);
-        self.sun_animated.clear();
-        let mut outgoing = RemoteTerrain { generation: from_generation, pending, ..Default::default() };
-        std::mem::swap(&mut outgoing.meshes, &mut self.table_only);
-        for group in outgoing.meshes.regions.values_mut() {
-            for (_, mesh) in group.iter_mut() {
-                self.table.remove(mesh.slots);
-                mesh.slots = [u32::MAX; 6];
-            }
-        }
-        let keys: Vec<_> = self.meshes.keys().copied().collect();
-        for key in keys {
-            // A structure's cubes are kept by its entity, whichever dimension is shown: they
-            // stay as they are, for the camera and for the views of either dimension.
-            if key.0 != 0 {
-                continue;
-            }
-            if let Some(mesh) = self.take_mesh(key) {
-                outgoing.meshes.insert(key.1, mesh);
-                if let Some(sorted) = self.sorted.remove(&key) {
-                    outgoing.sorted.insert(key.1, sorted);
-                }
-            }
-        }
-        if let Some(mut stale) = self.remote_meshes.insert(from, outgoing) {
-            for (_, mesh) in stale.meshes.drain() {
-                self.free_mesh(mesh);
-            }
-        }
-        self.solid.held.fill(None);
-        self.solid.tags.fill([0; 4]);
-        self.solid.tags_dirty = self.solid.on;
-        self.tint_atlas_stale = true;
-        // CPU and GPU LOD state travel together in the client's view handoff.
-        let Some(mut incoming) = self.remote_meshes.remove(&to) else { return Default::default() };
-        if incoming.generation != to_generation {
-            for (_, mesh) in incoming.meshes.drain() {
-                self.free_mesh(mesh);
-            }
-            return Default::default();
-        }
-        for (pos, mesh) in incoming.meshes.drain() {
-            self.insert_mesh((0, pos), mesh, incoming.sorted.remove(&pos));
-        }
-        incoming.pending
-    }
-
-    pub(in crate::client) fn upload_remote_terrain(
-        &mut self,
-        gpu: &mut dyn Backend,
-        textures: &GameTextures,
-        scenes: &mut FxHashMap<u32, crate::client::remote_scene::RemoteScene>,
-        paused_source: Option<u32>,
-    ) {
-        let mut previous = std::mem::take(&mut self.remote_meshes);
-        for (&dim, scene) in scenes {
-            if paused_source == Some(dim) {
-                // A speculative handoff owns this exact snapshot until the server replies.
-                if let Some(cache) = previous.remove(&dim) {
-                    self.remote_meshes.insert(dim, cache);
-                }
-                continue;
-            }
-            let mut cache = previous.remove(&dim).unwrap_or_default();
-            if cache.generation != scene.generation {
-                for (_, mesh) in cache.meshes.drain() {
-                    self.free_mesh(mesh);
-                }
-                cache.pending.clear();
-                cache.sorted.clear();
-                cache.generation = scene.generation;
-            }
-            for p in scene.world.removed.drain(..) {
-                cache.sorted.remove(&p);
-                if let Some(mesh) = cache.meshes.remove(p) {
-                    self.free_mesh(mesh);
-                }
-            }
-            let center = scene.center;
-            scene.world.schedule_meshing(center, 48);
-            let (near, rest) = scene.world.take_meshes(center);
-            cache.pending.extend(near);
-            cache.pending.extend(rest);
-            for _ in 0..24 {
-                let Some(result) = cache.pending.pop_front() else { break };
-                if !scene.world.current(&result) {
-                    continue;
-                }
-                if let Some(mesh) = cache.meshes.remove(result.pos) {
-                    self.free_mesh(mesh);
-                }
-                cache.sorted.remove(&result.pos);
-                if !result.mesh.is_empty() {
-                    let (mesh, sorted) = self.allocate_mesh(gpu, textures, &result.mesh);
-                    if let Some(sorted) = sorted {
-                        cache.sorted.insert(result.pos, sorted);
-                    }
-                    cache.meshes.insert(result.pos, mesh);
-                }
-                scene.world.mark_shown(result.pos);
-            }
-            self.remote_meshes.insert(dim, cache);
-        }
-        for mut cache in previous.into_values() {
-            for (_, mesh) in cache.meshes.drain() {
-                self.free_mesh(mesh);
-            }
-        }
-    }
-
-    /// `draw` from the region lists: the cubes of `dimension` within `view_radius` of the
-    /// camera, all their layers, the structures `frames` of that dimension among them, and the
+    /// `draw` from the region lists: the cubes of `dimension`, kept as `cubes`, within
+    /// `view_radius` of the camera, all their layers, the structures `frames` of that dimension among them, and the
     /// distant terrain in `state` around them. What is
     /// translucent of them is left for `draw_translucent`, as the table's draw leaves it.
     pub(super) fn draw_regions(
@@ -240,6 +140,7 @@ impl WorldRenderer {
         lens: &crate::client::record::Lens,
         scene: BufferId,
         dimension: u32,
+        cubes: u64,
         view_radius: i32,
         frames: &[(u64, crate::physics::Transform)],
         lights: &FxHashMap<MeshKey, u32>,
@@ -250,7 +151,6 @@ impl WorldRenderer {
         state.runs.clear();
         state.translucent = 0;
         let (cam, lod) = (&lens.cam, &state.lod);
-        let foreign_dimension = (dimension != self.primary_dimension).then_some(dimension);
         let radius = view_radius.max(lod.half as i32);
         let eye = cam.pos.floor().as_ivec3() >> 4i32;
         let fraction = (cam.pos - (eye * 16).as_dvec3()).as_vec3();
@@ -284,31 +184,23 @@ impl WorldRenderer {
                 mesh_draws(mesh, (0, p), lo, middle, 0, eye, None, true, records);
             }
         };
-        let indexed = match foreign_dimension {
-            Some(dim) => self.remote_meshes.get(&dim).map(|s| &s.meshes),
-            None => Some(&self.table_only),
-        };
-        if let Some(indexed) = indexed {
+        // The cubes of the terrain kept as `cubes`, of whichever dimension: all of them.
+        let held = self.terrain.get(&cubes);
+        for indexed in held
+            .iter()
+            .flat_map(|held| [&held.solid, &held.translucent])
+        {
             for (&region, group) in &indexed.regions {
                 if region_visible(region) {
-                    for (p, mesh) in group {
-                        cube(records, *p, mesh);
+                    for (key, mesh) in group {
+                        cube(records, key.1, mesh);
                     }
                 }
             }
         }
         let (offsets, rotations, cube_pick) =
             Self::place_structures(gpu, &mut state.offsets, &mut state.rotations, slot, eye, frames, lights);
-        for (&(frame, region), group) in &self.regions {
-            if frame == 0 {
-                // The cubes of the dimension shown that have something translucent.
-                if foreign_dimension.is_none() && region_visible(region) {
-                    for ((_, p), mesh) in group {
-                        cube(records, *p, mesh);
-                    }
-                }
-                continue;
-            }
+        for (&(frame, _), group) in &self.regions {
             // A structure's cubes are in its own coordinates, and drawn moved by its pose. The
             // structures of every dimension held are in the lists: `frames` are this one's.
             let Some(k) = frames.iter().position(|f| f.0 == frame) else { continue };

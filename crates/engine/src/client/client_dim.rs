@@ -14,6 +14,11 @@ use super::*;
 /// by the same code (`ClientDim::tell`). `leave_for` and `shown_in_place_of` name every field,
 /// so a new one is decided there.
 pub struct ClientDim {
+    /// What the renderer keeps the meshes of its terrain under (`WorldRenderer::terrain`): a
+    /// number of its own for as long as it is held, whichever dimension it is of and whether it
+    /// is shown. A dimension seen again once its scene has closed is another, with another
+    /// number: what the renderer has under the old one is freed, and never taken for its own.
+    store: u64,
     pub world: ClientWorld,
     pub entities: FxHashMap<u64, ClientEntity>,
     /// Components of other entities the server shares.
@@ -37,44 +42,48 @@ pub struct ClientDim {
     /// stay with it, whether the dimension is shown or not.
     pub terrain: terrain::TerrainHandle,
     pub(super) terrain_view: (IVec3, i32),
-    /// Finished meshes not uploaded yet (the frame's budget ran out).
+    /// Finished meshes of its terrain not uploaded yet (the frame's budget ran out).
     pub(super) meshes: std::collections::VecDeque<world::MeshResult>,
     pub(super) lightning: lightning::LightningEffects,
 }
 
-/// The renderer's meshes of two dimensions changing places, told apart by the generations of
-/// the scenes they are kept as.
-pub(super) struct SceneCache<'a> {
-    pub render: &'a mut world_render::WorldRenderer,
-    pub former: u64,
-    pub shown: u64,
-}
-
-/// The time a frame has for uploading meshes: one for the terrain of the dimension shown and
-/// the structures of every dimension held, begun before the first of them. The dimension shown
-/// is served first, its terrain and then its structures, which are uploaded whatever the time
-/// (a ship the player stands on is not left half built). The structures of the dimensions seen
-/// through surfaces have what is left, and past that one of them a frame, so that none waits
-/// for as long as the terrain of the dimension shown loads.
-pub(super) struct UploadBudget {
-    start: std::time::Instant,
+/// The time a frame has for uploading meshes: one for the terrain and the structures of every
+/// dimension held. It begins when first asked about, with the queue of the dimension shown:
+/// what is urgent of that dimension (edits, the cubes around the player) is uploaded before.
+/// The dimension shown is served first, its terrain and then its structures, which are uploaded
+/// whatever the time (a ship the player stands on is not left half built). The dimensions seen
+/// through surfaces have what is left, and past that a little each frame, so that none waits
+/// for as long as the terrain of the dimension shown loads: `SCENE_FLOOR` cubes of the terrain
+/// of each, and one structure among them all.
+pub struct UploadBudget {
+    start: Option<std::time::Instant>,
     time: std::time::Duration,
     /// The structure a frame out of time still uploads has been uploaded.
     late: bool,
 }
 
+/// The cubes of terrain a dimension seen through a surface uploads in a frame out of time.
+pub const SCENE_FLOOR: usize = 8;
+
+/// The meshing jobs of the terrain of a dimension seen through a surface at a time.
+const SCENE_JOBS: usize = 48;
+
 impl UploadBudget {
-    pub(super) fn new(time: std::time::Duration) -> Self {
-        UploadBudget { start: std::time::Instant::now(), time, late: false }
+    pub fn new(time: std::time::Duration) -> Self {
+        UploadBudget { start: None, time, late: false }
     }
 
-    pub(super) fn left(&self) -> bool {
-        self.start.elapsed() < self.time
+    pub(super) fn left(&mut self) -> bool {
+        self.start
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            < self.time
     }
 
     /// Seconds since it began.
     pub(super) fn spent(&self) -> f64 {
-        self.start.elapsed().as_secs_f64()
+        self.start
+            .map_or(0.0, |start| start.elapsed().as_secs_f64())
     }
 }
 
@@ -112,6 +121,70 @@ impl ClientDim {
         }
     }
 
+    /// The number the renderer keeps the meshes of its terrain under.
+    pub fn store(&self) -> u64 {
+        self.store
+    }
+
+    /// How many finished meshes of its terrain wait to be uploaded.
+    pub fn queued(&self) -> usize {
+        self.meshes.len()
+    }
+
+    /// Starts meshing what changed of its terrain, nearest to `center` first: for a dimension
+    /// seen through a surface. Of the dimension shown the client does it, between what else
+    /// goes by where the player is (`Client::upload_meshes`).
+    pub fn mesh_scene(&mut self, center: IVec3) {
+        self.world.schedule_meshing(center, SCENE_JOBS);
+    }
+
+    /// Takes the meshes of its terrain that are finished and uploads them, oldest first, for
+    /// as long as `budget` lasts; the rest wait for the next frame (dropped if their cube
+    /// changed or left meanwhile). For the dimension shown and for one seen through a surface
+    /// alike: the renderer keeps the cubes of either the same way, under `store`, and a cube
+    /// uploaded is one the dimension shows (`ClientWorld::mark_shown`), which the table of
+    /// drawn cubes its distant terrain gives way to goes by.
+    /// `shown`: it is the dimension shown. Edits and what is around the player go right away
+    /// there, whatever the time; of another dimension they go first, and it uploads
+    /// `SCENE_FLOOR` cubes a frame when there is no time left.
+    pub fn upload_terrain(
+        &mut self,
+        render: &mut world_render::WorldRenderer,
+        gpu: &mut dyn Backend,
+        textures: &GameTextures,
+        center: IVec3,
+        budget: &mut UploadBudget,
+        shown: bool,
+    ) {
+        for pos in self.world.removed.drain(..) {
+            render.remove_cube(self.store, pos);
+        }
+        let (now, later) = self.world.take_meshes(center);
+        if shown {
+            for result in now {
+                render.upload_cube(gpu, textures, self.store, result.pos, &result.mesh);
+                self.world.mark_shown(result.pos);
+            }
+        } else {
+            self.meshes.extend(now);
+        }
+        self.meshes.extend(later);
+        // Uploads too, oldest first; the rest wait for the next frame (dropped if their cube
+        // changed or left meanwhile). Edits and what is around the player go right away.
+        if !self.meshes.is_empty() {
+            gpu.prepare_uploads();
+        }
+        let mut floor = if shown { 0 } else { SCENE_FLOOR };
+        while budget.left() || floor > 0 {
+            let Some(r) = self.meshes.pop_front() else { break };
+            if self.world.current(&r) {
+                render.upload_cube(gpu, textures, self.store, r.pos, &r.mesh);
+                self.world.mark_shown(r.pos);
+                floor = floor.saturating_sub(1);
+            }
+        }
+    }
+
     /// Whether `id` is a structure in it.
     pub(super) fn has_structure(&self, id: u64) -> bool {
         self.entities
@@ -122,7 +195,9 @@ impl ClientDim {
     /// Nothing of it here yet. The one shown starts as dimension 0: the server says which it is
     /// when the player joins.
     pub(super) fn new(dim: u32, terrain: terrain::TerrainHandle) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         ClientDim {
+            store: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             world: ClientWorld::new(dim),
             entities: FxHashMap::default(),
             entity_components: FxHashMap::default(),
@@ -171,6 +246,9 @@ impl ClientDim {
             entities,
             entity_components,
             showing_blocks,
+            // The same dimension object: the renderer frees its cubes one by one as its world
+            // lets go of them (`ClientWorld::removed`).
+            store: _,
             // Done by `reset_terrain`.
             world: _,
             meshes: _,
@@ -200,14 +278,17 @@ impl ClientDim {
     /// its time, at `rate` a second. `back`: it was shown before and a crossing that was not
     /// confirmed brings it back as it was left; otherwise what is told of the dimension shown
     /// alone starts from nothing.
-    pub(super) fn shown_in_place_of(&mut self, former: &mut ClientDim, cache: SceneCache<'_>, ticks: f64, rate: f64, back: bool) {
+    pub(super) fn shown_in_place_of(&mut self, render: &mut world_render::WorldRenderer, ticks: f64, rate: f64, back: bool) {
         let Self {
+            store,
             world,
             since_time,
             visual_clock,
             terrain_view,
-            meshes,
             lightning,
+            // The meshes of its terrain stay in the renderer as they are, and those waiting to
+            // be uploaded here: it goes on uploading them as it did.
+            meshes: _,
             // The server told of these while it was seen from outside as it does now, and goes
             // on from what the client has: its entities stay as they are shown. The renderer
             // keeps the cubes of a body by its entity, whichever dimension that is in: they are
@@ -227,10 +308,8 @@ impl ClientDim {
         // A scene's cubes are drawn in their own colors and without wire.
         world.retint_all();
         world.redraw_wires();
-        // The renderer keeps the meshes of a dimension not shown, and those waiting to be
-        // uploaded with them.
-        let SceneCache { render, former: left, shown } = cache;
-        *meshes = render.switch_dimension(former.world.dim, world.dim, left, shown, std::mem::take(&mut former.meshes));
+        // Its cubes enter the cube table and those of the dimension shown until now leave it.
+        render.show(*store);
         if !back {
             lightning.clear();
         }

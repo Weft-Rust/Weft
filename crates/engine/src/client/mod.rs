@@ -55,7 +55,7 @@ use crate::net::{self, ClientConn, ToClient, ToServer};
 use crate::physics::{self, Hit};
 use crate::ui::text::{Arg, Msg};
 use crate::world::{GameMode, Pose};
-pub use client_dim::ClientDim;
+pub use client_dim::{ClientDim, SCENE_FLOOR, UploadBudget};
 use entity_render::EntityRenderer;
 use record::{Lens, Marks, Recorded, Shown, Stages, WorldView};
 use sun_shadow::SunFit;
@@ -1029,7 +1029,7 @@ impl Client {
         skin: Option<crate::net::Skin>,
     ) -> Result<Client, String> {
         let c = content();
-        let render = WorldRenderer::new(gpu, c, textures, assets)?;
+        let mut render = WorldRenderer::new(gpu, c, textures, assets)?;
         let entity_render = EntityRenderer::new(gpu, assets)?;
         let particles = particles::Particles::new(gpu, assets);
         let wires = wires::Wires::new(gpu, assets);
@@ -1040,6 +1040,7 @@ impl Client {
         let gpu_terrain = terrain_gpu::GpuTerrain::new(gpu, assets, gpu_rx, gpu_on.clone());
         let wake_render = wake::Wakes::new(gpu, assets);
         let here = ClientDim::new(0, terrain::spawn(gpu_tx, gpu_on.clone()));
+        render.show(here.store());
         Ok(Client {
             particles,
             wires,
@@ -1383,9 +1384,6 @@ impl Client {
             .collect();
 
         self.upload_meshes(gpu, textures);
-        let paused_source = self.prediction_source();
-        self.render
-            .upload_remote_terrain(gpu, textures, &mut self.surfaces.scenes, paused_source);
     }
 
     fn take_messages(&mut self, dt: f64) {
@@ -2458,34 +2456,24 @@ impl Client {
             .schedule_meshing(center, crate::meshing().current_num_threads() * 512);
         self.render.update_solid(gpu, &self.here.world, center);
         self.here.world.set_eye(center.y);
-        let (now, later) = self.here.world.take_meshes(center);
-        for result in now {
-            self.render
-                .upload(gpu, textures, (0, result.pos), &result.mesh);
-            self.here.world.mark_shown(result.pos);
-        }
-        self.here.meshes.extend(later);
-        // Uploads too, oldest first; the rest wait for the next frame (dropped if their cube
-        // changed or left meanwhile). Edits and what is around the player go right away.
-        if !self.here.meshes.is_empty() {
-            gpu.prepare_uploads();
-        }
+        // The terrain and the structures of every dimension held, by the same code and out of
+        // the same time: those of the dimension shown first.
         let mut budget = client_dim::UploadBudget::new(self.budget);
-        while budget.left() {
-            let Some(r) = self.here.meshes.pop_front() else { break };
-            if self.here.world.current(&r) {
-                self.render.upload(gpu, textures, (0, r.pos), &r.mesh);
-                self.here.world.mark_shown(r.pos);
-            }
-        }
-        // The structures of every dimension held, by the same code and out of the same time:
-        // those of the dimension shown first.
+        self.here
+            .upload_terrain(&mut self.render, gpu, textures, center, &mut budget, true);
         self.here
             .upload_structures(&mut self.render, gpu, textures, &mut budget, true);
         for scene in self.surfaces.scenes.values_mut() {
             scene
                 .dim
                 .upload_structures(&mut self.render, gpu, textures, &mut budget, false);
+        }
+        for scene in self.surfaces.scenes.values_mut() {
+            let center = scene.center;
+            scene.dim.mesh_scene(center);
+            scene
+                .dim
+                .upload_terrain(&mut self.render, gpu, textures, center, &mut budget, false);
         }
         self.spent += budget.spent();
         self.here.finish_landings();
@@ -2497,6 +2485,9 @@ impl Client {
         let (here, scenes) = (&self.here, &self.surfaces.scenes);
         self.render
             .keep_frames(|id| here.has_structure(id) || scenes.values().any(|scene| scene.has_structure(id)));
+        // And what it has of the terrain of a dimension, once that is not held: its scene closed.
+        self.render
+            .keep_terrain(|store| here.store() == store || scenes.values().any(|scene| scene.store() == store));
         self.render.set_textures(gpu, textures);
     }
 
@@ -3768,6 +3759,15 @@ impl Client {
         // translucent blocks, cracks and gizmo fills, blended particles, and the hand.
         if stages.has(Stages::TERRAIN) {
             let Some((world, _)) = shown.world(&self.here.world, &self.here.entities, &self.surfaces.scenes) else { return false };
+            // What the renderer keeps the cubes of that dimension under.
+            let cubes = match shown {
+                Shown::Here => self.here.store(),
+                Shown::Scene(dim) => self
+                    .surfaces
+                    .scenes
+                    .get(&dim)
+                    .map_or(0, |scene| scene.store()),
+            };
             self.render.draw(
                 &mut state.terrain,
                 gpu,
@@ -3777,6 +3777,7 @@ impl Client {
                 lens,
                 scene_buf,
                 world.dim,
+                cubes,
                 self.view_radius,
                 &self.lod,
                 &frames,

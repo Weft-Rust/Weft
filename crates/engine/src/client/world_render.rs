@@ -8,7 +8,7 @@ mod projection;
 mod surface;
 pub use projection::{ApertureVertex, clip_aperture, select_apertures};
 pub(crate) use projection::{clip_polygon, projected_apertures, signed_area};
-use surface::{RegionDraws, TerrainMeshes};
+use surface::{DimMeshes, RegionDraws};
 
 use glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
 use rayon::prelude::*;
@@ -545,8 +545,8 @@ pub struct WorldRenderer {
     pub(super) primary_dimension: u32,
     faces: Pool,
     quads: Pool,
-    /// Index into its region's meshes by key. A frame culls the regions, then goes through the
-    /// meshes of the ones seen, nearest first, in parallel.
+    /// The meshes of structures: an index into its region's meshes by key. A frame goes through
+    /// them in parallel, with the regions seen of the terrain shown (`DimMeshes::translucent`).
     meshes: FxHashMap<MeshKey, usize>,
     regions: FxHashMap<(u64, IVec3), Vec<(MeshKey, GpuMesh)>>,
     /// The structures that have had cubes in `regions`, of whichever dimension the client holds:
@@ -554,10 +554,16 @@ pub struct WorldRenderer {
     bodies: FxHashSet<u64>,
     /// Cubes of structures uploaded since the start, empty ones too.
     body_uploads: u64,
-    /// Meshes the CPU has nothing to do for each frame, there being no translucent draws: they are
-    /// in `table` and not in `regions`.
-    table_only: TerrainMeshes,
-    remote_meshes: FxHashMap<u32, surface::RemoteTerrain>,
+    /// The meshes of the terrain of every dimension the client holds, each under the number the
+    /// dimension has for it (`ClientDim::store`): the one shown and the ones seen through
+    /// surfaces are kept alike.
+    terrain: FxHashMap<u64, DimMeshes>,
+    /// The dimension among `terrain` the main camera is in (`show`), none for 0: its cubes are
+    /// in `table`, and the sun's maps are drawn from them.
+    shown: u64,
+    /// Meshes of cubes of terrain uploaded since the start.
+    cube_uploads: u64,
+    /// The cubes of the dimension shown with something opaque or cutout to draw.
     table: CubeTable,
     /// Not drawing what the last frame shows to be behind something.
     pub occlusion: Occlusion,
@@ -704,8 +710,9 @@ impl WorldRenderer {
             regions: FxHashMap::default(),
             bodies: FxHashSet::default(),
             body_uploads: 0,
-            table_only: TerrainMeshes::default(),
-            remote_meshes: FxHashMap::default(),
+            terrain: FxHashMap::default(),
+            shown: 0,
+            cube_uploads: 0,
             table: CubeTable::new(gpu),
             parts: Vec::new(),
             occlusion: Occlusion::new(gpu, assets)?,
@@ -948,29 +955,36 @@ impl WorldRenderer {
     }
 
     fn take_mesh(&mut self, key: MeshKey) -> Option<GpuMesh> {
-        let table_mesh = if key.0 == 0 { self.table_only.remove(key.1) } else { None };
-        let mut m = if let Some(m) = table_mesh {
-            m
-        } else {
-            let i = self.meshes.remove(&key)?;
-            let r = region_of(key);
-            let list = self.regions.get_mut(&r).unwrap();
-            let (_, m) = list.swap_remove(i);
-            if let Some(&(moved, _)) = list.get(i) {
-                self.meshes.insert(moved, i);
-            }
-            if list.is_empty() {
-                self.regions.remove(&r);
-            }
-            m
-        };
-        if key.0 == 0 {
-            self.sun_animated.remove(&key.1);
-            self.invalidate_sun_at(key.1);
+        let i = self.meshes.remove(&key)?;
+        let r = region_of(key);
+        let list = self.regions.get_mut(&r).unwrap();
+        let (_, m) = list.swap_remove(i);
+        if let Some(&(moved, _)) = list.get(i) {
+            self.meshes.insert(moved, i);
         }
-        self.table.remove(m.slots);
-        m.slots = [u32::MAX; 6];
+        if list.is_empty() {
+            self.regions.remove(&r);
+        }
         Some(m)
+    }
+
+    /// The cube at `pos` of the terrain kept as `dim` goes: it changed or left.
+    pub fn remove_cube(&mut self, dim: u64, pos: IVec3) {
+        let Some(held) = self.terrain.get_mut(&dim) else { return };
+        held.sorted.remove(&pos);
+        let Some(m) = held
+            .solid
+            .remove(pos)
+            .or_else(|| held.translucent.remove(pos))
+        else {
+            return;
+        };
+        if dim == self.shown {
+            self.sun_animated.remove(&pos);
+            self.invalidate_sun_at(pos);
+            self.table.remove(m.slots);
+        }
+        self.free_mesh(m);
     }
 
     fn free_mesh(&mut self, m: GpuMesh) {
@@ -996,8 +1010,7 @@ impl WorldRenderer {
         }
         self.meshes.clear();
         self.regions.clear();
-        self.table_only.regions.clear();
-        self.remote_meshes.clear();
+        self.terrain.clear();
         self.table.destroy(gpu);
         self.far_lod.destroy(gpu);
         for (b, _) in self
@@ -1165,32 +1178,43 @@ impl WorldRenderer {
         }
         self.sorted_from = Some(at);
         let began = std::time::Instant::now();
-        let redone: Vec<MeshKey> = self
-            .sorted
+        let sort = |key: MeshKey, s: &mut SortedQuads| {
+            let eye = if key.0 == 0 { cam } else { frames.iter().find(|f| f.0 == key.0)?.1.to_local(cam) };
+            let here = eye - (key.1 * 16).as_dvec3();
+            if (here - DVec3::splat(8.0)).length() > SORT_REACH + 14.0 {
+                return None;
+            }
+            let block = here.floor().as_ivec3();
+            if s.seen_from == Some(block) {
+                return None;
+            }
+            s.seen_from = Some(block);
+            let eye = (here * 32.0).as_ivec3();
+            s.quads.sort_unstable_by_key(|q| {
+                let m = crate::gpu_layout::quad_middle(q);
+                let d = [m[0] - eye.x, m[1] - eye.y, m[2] - eye.z].map(|v| v as i64);
+                std::cmp::Reverse(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+            });
+            Some(key)
+        };
+        // The cubes of the terrain shown, then those of structures.
+        let no_cubes = &mut FxHashMap::default();
+        let cubes = self
+            .terrain
+            .get_mut(&self.shown)
+            .map_or(no_cubes, |held| &mut held.sorted);
+        let mut redone: Vec<MeshKey> = cubes
             .par_iter_mut()
-            .filter_map(|(key, s)| {
-                let eye = if key.0 == 0 { cam } else { frames.iter().find(|f| f.0 == key.0)?.1.to_local(cam) };
-                let here = eye - (key.1 * 16).as_dvec3();
-                if (here - DVec3::splat(8.0)).length() > SORT_REACH + 14.0 {
-                    return None;
-                }
-                let block = here.floor().as_ivec3();
-                if s.seen_from == Some(block) {
-                    return None;
-                }
-                s.seen_from = Some(block);
-                let eye = (here * 32.0).as_ivec3();
-                s.quads.sort_unstable_by_key(|q| {
-                    let m = crate::gpu_layout::quad_middle(q);
-                    let d = [m[0] - eye.x, m[1] - eye.y, m[2] - eye.z].map(|v| v as i64);
-                    std::cmp::Reverse(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
-                });
-                Some(*key)
-            })
+            .filter_map(|(pos, s)| sort((0, *pos), s))
             .collect();
+        redone.par_extend(
+            self.sorted
+                .par_iter_mut()
+                .filter_map(|(key, s)| sort(*key, s)),
+        );
         let mut quads = 0;
         for key in &redone {
-            let s = &self.sorted[key];
+            let s = if key.0 == 0 { &cubes[&key.1] } else { &self.sorted[key] };
             quads += s.quads.len();
             gpu.write_buffer(self.quads.buffer(s.page), s.offset as u64 * 32, bytemuck::cast_slice(&s.quads));
         }
@@ -1199,46 +1223,150 @@ impl WorldRenderer {
         }
     }
 
+    /// The mesh of a cube of a structure, in place of the one there was of it.
     pub fn upload(&mut self, gpu: &mut dyn Backend, textures: &GameTextures, key: MeshKey, mesh: &Mesh) {
         self.remove(key);
-        self.body_uploads += u64::from(key.0 != 0);
+        self.body_uploads += 1;
         if mesh.is_empty() {
             return;
         }
-        if key.0 == 0 {
-            self.invalidate_sun_at(key.1);
+        let (allocated, sorted) = self.allocate_mesh(gpu, textures, mesh);
+        self.insert_mesh(key, allocated, sorted);
+    }
+
+    fn insert_mesh(&mut self, key: MeshKey, allocated: GpuMesh, sorted: Option<SortedQuads>) {
+        if let Some(sorted) = sorted {
+            self.sorted.insert(key, sorted);
+            self.sorted_from = None;
+        }
+        self.bodies.insert(key.0);
+        let list = self.regions.entry(region_of(key)).or_default();
+        self.meshes.insert(key, list.len());
+        list.push((key, allocated));
+    }
+
+    /// The mesh of the cube at `pos` of the terrain kept as `dim`, in place of the one there
+    /// was of it: of the dimension shown or of one seen through a surface. What the main camera
+    /// alone has of a cube is seen to where the dimension is the one shown: its place in the
+    /// cube table, and the sun's maps drawn anew where it stands.
+    pub fn upload_cube(&mut self, gpu: &mut dyn Backend, textures: &GameTextures, dim: u64, pos: IVec3, mesh: &Mesh) {
+        self.remove_cube(dim, pos);
+        if mesh.is_empty() {
+            return;
+        }
+        self.cube_uploads += 1;
+        if dim == self.shown {
+            self.invalidate_sun_at(pos);
             let cutouts = mesh.faces[1]
                 .iter()
                 .map(|f| f[1])
                 .chain(mesh.quads[1].iter().map(|q| q[4]))
                 .map(|texture| texture & crate::gpu_layout::face::TEX_MASK);
             if textures.any_animation(cutouts) {
-                self.sun_animated.insert(key.1);
+                self.sun_animated.insert(pos);
             }
         }
-        let (allocated, sorted) = self.allocate_mesh(gpu, textures, mesh);
-        self.insert_mesh(key, allocated, sorted);
-    }
-
-    fn insert_mesh(&mut self, key: MeshKey, mut allocated: GpuMesh, sorted: Option<SortedQuads>) {
-        if let Some(sorted) = sorted {
-            self.sorted.insert(key, sorted);
-            self.sorted_from = None;
-        }
-        if key.0 == 0 {
+        let (mut allocated, sorted) = self.allocate_mesh(gpu, textures, mesh);
+        if dim == self.shown {
             allocated.slots = self
                 .table
-                .add(key.1, allocated.faces, &allocated.face_counts, allocated.quads, &allocated.quad_counts);
-            if allocated.face_counts[2].iter().sum::<u32>() + allocated.quad_counts[2] == 0 {
-                self.table_only.insert(key.1, allocated);
-                return;
+                .add(pos, allocated.faces, &allocated.face_counts, allocated.quads, &allocated.quad_counts);
+            if sorted.is_some() {
+                self.sorted_from = None;
             }
-        } else {
-            self.bodies.insert(key.0);
         }
-        let list = self.regions.entry(region_of(key)).or_default();
-        self.meshes.insert(key, list.len());
-        list.push((key, allocated));
+        let held = self.terrain.entry(dim).or_default();
+        if let Some(sorted) = sorted {
+            held.sorted.insert(pos, sorted);
+        }
+        if allocated.face_counts[2].iter().sum::<u32>() + allocated.quad_counts[2] == 0 {
+            held.solid.insert(pos, allocated);
+        } else {
+            held.translucent.insert(pos, allocated);
+        }
+    }
+
+    /// The dimension kept as `dim` is the one the main camera is in from here on. Its meshes
+    /// and those of the one shown until now stay as they are: the cubes of the one leave the
+    /// cube table and those of the other enter it, and what was worked out from the cubes
+    /// that stood there (the sun's maps, the cells that cast light, the tints) starts over.
+    pub fn show(&mut self, dim: u64) {
+        if dim == self.shown {
+            return;
+        }
+        // Another world's cubes stand where the sun's maps were drawn.
+        self.sun_dirty.fill(true);
+        self.sun_animated.clear();
+        if let Some(held) = self.terrain.get_mut(&self.shown) {
+            for (_, mesh) in held.iter_mut() {
+                self.table.remove(mesh.slots);
+                mesh.slots = [u32::MAX; 6];
+            }
+        }
+        self.shown = dim;
+        if let Some(held) = self.terrain.get_mut(&dim) {
+            for (key, mesh) in held.iter_mut() {
+                mesh.slots = self
+                    .table
+                    .add(key.1, mesh.faces, &mesh.face_counts, mesh.quads, &mesh.quad_counts);
+            }
+        }
+        self.sorted_from = None;
+        self.solid.held.fill(None);
+        self.solid.tags.fill([0; 4]);
+        self.solid.tags_dirty = self.solid.on;
+        self.tint_atlas_stale = true;
+    }
+
+    /// The terrain of dimensions that are not `held` any more goes: a scene that closed.
+    pub fn keep_terrain(&mut self, held: impl Fn(u64) -> bool) {
+        let gone: Vec<u64> = self
+            .terrain
+            .keys()
+            .copied()
+            .filter(|&dim| !held(dim))
+            .collect();
+        for dim in gone {
+            let Some(mut meshes) = self.terrain.remove(&dim) else { continue };
+            for (_, mesh) in meshes.iter_mut() {
+                if dim == self.shown {
+                    self.table.remove(mesh.slots);
+                }
+                self.free_mesh(*mesh);
+            }
+        }
+    }
+
+    /// How many meshes of cubes of terrain have been uploaded, of any dimension. A cube is
+    /// uploaded when it comes and when it changes, and not when the dimension shown does.
+    pub fn terrain_uploads(&self) -> u64 {
+        self.cube_uploads
+    }
+
+    /// Whether there is a mesh of the cube at `pos` of the terrain kept as `dim`.
+    pub fn has_cube(&self, dim: u64, pos: IVec3) -> bool {
+        self.terrain.get(&dim).is_some_and(|held| {
+            held.solid
+                .get(pos)
+                .or_else(|| held.translucent.get(pos))
+                .is_some()
+        })
+    }
+
+    /// How many cubes of the terrain kept as `dim` there are to draw.
+    pub fn terrain_cubes(&self, dim: u64) -> usize {
+        self.terrain
+            .get(&dim)
+            .map_or(0, |held| held.solid.len() + held.translucent.len())
+    }
+
+    /// How many cubes are in the cube table: those of the dimension shown.
+    pub fn table_cubes(&self) -> usize {
+        self.terrain.get(&self.shown).map_or(0, |held| {
+            held.iter()
+                .filter(|(_, mesh)| mesh.slots != [u32::MAX; 6])
+                .count()
+        })
     }
 
     fn allocate_mesh(&mut self, gpu: &mut dyn Backend, textures: &GameTextures, mesh: &Mesh) -> (GpuMesh, Option<SortedQuads>) {
@@ -1288,7 +1416,8 @@ impl WorldRenderer {
         (GpuMesh { slots: [u32::MAX; 6], faces, face_counts, quads, quad_counts }, sorted)
     }
 
-    /// The solid part of the cubes and the distant terrain `lens` sees of `dimension`.
+    /// The solid part of the cubes and the distant terrain `lens` sees of `dimension`, whose
+    /// terrain is kept as `cubes`.
     /// `frames`: structures to draw and where their block (0, 0, 0) is in the world.
     /// `state`: what the camera keeps; it is left as `draw_translucent` and `draw_sun` need it.
     /// It also says which way the cubes are picked (`Cubes`): by the cube table for the camera
@@ -1306,6 +1435,7 @@ impl WorldRenderer {
         lens: &super::record::Lens,
         scene: BufferId,
         dimension: u32,
+        cubes: u64,
         radius: i32,
         terrain: &super::lod::Lod,
         frames: &[(u64, crate::physics::Transform)],
@@ -1316,7 +1446,9 @@ impl WorldRenderer {
         state.sun_depth = sun_depth;
         match state.cubes {
             Cubes::Table { .. } => self.draw_table(state, gpu, list, early, frame, lens, scene, terrain, frames, lights, dry),
-            Cubes::Regions(_) => self.draw_regions(state, gpu, list, frame.slot, lens, scene, dimension, radius, frames, lights, dry),
+            Cubes::Regions(_) => {
+                self.draw_regions(state, gpu, list, frame.slot, lens, scene, dimension, cubes, radius, frames, lights, dry)
+            }
         }
     }
 
@@ -1376,19 +1508,18 @@ impl WorldRenderer {
             Self::place_structures(gpu, &mut state.offsets, &mut state.rotations, frame.slot, cam_cube, frames, lights);
         // Regions in view, nearest first: what is drawn first then hides what is behind it.
         let side = (16 << REGION) as f32;
-        let mut seen: Vec<(f32, &Vec<(MeshKey, GpuMesh)>)> = self
-            .regions
+        let shown = self.terrain.get(&self.shown);
+        let mut seen: Vec<(f32, &Vec<(MeshKey, GpuMesh)>)> = shown
             .iter()
-            .filter_map(|(&(f, r), list)| {
-                if f != 0 {
-                    return Some((0.0, list));
-                }
+            .flat_map(|held| &held.translucent.regions)
+            .filter_map(|(&r, list)| {
                 let center = ((r << REGION) - cam_cube).as_vec3() * 16.0 - cam_frac + Vec3::splat(side / 2.0);
                 planes
                     .iter()
                     .all(|pl| pl.dot(center.extend(1.0)) > -side * 0.8661)
                     .then(|| (center.length_squared(), list))
             })
+            .chain(self.regions.values().map(|list| (0.0, list)))
             .collect();
         seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -1674,6 +1805,7 @@ impl WorldRenderer {
         let within = |center| view.contains(center, 16.0);
         let draws = &mut self.sun_draws;
         draws.clear();
+        let shown = self.terrain.get(&self.shown);
         let [mut lo, mut hi] = view.range;
         let lod_pipes = self
             .sun_lod_pipes
@@ -1696,13 +1828,7 @@ impl WorldRenderer {
                         continue;
                     }
                     let key = (0, cube);
-                    let mesh = self.table_only.get(cube).or_else(|| {
-                        let index = *self.meshes.get(&key)?;
-                        self.regions
-                            .get(&region_of(key))?
-                            .get(index)
-                            .map(|(_, mesh)| mesh)
-                    });
+                    let mesh = shown.and_then(|held| held.solid.get(cube).or_else(|| held.translucent.get(cube)));
                     if let Some(mesh) = mesh {
                         mesh_draws(mesh, key, Vec3::ZERO, center, 0, camera_cube, Some(view.direction), false, draws);
                     }

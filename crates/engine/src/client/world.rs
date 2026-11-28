@@ -87,7 +87,7 @@ pub struct ClientWorld {
     /// An opaque state standing in for hidden neighbors.
     filler: u32,
     columns: FxHashMap<IVec2, Column>,
-    pub(super) coverage: super::chunk_coverage::ChunkCoverage,
+    pub coverage: super::chunk_coverage::ChunkCoverage,
     /// Columns whose blended biome colors are out of date.
     tints_dirty: FxHashSet<IVec2>,
     /// A moving structure's blocks: cubes that are not there are air (the server sends all of

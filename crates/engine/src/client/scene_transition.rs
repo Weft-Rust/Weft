@@ -92,13 +92,11 @@ impl Client {
             .checked_sub(counted)
             .unwrap_or_else(Instant::now);
         *rate = self.tick_rate as u32;
-        // The renderer knows the meshes it keeps of a scene by its generation: the former
-        // dimension is a scene it has not seen.
-        let cache =
-            client_dim::SceneCache { render: &mut self.render, former: remote_scene::RemoteScene::next_generation(), shown: *generation };
-        *generation = cache.former;
+        // What is kept of a scene by its generation (its distant terrain, what its actors are
+        // drawn with) has not seen the former dimension as one.
+        *generation = remote_scene::RemoteScene::next_generation();
         self.here
-            .shown_in_place_of(former, cache, since, self.tick_rate, back);
+            .shown_in_place_of(&mut self.render, since, self.tick_rate, back);
         self.surfaces.scenes.insert(former_dim, scene);
         // What is the player's or the listener's is let go or found again, as on a teleport.
         self.forget_place();
