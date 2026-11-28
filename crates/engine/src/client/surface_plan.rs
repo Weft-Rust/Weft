@@ -309,7 +309,10 @@ impl SurfacePlan {
         // native pixels even when deeper updates have to wait for spare frame time.
         let boundary = depth == 3;
         let projective = self.stencil && view.mapping == SurfaceOutput::PROJECTIVE && view.mirror_x == 0;
-        let direct = projective && !boundary;
+        // A view the player looks at straight has a target and a depth of its own: what is
+        // laid over a finished frame (the veil of rain) is laid over its frame too. One inside
+        // it is drawn into that target.
+        let direct = projective && !boundary && depth != 1;
         let size = if projective {
             node.parent_size
         } else {

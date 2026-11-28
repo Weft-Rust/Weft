@@ -36,6 +36,10 @@ impl View {
     }
 }
 
+/// Where a view's distant terrain is among those kept, for the frame it was prepared in.
+#[derive(Clone, Copy)]
+pub(super) struct Kept(usize);
+
 #[derive(Default)]
 pub(super) struct SurfaceLods {
     frame: u64,
@@ -97,9 +101,19 @@ impl SurfaceLods {
         self.collect(gpu, render);
     }
 
-    /// Brings the distant terrain of the view along `path` up to date and answers with it, for
-    /// its draw. None where the view has none of its own to show yet: the main camera's
-    /// (`primary`, `primary_gpu`) is drawn in its place.
+    /// What `prepare` answered with: the view's own distant terrain, or `primary`, the main
+    /// camera's, while it has none. For changing places with the one in the state the view's
+    /// terrain is drawn by (`TerrainView::lod`) while its world is recorded, and back after.
+    pub(super) fn lent<'a>(&'a mut self, kept: Option<Kept>, primary: &'a mut LodGpu) -> &'a mut LodGpu {
+        match kept {
+            Some(kept) => &mut self.views[kept.0].gpu,
+            None => primary,
+        }
+    }
+
+    /// Brings the distant terrain of the view along `path` up to date and answers with where it
+    /// is kept, for its draw. None where the view has none of its own to show yet: the main
+    /// camera's (`primary`, `primary_gpu`) is drawn in its place.
     pub(super) fn prepare(
         &mut self,
         gpu: &mut dyn Backend,
@@ -118,7 +132,7 @@ impl SurfaceLods {
         aspect: f32,
         radius: i32,
         deadline: Instant,
-    ) -> Option<&LodGpu> {
+    ) -> Option<Kept> {
         if Lod::distance() == 0 {
             return None;
         }
@@ -222,7 +236,7 @@ impl SurfaceLods {
             // A monitor at the main camera can immediately draw its already resident horizon.
             return None;
         }
-        Some(&view.gpu)
+        Some(Kept(index))
     }
 
     pub(super) fn rollback(&mut self, primary: &mut Lod, primary_gpu: &mut LodGpu, generation: u64) {

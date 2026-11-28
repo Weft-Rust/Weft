@@ -164,12 +164,17 @@ fn compare(gpu: &mut dyn Backend, assets: &weft_engine::assets::Assets, cache: &
         if !rim {
             // The only opaque terrain in this scene is E's rim. Omit it only in
             // the first virtual view, leaving aperture masks, player and depth tests intact.
-            let mut level = 0;
-            world.cmds.retain(|cmd| {
-                if let Cmd::StencilReference(n) = cmd {
-                    level = *n;
+            // A view the player looks at straight is drawn into a target of its own, before
+            // the frame: its terrain is what such a pass draws outside any view inside it.
+            let (mut own, mut level) = (false, 0);
+            list.cmds.retain(|cmd| {
+                match cmd {
+                    Cmd::BeginPass { color, .. } => (own, level) = (matches!(color, Some((Target::Texture(_), _))), 0),
+                    Cmd::EndPass => own = false,
+                    Cmd::StencilReference(n) => level = *n,
+                    _ => {}
                 }
-                !(level == 1 && matches!(cmd, Cmd::DrawIndexedIndirect { .. }))
+                !(own && level == 0 && matches!(cmd, Cmd::DrawIndexedIndirect { .. }))
             });
         }
         list.push(Cmd::BeginPass { color: Some((Target::Surface, Some(game.fog_color()))), depth: Some((depth, Some(0.))) });

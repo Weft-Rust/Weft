@@ -15,7 +15,7 @@ use winit::keyboard::{KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::assets::Assets;
-use crate::client::record::{self, Recorded, ViewTarget};
+use crate::client::record::{self, Picture, Recorded, ViewTarget};
 use crate::client::textures::GameTextures;
 use crate::client::{Client, DragPreview};
 use crate::content::content;
@@ -2978,9 +2978,13 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
     let world = world_frame(r, info);
     let post = r.game.is_some() && (r.post.on() || (world.width, world.height) != (info.width, info.height));
     let world_target = ViewTarget {
-        color: if post { Target::Texture(r.post.scene_target(&mut *r.gpu, world.width, world.height)) } else { Target::Surface },
-        depth: r.depth.0,
+        picture: Picture::Own {
+            color: if post { Target::Texture(r.post.scene_target(&mut *r.gpu, world.width, world.height)) } else { Target::Surface },
+            depth: r.depth.0,
+        },
         size: [r.depth.1, r.depth.2],
+        scissor: None,
+        timed: true,
     };
     if let Some(g) = &mut r.game {
         g.client

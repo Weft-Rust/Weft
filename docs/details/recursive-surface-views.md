@@ -19,8 +19,11 @@ only gets its fog.
 
 ## Rendering and caching
 
-On Vulkan and wgpu devices that support 32-bit depth with stencil, projective views draw
-directly into the parent frame. The first two levels need no intermediate color textures.
+A view the player looks at straight is drawn into a color and depth target of its own, the
+size of the frame, before the frame itself. Its depth is then copied and the sky, the air (the
+veil of rain, the mist of clouds) and what is translucent are laid over it in a second pass,
+as they are over the main camera's frame. On Vulkan and wgpu devices that support 32-bit depth
+with stencil, the projective view inside it draws directly into that target.
 The third level retains the parent's pixel density and provides a cache boundary. When
 the budget runs short, a stationary view can reuse its image for two seconds; then it gives
 way to fog rather than show a world that has stopped. The cache key includes

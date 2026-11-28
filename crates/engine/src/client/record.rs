@@ -1,12 +1,16 @@
 //! A world as one camera sees it, recorded and then played into the camera's target.
 
 use glam::Mat4;
+use rustc_hash::FxHashMap;
 use weft_render::{Backend, Cmd, CommandList, FrameInfo, Target, TextureId};
 
-use super::entity_render::{Crack, Hand};
+use super::ClientEntity;
+use super::entity_render::{ActorView, Crack, Hand};
+use super::remote_scene::RemoteScene;
 use super::sun_shadow::SunFit;
 use super::surface_plan::VisibleSurface;
 use super::view_state::ViewState;
+use super::world::ClientWorld;
 use super::world_render::{Camera, Occlusion, TerrainView};
 use crate::gpu_layout::{GpuBox, Scene};
 use crate::physics::{Hit, Transform};
@@ -25,7 +29,7 @@ impl Stages {
     /// What the terrain and the actors cast on the sun's maps. It goes by what `TERRAIN` left.
     pub const SUN_CAST: Self = Self(1 << 2);
     pub const WIRES: Self = Self(1 << 3);
-    /// The sky, the clouds and the air between.
+    /// The sky and the clouds.
     pub const SKY: Self = Self(1 << 4);
     pub const WAKE: Self = Self(1 << 5);
     pub const ACTORS: Self = Self(1 << 6);
@@ -41,6 +45,10 @@ impl Stages {
     /// The sun's maps another camera cast this frame, read where they reach. For a camera
     /// that casts none: the one that has `SUN_CAST` reads its own.
     pub const SUN_LENT: Self = Self(1 << 12);
+    /// The air between the camera and the solid world, laid over that once it is drawn: it
+    /// reads the depth the solid world left, and so needs the two passes of a picture of the
+    /// camera's own (`Picture::Own`). With `SKY`.
+    pub const AIR: Self = Self(1 << 13);
 
     /// All of them: the camera the player looks through.
     pub const MAIN: Self = Self(
@@ -49,6 +57,7 @@ impl Stages {
             | Self::SUN_CAST.0
             | Self::WIRES.0
             | Self::SKY.0
+            | Self::AIR.0
             | Self::WAKE.0
             | Self::ACTORS.0
             | Self::PARTICLES.0
@@ -63,8 +72,56 @@ impl Stages {
         Self(self.0 | more.0)
     }
 
+    /// These but `less`.
+    pub const fn without(self, less: Self) -> Self {
+        Self(self.0 & !less.0)
+    }
+
+    /// Whether any of `stage` is among these.
     pub fn has(self, stage: Self) -> bool {
         self.0 & stage.0 != 0
+    }
+}
+
+/// The dimension a camera's world is of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shown {
+    /// The one the player is in: the client simulates it.
+    Here,
+    /// A scene elsewhere, by its dimension: the server sends its cubes and actors, and no more.
+    Scene(u32),
+}
+
+impl Shown {
+    /// What only the dimension the player is in has: the structures that move, wires, wakes
+    /// and particles are simulated there alone.
+    const HERE_ONLY: Stages = Stages::STRUCTURES
+        .with(Stages::WIRES)
+        .with(Stages::WAKE)
+        .with(Stages::PARTICLES);
+
+    /// Of `asked`, the stages a world of this dimension can be recorded with.
+    pub fn stages(self, asked: Stages) -> Stages {
+        match self {
+            Shown::Here => asked,
+            Shown::Scene(_) => asked.without(Self::HERE_ONLY),
+        }
+    }
+
+    /// Its world and the entities in it, of the client's own (`here`, `entities`) and the
+    /// scenes it holds. None once the scene is gone.
+    pub fn world<'a>(
+        self,
+        here: &'a ClientWorld,
+        entities: &'a FxHashMap<u64, ClientEntity>,
+        scenes: &'a FxHashMap<u32, RemoteScene>,
+    ) -> Option<(&'a ClientWorld, &'a FxHashMap<u64, ClientEntity>)> {
+        match self {
+            Shown::Here => Some((here, entities)),
+            Shown::Scene(dim) => scenes
+                .get(&dim)
+                .map(|scene| (&scene.world, &scene.entities)),
+        }
     }
 }
 
@@ -78,18 +135,36 @@ pub(super) struct Marks<'a> {
     pub placement: Option<(glam::IVec3, Part)>,
     pub cracks: Vec<Crack>,
     pub signs: &'a [GpuBox],
+    pub gizmos: bool,
+}
+
+/// What the air is like around a camera: how far one sees, the colors of the fog and the sky,
+/// how much of each thing in the sky shows.
+pub(super) struct Air {
+    pub values: weft_abi::environment::EnvironmentValues,
+    pub sky: FxHashMap<String, f32>,
 }
 
 /// One camera's look at a world: what `Client::record_world` records.
 pub(super) struct WorldView<'a> {
+    pub shown: Shown,
     pub lens: &'a Lens,
     /// What the renderers keep for this camera.
     pub state: &'a mut ViewState,
     /// What its passes go by. The fields of the clouds and the air are set recording it.
     pub scene: Scene,
+    /// The air around a camera that is not the player's eye. Without one it is the client's
+    /// own (`Client::environment`), which goes by where the player is and what they wear.
+    pub air: Option<Air>,
+    /// The sun's maps: fitted around this camera, which then casts into them (`SUN_CAST`), or
+    /// only the samples of another camera's for it to read (`SUN_LENT`).
     pub sun: SunFit,
     pub stages: Stages,
     pub marks: Option<Marks<'a>>,
+    /// The player's body as the camera that is their eye posed it this frame, for a camera
+    /// that is not: it draws the halves an opening cuts from there (`BODY_SECTIONS`). Without
+    /// one the camera is the eye, and what it posed is in its own state.
+    pub posed: Option<&'a ActorView>,
     /// The surfaces the camera sees and what each shows, for `Stages::VIEWS`.
     pub views: Vec<VisibleSurface>,
 }
@@ -114,11 +189,24 @@ impl Lens {
     }
 }
 
-/// Where a camera's world is drawn: the picture, its depth and how big that is.
+/// What a camera's world is drawn into.
+#[derive(Clone, Copy)]
+pub enum Picture {
+    /// A picture and a depth of the camera's own: the world is drawn in two passes of them.
+    Own { color: Target, depth: TextureId },
+    /// The pass open around it: the picture of the view this one is seen in, where the stencil
+    /// lets it through. No pass begins or ends, and no depth is taken between the two parts.
+    Inline,
+}
+
+/// Where a camera's world is drawn: the picture and how big that is.
 pub struct ViewTarget {
-    pub color: Target,
-    pub depth: TextureId,
+    pub picture: Picture,
     pub size: [u32; 2],
+    /// The part of the picture the world is drawn to, where that is not all of it.
+    pub scissor: Option<Cmd>,
+    /// Whether its passes are told apart in the GPU's times (`Cmd::Mark`): those of the frame.
+    pub timed: bool,
 }
 
 /// A camera's world as recorded, for `play` to put in its two passes. The lists are emptied
@@ -140,29 +228,42 @@ pub struct Recorded {
     pub wants_depth: bool,
 }
 
-/// The two passes of a camera's world into `target`, and between them the copy of the depth the
-/// first one left. `occlusion` keeps that depth with the camera's state for its next frame's
-/// culling; without one (no world is shown) none is taken.
+/// A camera's world into `target`: the two passes of a picture of its own, and between them
+/// the copy of the depth the first one left; or its two parts one after the other into the pass
+/// open around it (`Picture::Inline`).
+/// `depth`: what copies the depth, and the camera's state that keeps the copy (for the air,
+/// and for its next frame's culling where it culls by that); without one (no world is shown)
+/// none is taken.
 pub fn play(
     list: &mut CommandList,
     gpu: &mut dyn Backend,
-    occlusion: Option<(&Occlusion, &mut TerrainView)>,
+    depth: Option<(&Occlusion, &mut TerrainView)>,
     target: &ViewTarget,
     recorded: &mut Recorded,
 ) {
-    list.push(Cmd::BeginPass { color: Some((target.color, Some(recorded.clear))), depth: Some((target.depth, Some(0.0))) });
+    let Picture::Own { color, depth: depth_target } = target.picture else {
+        list.cmds.extend(target.scissor);
+        list.append(&mut recorded.opaque);
+        list.append(&mut recorded.over);
+        return;
+    };
+    list.push(Cmd::BeginPass { color: Some((color, Some(recorded.clear))), depth: Some((depth_target, Some(0.0))) });
+    list.cmds.extend(target.scissor);
     list.append(&mut recorded.opaque);
     list.push(Cmd::EndPass);
-    // Between passes: a tiled GPU (phones) draws a pass all at once, so a mark inside one tells
-    // nothing there.
-    list.push(Cmd::Mark);
+    if target.timed {
+        // Between passes: a tiled GPU (phones) draws a pass all at once, so a mark inside one
+        // tells nothing there.
+        list.push(Cmd::Mark);
+    }
     // The solid world's depth: clouds and the hand would hide chunks behind them in the next frame.
-    if let Some((occlusion, state)) = occlusion {
-        occlusion.take_depth(state, gpu, list, target.depth, target.size, recorded.wants_depth);
+    if let Some((occlusion, state)) = depth {
+        occlusion.take_depth(state, gpu, list, depth_target, target.size, recorded.wants_depth);
     }
     list.append(&mut recorded.air);
     if !recorded.over.cmds.is_empty() {
-        list.push(Cmd::BeginPass { color: Some((target.color, None)), depth: Some((target.depth, None)) });
+        list.push(Cmd::BeginPass { color: Some((color, None)), depth: Some((depth_target, None)) });
+        list.cmds.extend(target.scissor);
         list.append(&mut recorded.over);
         list.push(Cmd::EndPass);
     }

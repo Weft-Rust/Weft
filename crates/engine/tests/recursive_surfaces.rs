@@ -14,7 +14,7 @@ use weft_engine::{
     input::Input,
     net::{EntityView, ToClient, local_pair},
 };
-use weft_render::{Backend, Cmd, CommandList, FrameInfo, Target};
+use weft_render::{Cmd, CommandList, FrameInfo, Target};
 
 fn holder(id: u64, kind: u32, pos: DVec3) -> EntityView {
     EntityView {
@@ -49,27 +49,26 @@ fn chain(game: &mut Client, gpu: &mut HeadlessGpu, tex: &GameTextures, slot: usi
     chain_after(game, gpu, tex, slot, 0.)
 }
 
-/// The frame `dt` seconds after the last: how deep its views go, the image kept at the cache
-/// boundary, and whether that image was drawn again.
-fn chain_after(game: &mut Client, gpu: &mut HeadlessGpu, tex: &GameTextures, slot: usize, dt: f64) -> (usize, Option<u32>, bool) {
-    game.update(gpu, tex, &mut Input::default(), dt);
-    let (mut early, mut recorded) = (CommandList::default(), Recorded::default());
-    game.render(gpu, &mut early, &FrameInfo { width: 512, height: 512, slot }, tex, &[], true, &mut recorded);
-    let main = &recorded.opaque;
-    let mut reference = 0u32;
-    let mut deepest = 0;
-    let mut image = None;
+/// The views one list of commands shows: how deep the ones drawn into it through the stencil
+/// go, and each one put on it as a picture, with the depth it is put at.
+struct Shown {
+    stencil: u32,
+    pictures: Vec<(u32, u32)>,
+}
+
+fn shown(gpu: &HeadlessGpu, cmds: &[Cmd]) -> Shown {
+    let mut out = Shown { stencil: 0, pictures: Vec::new() };
+    let (mut reference, mut entered) = (0u32, 0u32);
     let mut pipe = String::new();
     let mut buffer = None;
-    let mut entered = 0;
-    for cmd in &main.cmds {
+    for cmd in cmds {
         match *cmd {
             Cmd::SetPipeline(p) => pipe.clone_from(&gpu.pipeline_names[p.0 as usize - 1]),
             Cmd::StencilReference(n) => {
                 assert_eq!(reference.abs_diff(n), 1);
                 reference = n;
                 assert_eq!(reference, entered);
-                deepest = deepest.max(n);
+                out.stencil = out.stencil.max(n);
             }
             Cmd::BindBuffer { binding: 0, buffer: b, .. } => buffer = Some(b),
             Cmd::Draw { .. } if pipe == "surface enter" => {
@@ -82,45 +81,84 @@ fn chain_after(game: &mut Client, gpu: &mut HeadlessGpu, tex: &GameTextures, slo
             }
             Cmd::Draw { .. } if pipe == "surface clear" => assert!(reference > 0),
             Cmd::Draw { .. } if pipe == "surface view" => {
-                assert_eq!(reference, 2, "first and second apertures must be drawn directly");
-                let b = gpu.mapped(buffer.unwrap());
+                let b = gpu.mapped_bytes(buffer.unwrap());
                 let at = b.len() - 40;
-                image = Some(u32::from_ne_bytes(b[at..at + 4].try_into().unwrap()));
+                out.pictures
+                    .push((reference, u32::from_ne_bytes(b[at..at + 4].try_into().unwrap())));
             }
             _ => {}
         }
     }
     assert_eq!((reference, entered), (0, 0), "parent depth and stencil restored");
+    out
+}
+
+/// The commands that draw into picture `image` this frame: both of its passes.
+fn drawn_into(early: &CommandList, image: u32) -> Vec<Cmd> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for cmd in &early.cmds {
+        match *cmd {
+            Cmd::BeginPass { color: Some((Target::Texture(t), _)), .. } => inside = t.0 == image,
+            Cmd::BeginPass { .. } => inside = false,
+            Cmd::EndPass => inside = false,
+            _ if inside => out.push(*cmd),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// How many views deep the pictures and stencil levels of `cmds` go.
+fn levels(gpu: &HeadlessGpu, early: &CommandList, cmds: &[Cmd]) -> u32 {
+    let here = shown(gpu, cmds);
+    here.pictures
+        .iter()
+        .map(|&(at, image)| at + 1 + levels(gpu, early, &drawn_into(early, image)))
+        .fold(here.stencil, u32::max)
+}
+
+/// The frame `dt` seconds after the last: how deep its views go, the image kept at the cache
+/// boundary, and whether that image was drawn again.
+fn chain_after(game: &mut Client, gpu: &mut HeadlessGpu, tex: &GameTextures, slot: usize, dt: f64) -> (usize, Option<u32>, bool) {
+    game.update(gpu, tex, &mut Input::default(), dt);
+    let (mut early, mut recorded) = (CommandList::default(), Recorded::default());
+    game.render(gpu, &mut early, &FrameInfo { width: 512, height: 512, slot }, tex, &[], true, &mut recorded);
+    let main = &recorded.opaque;
+    let roots = shown(gpu, &main.cmds);
+    assert_eq!(roots.stencil, 0, "a view the player looks at straight has a target of its own");
+    // The view inside the first is drawn into its target through the stencil. The one inside
+    // that is the cache boundary: a picture again.
+    let mut image = None;
+    for &(_, root) in &roots.pictures {
+        let inside = shown(gpu, &drawn_into(&early, root));
+        for (at, boundary) in inside.pictures {
+            assert_eq!(at, 1, "the second view is drawn into the first one's target");
+            image = Some(boundary);
+        }
+    }
     let updated = early
         .cmds
         .iter()
-        .any(|cmd| matches!(*cmd,Cmd::BeginPass {color:Some((Target::Texture(t),_)),..} if Some(t.0)==image));
-    let inside = early
-        .cmds
-        .iter()
-        .filter_map(|cmd| if let Cmd::StencilReference(n) = cmd { Some(*n) } else { None })
-        .max()
-        .unwrap_or(0);
-    (deepest as usize + if image.is_some() { 1 + inside as usize } else { 0 }, image, updated)
+        .any(|cmd| matches!(*cmd, Cmd::BeginPass { color: Some((Target::Texture(t), _)), .. } if Some(t.0) == image));
+    (levels(gpu, &early, &main.cmds) as usize, image, updated)
 }
 
-/// Each direct root starts its scene by setting the scissor to its visible window.
+/// Each root starts its scene by setting the scissor to its visible window.
 fn root_widths(game: &mut Client, gpu: &mut HeadlessGpu, tex: &GameTextures) -> Vec<u32> {
     game.update(gpu, tex, &mut Input::default(), 0.);
     let (mut early, mut recorded) = (CommandList::default(), Recorded::default());
     game.render(gpu, &mut early, &FrameInfo { width: 512, height: 512, slot: 0 }, tex, &[], true, &mut recorded);
-    let mut widths = Vec::new();
-    let mut root = false;
-    for cmd in recorded.opaque.cmds {
-        match cmd {
-            Cmd::StencilReference(n) => root = n == 1,
-            Cmd::Scissor { w, .. } if root => {
-                widths.push(w);
-                root = false;
-            }
-            _ => {}
-        }
-    }
+    let main = &recorded.opaque;
+    let mut widths: Vec<u32> = shown(gpu, &main.cmds)
+        .pictures
+        .iter()
+        .filter_map(|&(_, image)| {
+            drawn_into(&early, image)
+                .iter()
+                .find_map(|cmd| if let Cmd::Scissor { w, .. } = cmd { Some(*w) } else { None })
+        })
+        .collect();
     widths.sort_unstable();
     widths
 }

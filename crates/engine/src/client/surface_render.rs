@@ -1,5 +1,7 @@
-//! Projective views render into the parent's stencil mask. Mapped views and the temporal cache use offscreen targets.
-//! Its corners are drawn with ordinary world depth so nearby geometry occludes the image.
+//! A view the player looks at straight is drawn into a color and depth target of its own. A
+//! projective view inside it renders into that target through the stencil mask. Mapped views
+//! and the temporal cache use offscreen targets.
+//! A view's corners are drawn with ordinary world depth so nearby geometry occludes the image.
 
 mod budget;
 mod fog;
@@ -19,9 +21,10 @@ use glam::{DVec3, Mat4};
 use weft_render::*;
 
 use super::Client;
-use super::record::{Lens, Stages};
+use super::record::{Air, Lens, Marks, Picture, Recorded, Shown, Stages, ViewTarget, WorldView, play};
+use super::sun_shadow::SunFit;
 use super::view_state::ViewState;
-use super::world_render::{ApertureVertex, SurfaceTerrain};
+use super::world_render::{ApertureVertex, Occlusion};
 use crate::gpu_layout::Scene;
 
 impl From<Scissor> for Cmd {
@@ -43,7 +46,6 @@ pub(super) struct SurfaceRenderer {
     seals: Seals,
     /// Scenes whose actors are loaded, as of which generation and tick.
     prepared: rustc_hash::FxHashMap<u32, (u64, u64)>,
-    pub(super) primary_body: Vec<super::entity_render::body_section::BodyBuffers>,
     pub(super) assets: Assets,
 }
 
@@ -100,7 +102,6 @@ impl SurfaceRenderer {
             passes: Vec::new(),
             seals: Seals::default(),
             prepared: Default::default(),
-            primary_body: Vec::new(),
             assets: assets.clone(),
         })
     }
@@ -117,9 +118,6 @@ impl SurfaceRenderer {
                 gpu.destroy_pipeline(p);
             }
         }
-        for buffers in &mut self.primary_body {
-            buffers.destroy(gpu);
-        }
         for pass in self.passes.drain(..) {
             pass.destroy(gpu);
         }
@@ -133,8 +131,7 @@ impl SurfaceRenderer {
             .position(|pass| !pass.taken && pass.path == path);
         let slot = found.or_else(|| {
             make.then(|| {
-                self.passes
-                    .push(Pass { path: path.to_vec(), ..Pass::default() });
+                self.passes.push(Pass::new(path));
                 self.passes.len() - 1
             })
         })?;
@@ -220,7 +217,6 @@ impl Client {
         textures: &super::GameTextures,
         main_view: &mut ViewState,
         roots: Vec<VisibleSurface>,
-        sections: &super::actor_sections::Sections,
     ) {
         let start = std::time::Instant::now();
         let warm = if super::lod::Lod::distance() > 0 { self.nearby_offscreen_surface(&roots) } else { None };
@@ -266,7 +262,7 @@ impl Client {
             let direct = node.direct;
             composites.push(CommandList::default());
             let key = (!direct).then(|| CachedView {
-                model_sections: sections.revision,
+                model_sections: self.surfaces.sections.revision,
                 first_person_body: self
                     .camera_has(crate::tag_bits::camera::HAND)
                     .then_some(self.first_person_model && !self.hide_gui && !self.dead),
@@ -317,8 +313,7 @@ impl Client {
                     .max_by_key(|t| t.updated)
                     .map(|t| gpu.texture_index(t.color))
             });
-            let resources = pass.frame(gpu, frame);
-            let (scene_buf, aperture_buf) = (resources.scene, resources.quad);
+            let aperture_buf = pass.frame(gpu, frame).quad;
             let mut quad = Quad {
                 vertices: [ApertureVertex::default(); 10],
                 size: node.parent_size.map(|n| n as f32),
@@ -331,7 +326,6 @@ impl Client {
                 clear: background,
             };
             quad.vertices[..view.aperture.len()].copy_from_slice(&view.aperture);
-            let mut opaque = CommandList::default();
             if !node.draw_world {
                 let parent = if let Some(p) = node.parent { &mut composites[p] } else { &mut *main };
                 let pipeline = if let Some(image) = cached {
@@ -344,47 +338,103 @@ impl Client {
                 aperture(parent, pipeline, aperture_buf, count);
                 continue;
             }
-            let foreign = node.remote_generation.map(|_| view.dimension);
-            let Some((fog, mut world_draws, mut translucent)) = self.record_surface_world(
-                gpu,
-                early,
-                frame,
-                textures,
-                main_view,
-                sections,
-                record::WorldView {
-                    slot,
-                    index,
-                    surface: view,
-                    size,
-                    scissor: node.scissor.into(),
-                    scene_buf,
-                    foreign,
-                    deadline,
-                    stages: record::SURFACE,
-                },
-            ) else {
+            // A scene elsewhere, or the world shown seen from another place.
+            let (shown, generation) = match node.remote_generation {
+                Some(generation) => (Shown::Scene(view.dimension), generation),
+                None => (Shown::Here, 0),
+            };
+            log::trace!(target: "surface_trace", "frame={} event=draw path={:?} main_dim={} target_dim={} generation={generation}",
+                self.surfaces.frame, view.path, self.here.world.dim, view.dimension);
+            let lens = view.lens();
+            // A view drawn into the picture of the one around it has no depth of its own to
+            // lay the air over: only one with a target has that stage.
+            let mut stages = if direct { record::VIEW } else { record::VIEW.with(Stages::AIR) };
+            let Some(record::ViewScene { scene, air, sun_depth, falls }) = self.view_scene(view, &lens, shown, size[1], stages) else {
                 continue;
             };
+            if falls {
+                stages = stages.with(Stages::PRECIPITATION);
+            }
+            // The view's own distant terrain, or the main camera's while it has none.
+            let kept = {
+                let Some((world, _)) = shown.world(&self.here.world, &self.here.entities, &self.surfaces.scenes) else { continue };
+                self.surfaces.lods.prepare(
+                    gpu,
+                    &mut self.render,
+                    &self.lod,
+                    &main_view.terrain.lod,
+                    textures,
+                    world,
+                    self.seed,
+                    &view.path,
+                    generation,
+                    &view.camera,
+                    frame,
+                    early,
+                    self.gpu_terrain.far_lod_pipeline,
+                    view.aspect,
+                    self.view_radius,
+                    deadline,
+                )
+            };
+            // Poses and animation state belong to this scene. Entity IDs and coordinates from a
+            // different dimension must never reach the primary pass.
             let pass = &mut self.surfaces.renderer.passes[slot];
-            quad.clear = fog;
-            if !direct {
+            if pass.source != Some((view.dimension, generation)) {
+                pass.forget_actors();
+                pass.source = Some((view.dimension, generation));
+            }
+            pass.view.actors.next_frame();
+            // What the player aims at through this opening.
+            let selection = self
+                .surfaces
+                .target
+                .filter(|(t, _)| !self.hide_gui && t.dim == view.dimension && view.path.as_slice() == [(self.here.world.dim, t.via)])
+                .map(|(_, hit)| (hit, crate::physics::Transform::default()));
+            let marks = selection.map(|target| Marks { target: Some(target), ..Marks::default() });
+            let picture = FrameInfo { width: size[0], height: size[1], slot: frame.slot };
+            let mut world = Recorded::default();
+            let there = self.with_pass_view(slot, |client, state| {
+                // The view's distant terrain outlives its passes, and is kept apart from them
+                // (`SurfaceLods`). The state its terrain is drawn by has it while its world is
+                // recorded.
+                std::mem::swap(client.surfaces.lods.lent(kept, &mut main_view.terrain.lod), &mut state.terrain.lod);
+                let view = WorldView {
+                    shown,
+                    lens: &lens,
+                    state,
+                    scene,
+                    air: Some(air),
+                    sun: SunFit { sun: None, far_sun: None, depth: sun_depth, near_reuse: false, near_update: None },
+                    stages,
+                    marks,
+                    posed: Some(&main_view.actors),
+                    views: Vec::new(),
+                };
+                let there = client.record_world(gpu, early, &picture, textures, view, &mut world);
+                std::mem::swap(client.surfaces.lods.lent(kept, &mut main_view.terrain.lod), &mut state.terrain.lod);
+                there
+            });
+            if !there {
+                continue;
+            }
+            let pass = &mut self.surfaces.renderer.passes[slot];
+            quad.clear = world.clear;
+            let picture = if direct {
+                Picture::Inline
+            } else {
                 let target = pass.frame(gpu, frame).texture(gpu, size);
                 target.cached = key;
                 target.updated = self.surfaces.frame;
                 target.at = clock;
                 quad.image = gpu.texture_index(target.color);
-                opaque.push(Cmd::BeginPass {
-                    color: Some((Target::Texture(target.color), Some(fog))),
-                    depth: Some((target.depth, Some(0.))),
-                });
-            }
+                Picture::Own { color: Target::Texture(target.color), depth: target.depth }
+            };
             gpu.mapped(aperture_buf)[..size_of::<Quad>()].copy_from_slice(bytemuck::bytes_of(&quad));
-            opaque.append(&mut world_draws);
             // Over all of the view, the views inside it too. One drawn to a texture is veiled
             // where the texture is put on the screen.
             if let (true, true, Some(pipeline)) = (direct, veil > 0., self.surfaces.renderer.veil) {
-                aperture(&mut translucent, pipeline, aperture_buf, count);
+                aperture(&mut world.over, pipeline, aperture_buf, count);
             }
             recorded.push(RecordedView {
                 index,
@@ -394,8 +444,9 @@ impl Client {
                 parent_scissor: node.parent_scissor.into(),
                 quad: aperture_buf,
                 count,
-                opaque,
-                translucent,
+                slot,
+                target: ViewTarget { picture, size, scissor: Some(node.scissor.into()), timed: false },
+                world,
             });
             plan.recorded(started.elapsed());
         }
@@ -414,9 +465,16 @@ impl Client {
             let index = view.index;
             views[index] = Some(view);
         }
-        let mut joined = Joined { views, inside, own: composites, texture: self.surfaces.renderer.pipeline };
+        let mut joined = Joined {
+            views,
+            inside,
+            own: composites,
+            texture: self.surfaces.renderer.pipeline,
+            occlusion: &self.render.occlusion,
+            passes: &mut self.surfaces.renderer.passes,
+        };
         for root in roots {
-            joined.put(root, main, early);
+            joined.put(root, gpu, main, early);
         }
         if let Some(holder) = warm
             && std::time::Instant::now() < start + allowance

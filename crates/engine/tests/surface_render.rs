@@ -158,6 +158,36 @@ fn coincident_exit_plane_preserves_depth_order_at_both_orientations() {
     }
 }
 
+/// `atmosphere_limit` of `sky.wgsl`: how far along a ray the depth of a pixel is. It lays the
+/// air over a finished view, and has to hold for a view cut at the plane of its opening as it
+/// does for the main camera.
+fn limit(view_proj: glam::Mat4, dir: Vec3, depth: f32) -> f32 {
+    let along = view_proj * dir.extend(0.);
+    let at_origin = view_proj.w_axis;
+    if depth <= 0. {
+        return at_origin.z / 1e-8;
+    }
+    (at_origin.z - depth * at_origin.w) / (depth * along.w - along.z).max(1e-8)
+}
+
+#[test]
+fn the_depth_of_a_pixel_gives_its_distance_in_a_cut_view_too() {
+    let cam = Camera::from_surface(&ViewPose::default()).unwrap();
+    let aspect = 1.6;
+    // Camera-relative, as the scene's matrix is: the camera stands at the origin.
+    let plane = Vec4::new(0.2, 0., -1., -4.);
+    for projection in [cam.proj(aspect) * cam.view(), cam.clipped_view_projection(aspect, plane).unwrap()] {
+        for point in [Vec3::new(0.3, -0.2, -5.), Vec3::new(-2., 1., -40.), Vec3::new(4., 6., -170.)] {
+            let clip = projection * point.extend(1.);
+            let depth = clip.z / clip.w;
+            assert!(depth > 0. && depth < 1., "{point} is drawn: {depth}");
+            let found = limit(projection, point.normalize(), depth);
+            assert!((found - point.length()).abs() < point.length() * 1e-3, "{point}: {found}");
+        }
+        assert!(limit(projection, Vec3::NEG_Z, 0.) > 1e6, "nothing drawn there: the sky is as far as it gets");
+    }
+}
+
 /// `sky::screen_rays`: the sky's shader takes the ray through the screen at (x, y) for the
 /// middle one plus x and y times the two beside it. That has to hold for a view cut at the
 /// plane of its opening, whose near plane is tilted, as it does for the main camera.

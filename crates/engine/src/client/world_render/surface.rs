@@ -3,31 +3,53 @@
 
 use super::*;
 
+/// What picking a camera's cubes from the region lists keeps for it (`Cubes::Regions`).
 #[derive(Default)]
-pub(in crate::client) struct SurfaceTerrain {
+pub(super) struct RegionDraws {
+    /// Zeroes, bound where a camera elsewhere has nothing of its own to bind.
     empty: Option<BufferId>,
-    globals: Vec<(BufferId, u32)>,
-    origins: Vec<(BufferId, u32)>,
-    draws: Vec<(BufferId, u32)>,
     records: Vec<DrawRecord>,
     /// Kept for their memory between the passes putting `records` in order.
     ordered: Vec<DrawRecord>,
     starts: Vec<u32>,
+    /// The depth of the camera's solid world as numbers, for the air laid over it, and the size
+    /// of the picture it is of. Made when first asked for: a camera with no air has none.
+    depth: Option<(BufferId, [u32; 2])>,
 }
 
-impl SurfaceTerrain {
-    pub(in crate::client) fn destroy(&mut self, gpu: &mut dyn Backend) {
-        if let Some(empty) = self.empty.take() {
-            gpu.destroy_buffer(empty);
-        }
-        for (buf, _) in self
-            .globals
-            .drain(..)
-            .chain(self.origins.drain(..))
-            .chain(self.draws.drain(..))
+impl RegionDraws {
+    pub(super) fn destroy(&mut self, gpu: &mut dyn Backend) {
+        for buffer in self
+            .empty
+            .take()
+            .into_iter()
+            .chain(self.depth.take().map(|(buffer, _)| buffer))
         {
-            gpu.destroy_buffer(buf);
+            gpu.destroy_buffer(buffer);
         }
+    }
+
+    fn empty(&mut self, gpu: &mut dyn Backend) -> BufferId {
+        *self.empty.get_or_insert_with(|| {
+            let bytes = [0u8; size_of::<crate::gpu_layout::GpuDryVolume>()];
+            let buffer = gpu.create_buffer(bytes.len() as u64, usage::STORAGE, "empty surface volume");
+            gpu.write_buffer(buffer, 0, &bytes);
+            buffer
+        })
+    }
+
+    /// Where the depth of a picture of `size` is copied to. One for every frame in flight: it
+    /// is written and read on the GPU alone, in the order the frames run.
+    pub(super) fn depth_buffer(&mut self, gpu: &mut dyn Backend, size: [u32; 2]) -> BufferId {
+        if let Some((buffer, _)) = self.depth.filter(|&(_, kept)| kept == size) {
+            return buffer;
+        }
+        if let Some((old, _)) = self.depth.take() {
+            gpu.destroy_buffer(old);
+        }
+        let buffer = gpu.create_buffer(u64::from(size[0]) * u64::from(size[1]) * 4, usage::STORAGE, "surface view depth copy");
+        self.depth = Some((buffer, size));
+        buffer
     }
 }
 
@@ -204,30 +226,31 @@ impl WorldRenderer {
         }
     }
 
-    /// The cubes within `view_radius` of `cam` and the distant terrain `lod` around them. `main`:
-    /// what the main camera's draw left this frame.
-    pub(in crate::client) fn draw_surface_terrain(
+    /// `draw` from the region lists: the cubes of `dimension` within `view_radius` of the
+    /// camera, all their layers, and the distant terrain in `state` around them. What is
+    /// translucent of them is left for `draw_translucent`, as the table's draw leaves it.
+    pub(super) fn draw_regions(
         &self,
+        state: &mut TerrainView,
         gpu: &mut dyn Backend,
         opaque: &mut CommandList,
-        translucent: &mut CommandList,
-        storage: &mut SurfaceTerrain,
-        main: &TerrainView,
-        lod: &LodGpu,
         slot: usize,
+        lens: &crate::client::record::Lens,
         scene: BufferId,
-        cam: &Camera,
+        dimension: u32,
         view_radius: i32,
-        foreign_dimension: Option<u32>,
-        view_proj: Mat4,
     ) {
-        // The structures' places and turns are the ones the main camera's draw wrote this frame.
-        let Some((_, _, _, offsets, _, rotations, _)) = main.buffers else { return };
+        let Cubes::Regions(kept) = &mut state.cubes else { return };
+        state.bound = None;
+        state.runs.clear();
+        state.translucent = 0;
+        let (cam, lod) = (&lens.cam, &state.lod);
+        let foreign_dimension = (dimension != self.primary_dimension).then_some(dimension);
         let radius = view_radius.max(lod.half as i32);
         let eye = cam.pos.floor().as_ivec3() >> 4i32;
         let fraction = (cam.pos - (eye * 16).as_dvec3()).as_vec3();
-        let planes = frustum_planes(view_proj);
-        let records = &mut storage.records;
+        let planes = frustum_planes(lens.culling);
+        let records = &mut kept.records;
         records.clear();
         let side = (16 << REGION) as f32;
         let region_visible = |region: IVec3| {
@@ -278,7 +301,8 @@ impl WorldRenderer {
                 }
             }
         }
-        lod.records(cam, eye, &planes, |_, _, _| false, |record, _| records.push(record));
+        state.lod_drawn = lod.records(cam, eye, &planes, |_, _, _| false, |record, _| records.push(record));
+        (state.drawn, state.faces_drawn) = (records.len() as u32, 0);
         if records.is_empty() && lod.far.is_empty() {
             return;
         }
@@ -293,7 +317,7 @@ impl WorldRenderer {
             (2, _) => 16 * pages + 1,
             (layer, kind) => (layer as usize * 4 + kind as usize) * pages + d.2 as usize,
         };
-        let starts = &mut storage.starts;
+        let starts = &mut kept.starts;
         starts.clear();
         starts.resize(16 * pages + 3, 0);
         for d in records.iter() {
@@ -303,7 +327,7 @@ impl WorldRenderer {
             starts[i] += starts[i - 1];
         }
         let (tiles, cubes) = (starts[16 * pages] as usize, starts[16 * pages + 1] as usize);
-        let ordered = &mut storage.ordered;
+        let ordered = &mut kept.ordered;
         ordered.clear();
         ordered.extend_from_slice(records);
         for d in records.iter() {
@@ -314,19 +338,25 @@ impl WorldRenderer {
         std::mem::swap(records, ordered);
         records[tiles..cubes].sort_unstable_by_key(|d| (d.2, d.5.length_squared().to_bits()));
         records[cubes..].sort_unstable_by_key(|d| (std::cmp::Reverse(d.5.length_squared().to_bits()), d.0, d.2));
+        let n = records.len() as u32;
         // The main observer's dry hulls and shader-pack shadow volume are camera-relative.
         // Empty auxiliaries keep an unrelated hull or identically placed cube out of this view.
-        let empty = *storage.empty.get_or_insert_with(|| {
-            let bytes = [0u8; size_of::<crate::gpu_layout::GpuDryVolume>()];
-            let buffer = gpu.create_buffer(bytes.len() as u64, usage::STORAGE, "empty surface volume");
-            gpu.write_buffer(buffer, 0, &bytes);
-            buffer
-        });
-        let n = records.len() as u32;
+        let empty = kept.empty(gpu);
+        let records = &kept.records;
+        while state.globals.len() < gpu.frames_in_flight() {
+            state
+                .globals
+                .push(gpu.create_buffer(size_of::<Globals>() as u64, usage::STORAGE | usage::HOST, "globals"));
+        }
+        let gbuf = state.globals[slot];
         let buf = crate::gpu_layout::frame_buffer;
-        let gbuf = buf(gpu, &mut storage.globals, slot, 1, size_of::<Globals>() as u64, usage::STORAGE, "surface globals");
-        let origins = buf(gpu, &mut storage.origins, slot, n, 16, usage::STORAGE, "surface origins");
-        let indirect = buf(gpu, &mut storage.draws, slot, n, 20, usage::INDIRECT | usage::STORAGE, "surface draws");
+        let origins = buf(gpu, &mut state.origins, slot, n, 16, usage::STORAGE, "origins");
+        let indirect = buf(gpu, &mut state.indirect, slot, n, 20, usage::INDIRECT | usage::STORAGE, "indirect");
+        // No structure is drawn from here: the world's own place and turn alone (index 0).
+        let offsets = buf(gpu, &mut state.offsets, slot, 1, 16, usage::STORAGE, "frame offsets");
+        gpu.mapped(offsets)[..16].fill(0);
+        let rotations = buf(gpu, &mut state.rotations, slot, 1, 16, usage::STORAGE, "body rotations");
+        gpu.mapped(rotations)[..16].copy_from_slice(bytemuck::bytes_of(&glam::Quat::IDENTITY.to_array()));
         let kinds = crate::content::content().tint_kinds.len();
         let empty_tile = (self.biome_table.len() / kinds) as u32 + self.tint_tiles * self.tint_tiles * 256;
         let globals = Globals {
@@ -348,56 +378,35 @@ impl WorldRenderer {
             let args = DrawIndexedArgs { first_instance: i as u32, ..record.3 };
             bytes.copy_from_slice(bytemuck::bytes_of(&args));
         }
-        let mask = lod.mask(self.empty_lod_mask);
+        let bound = Bound {
+            globals: gbuf,
+            origins,
+            indirect,
+            offsets,
+            scene,
+            rotations,
+            dry: empty,
+            solid: empty,
+            no_air: empty,
+            opaque_air: true,
+            lod_mask: lod.mask(self.empty_lod_mask),
+            sun_depth: state.sun_depth,
+            dimension,
+        };
         let mut first = 0;
         for group in records.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
             let (kind, layer, page, ..) = group[0];
-            let (pipe, data) = self.pipe_of(kind, layer, page);
-            let list = if layer == 2 { &mut *translucent } else { &mut *opaque };
-            self.bind_world(
-                list,
-                pipe,
-                data,
-                origins,
-                gbuf,
-                offsets,
-                scene,
-                rotations,
-                empty,
-                mask,
-                main.sun_depth,
-                foreign_dimension.unwrap_or(self.primary_dimension),
-            );
-            list.bind(crate::gpu_layout::bind::world::SOLID, empty);
-            list.bind(crate::gpu_layout::bind::world::CLOUD_CELLS, empty);
-            list.bind(crate::gpu_layout::bind::world::RAIN_DEPTH, empty);
-            list.bind(crate::gpu_layout::bind::world::RAIN_COVER, empty);
-
-            list.push(Cmd::DrawIndexedIndirect { buffer: indirect, offset: first * 20, count: group.len() as u32 });
-            first += group.len() as u64;
+            if layer != 2 {
+                state.translucent = state.runs.len() + 1;
+            }
+            state
+                .runs
+                .push((kind, layer, page, first, group.len() as u32));
+            first += group.len() as u32;
         }
-        for (water, list) in [(false, opaque), (true, translucent)] {
-            self.far_lod
-                .draw(list, &lod.far, &lod.draw, eye, water, |list, pipe, buffer| {
-                    self.bind_world(
-                        list,
-                        pipe,
-                        buffer,
-                        origins,
-                        gbuf,
-                        offsets,
-                        scene,
-                        rotations,
-                        empty,
-                        mask,
-                        main.sun_depth,
-                        foreign_dimension.unwrap_or(self.primary_dimension),
-                    );
-                    list.bind(crate::gpu_layout::bind::world::SOLID, empty);
-                    list.bind(crate::gpu_layout::bind::world::CLOUD_CELLS, empty);
-                    list.bind(crate::gpu_layout::bind::world::RAIN_DEPTH, empty);
-                    list.bind(crate::gpu_layout::bind::world::RAIN_COVER, empty);
-                });
-        }
+        state.bound = Some(bound);
+        self.emit(&bound, &state.runs[..state.translucent], opaque);
+        self.far_lod
+            .draw(opaque, &lod.far, &lod.draw, eye, false, |list, pipe, buffer| self.bind_run(&bound, list, pipe, buffer, origins));
     }
 }

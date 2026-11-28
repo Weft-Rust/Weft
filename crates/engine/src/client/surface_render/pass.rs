@@ -20,7 +20,6 @@ pub(super) struct Quad {
 }
 
 pub(super) struct SurfaceFrame {
-    pub(super) scene: BufferId,
     pub(super) quad: BufferId,
     pub(super) target: Option<ViewTexture>,
 }
@@ -50,7 +49,6 @@ pub(super) struct CachedView {
 
 impl SurfaceFrame {
     pub(super) fn destroy(self, gpu: &mut dyn Backend) {
-        gpu.destroy_buffer(self.scene);
         gpu.destroy_buffer(self.quad);
         if let Some(t) = self.target {
             gpu.destroy_texture(t.color);
@@ -79,10 +77,11 @@ pub(super) struct Pass {
     pub(super) used: u64,
     pub(super) taken: bool,
     pub(super) frames: Vec<Option<SurfaceFrame>>,
-    pub(super) terrain: SurfaceTerrain,
-    pub(super) actors: crate::client::entity_render::ActorView,
-    pub(super) body: Vec<crate::client::entity_render::body_section::BodyBuffers>,
-    pub(super) weather: crate::client::weather::WeatherView,
+    /// What the renderers keep for the view's camera, as they do for the main one. Its cubes
+    /// are picked from the region lists (`Pass::new`); its distant terrain is kept with
+    /// `SurfaceLods`, which a pass does not outlive, and is here only while a frame is recorded.
+    pub(super) view: ViewState,
+    /// The scene its actors are of.
     pub(super) source: Option<(u32, u64)>,
     /// Whether a plan has had it yet; whether the last one had room for it, for how many
     /// seconds that has been so, and how far fog has closed over it.
@@ -93,6 +92,11 @@ pub(super) struct Pass {
 }
 
 impl Pass {
+    /// What the view along `path` keeps, before it is first drawn.
+    pub(super) fn new(path: &[(u32, u64)]) -> Self {
+        Pass { path: path.to_vec(), view: ViewState::elsewhere(), ..Pass::default() }
+    }
+
     /// Follows what the plan decided, a frame of `dt` seconds on. `drawn`: the view's scene is
     /// drawn this frame; otherwise fog fills it, and clears from it once the scene is.
     pub(super) fn follow(&mut self, wanted: bool, drawn: bool, dt: f32) {
@@ -115,26 +119,21 @@ impl Pass {
     }
 
     pub(super) fn forget_actors(&mut self) {
-        self.actors.forget();
+        self.view.actors.forget();
         self.source = None;
     }
 
     pub(super) fn destroy(mut self, gpu: &mut dyn Backend) {
-        self.actors.destroy(gpu);
         for resources in self.frames.into_iter().flatten() {
             resources.destroy(gpu);
         }
-        self.terrain.destroy(gpu);
-        self.weather.destroy(gpu);
-        for buffers in &mut self.body {
-            buffers.destroy(gpu);
-        }
+        self.view.terrain.destroy(gpu);
+        self.view.destroy(gpu);
     }
 
     pub(super) fn frame(&mut self, gpu: &mut dyn Backend, frame: &FrameInfo) -> &mut SurfaceFrame {
         self.frames.resize_with(gpu.frames_in_flight(), || None);
         self.frames[frame.slot].get_or_insert_with(|| SurfaceFrame {
-            scene: gpu.create_buffer(size_of::<Scene>() as u64, usage::STORAGE | usage::HOST, "surface scene"),
             quad: gpu.create_buffer(size_of::<Quad>() as u64, usage::STORAGE | usage::HOST, "surface aperture"),
             target: None,
         })

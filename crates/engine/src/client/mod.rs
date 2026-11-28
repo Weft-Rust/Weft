@@ -57,7 +57,7 @@ use crate::ui::text::{Arg, Msg};
 use crate::world::{GameMode, Pose};
 pub use client_dim::ClientDim;
 use entity_render::EntityRenderer;
-use record::{Lens, Marks, Recorded, Stages, WorldView};
+use record::{Lens, Marks, Recorded, Shown, Stages, WorldView};
 use sun_shadow::SunFit;
 use textures::GameTextures;
 pub use view_state::ViewState;
@@ -3443,16 +3443,25 @@ impl Client {
         log::trace!(target: "surface_trace", "frame={} event=frame main_dim={} eye={:?} body={:?} surfaces={} visible={}",
             self.surfaces.frame, self.here.world.dim, lens.cam.pos, self.player.pos, self.surfaces.views.len(), views.len());
         let marks = Some(self.marks(signs));
+        // What the openings cut of the actors this frame, for every camera that draws them.
+        self.surfaces.sections = self.actor_sections();
         self.with_main_view(|client, state| {
-            client.record_world(
-                gpu,
-                early,
-                frame,
-                textures,
-                WorldView { lens: &lens, state, scene, sun, stages: Stages::MAIN, marks, views },
-                recorded,
-            );
+            let view = WorldView {
+                shown: Shown::Here,
+                lens: &lens,
+                state,
+                scene,
+                air: None,
+                sun,
+                stages: Stages::MAIN,
+                marks,
+                posed: None,
+                views,
+            };
+            client.record_world(gpu, early, frame, textures, view, recorded);
         });
+        // The frame's own passes are told apart in the GPU's times: here its world ends.
+        recorded.over.push(weft_render::Cmd::Mark);
         self.here.world.finish_lod_frame();
         for remote in self.surfaces.scenes.values_mut() {
             remote.world.finish_lod_frame();
@@ -3657,10 +3666,13 @@ impl Client {
         }
     }
 
-    /// The world as `view` sees it, the stages it names.
-    /// Its solid part is `list`; `after` is what is drawn over it once the depth of the solid world
-    /// has been taken for the next frame's occlusion culling: the sky, clouds, translucent
-    /// things, particles, weather and the hand, none of which hide what is behind them for good.
+    /// The world as `view` sees it, the stages it names, into `recorded`: `record::play` puts
+    /// that in the camera's target. Its solid part is `opaque`; `over` is what is drawn over it
+    /// once the depth of the solid world has been taken: the sky, clouds, translucent things,
+    /// particles, weather and the hand, none of which hide what is behind them for good.
+    /// `frame`: the size of the picture the world is drawn into, and the frame's slot.
+    /// The main camera's world and that of every view through a surface are recorded here.
+    /// Whether the scene `view` shows is there to record: one elsewhere may have closed.
     fn record_world(
         &mut self,
         gpu: &mut dyn Backend,
@@ -3669,22 +3681,28 @@ impl Client {
         textures: &GameTextures,
         view: WorldView,
         recorded: &mut Recorded,
-    ) {
-        let WorldView { lens, state, mut scene, sun, stages, marks, views } = view;
-        let Recorded { clear, opaque: list, air, over: after, wants_depth } = recorded;
+    ) -> bool {
+        let WorldView { shown, lens, state, mut scene, air, sun, stages, marks, posed, views } = view;
+        let stages = shown.stages(stages);
+        let Recorded { clear, opaque: list, air: air_fill, over: after, wants_depth } = recorded;
         list.clear();
         after.clear();
-        *clear = self.fog_color();
+        *clear = scene.fog_color;
+        *wants_depth = false;
         let SunFit { sun, far_sun, depth, near_reuse, near_update } = sun;
         let cam = lens.cam;
-        while state.scene_bufs.len() < gpu.frames_in_flight() {
-            state.scene_bufs.push(gpu.create_buffer(
-                size_of::<Scene>() as u64,
-                weft_render::usage::STORAGE | weft_render::usage::HOST,
-                "scene",
-            ));
-        }
-        let scene_buf = state.scene_bufs[frame.slot];
+        // The time of the world shown, with the fraction of its current tick; the ticks its
+        // entities' effects end by; and the weather it is held to, if any.
+        let (ticks, now, forced) = match shown {
+            Shown::Here => (self.smooth_time(), self.ticks(), self.here.weather_override),
+            Shown::Scene(dim) => {
+                let Some(remote) = self.surfaces.scenes.get(&dim) else { return false };
+                let fraction = remote.clock_received.elapsed().as_secs_f64().min(1.0) * remote.rate as f64;
+                (remote.world.time as f64 + fraction, remote.world.ticks, u16::try_from(remote.weather()).ok())
+            }
+        };
+        let scene_buf = state.scene_buf(gpu, frame.slot);
+        let body_tick = self.anim_tick();
         // Opaque blocks, then entities and cutout particles, then what is seen through:
         // translucent blocks, cracks and gizmo fills, blended particles, and the hand.
         let frames: Vec<(u64, physics::Transform)> = self
@@ -3692,7 +3710,7 @@ impl Client {
             .entities
             .iter()
             .filter(|(_, e)| stages.has(Stages::STRUCTURES) && e.structure.is_some())
-            .map(|(&id, e)| (id, e.place_at(self.anim_tick())))
+            .map(|(&id, e)| (id, e.place_at(body_tick)))
             .collect();
         // The world's light on each, as the server worked it out when it got there.
         let lights: rustc_hash::FxHashMap<(u64, IVec3), u32> = frames
@@ -3708,8 +3726,23 @@ impl Client {
             })
             .collect();
         if stages.has(Stages::TERRAIN) {
-            self.render
-                .draw(&mut state.terrain, gpu, list, early, frame, lens, scene_buf, &self.lod, &frames, &lights, &dry, depth);
+            let Some((world, _)) = shown.world(&self.here.world, &self.here.entities, &self.surfaces.scenes) else { return false };
+            self.render.draw(
+                &mut state.terrain,
+                gpu,
+                list,
+                early,
+                frame,
+                lens,
+                scene_buf,
+                world.dim,
+                self.view_radius,
+                &self.lod,
+                &frames,
+                &lights,
+                &dry,
+                depth,
+            );
         }
         if stages.has(Stages::SUN_CAST) {
             // The distant terrain the maps were drawn from has changed. Only the camera that
@@ -3741,11 +3774,24 @@ impl Client {
         late.clear();
         // The sky fills what the opaque world left, and translucent things are seen against it.
         let overlays = if stages.has(Stages::OVERLAY) { self.overlays(textures) } else { Vec::new() };
-        let ticks = self.smooth_time();
-        let weather_ticks = ticks - self.here.world.time as f64 + self.here.world.ticks as f64;
-        let weather = self.weather_field(weather_ticks);
-        let environment = &self.environment.values;
+        // The player's eye: where the horizon's dark lower half starts to show goes by it.
+        let eye_y = if posed.is_none() { self.camera().pos.y } else { cam.pos.y };
+        let primary = self.render_camera();
+        let first_person = self.camera_has(crate::tag_bits::camera::HAND);
+        let has_body = self.camera_has(crate::tag_bits::camera::BODY);
+        let alive = self.alive();
+        let Some((world, entities)) = shown.world(&self.here.world, &self.here.entities, &self.surfaces.scenes) else { return false };
+        let weather_ticks = ticks - world.time as f64 + world.ticks as f64;
+        let weather = crate::weather::WeatherField::new(content(), world.dim, self.seed, weather_ticks, forced);
+        let (environment, weights) = match &air {
+            Some(air) => (&air.values, &air.sky),
+            None => (&self.environment.values, &self.environment.sky),
+        };
+        // What strikes in the world the player is in: a scene elsewhere is sent none.
+        let no_lightning = lightning::LightningEffects::default();
+        let lightning = if shown == Shown::Here { &self.here.lightning } else { &no_lightning };
         let world_depth = (stages.has(Stages::SKY)
+            && stages.has(Stages::AIR)
             && self.sky.has_atmosphere()
             && weather.clouds.is_some()
             && environment.cloud_opacity > 0.0
@@ -3756,7 +3802,6 @@ impl Client {
                     .terrain
                     .capture_buffer(gpu, [frame.width, frame.height])
             });
-        let eye_y = self.camera().pos.y;
         let mut atmosphere = None;
         if stages.has(Stages::SKY) {
             let (cloud, laid) = self.sky.draw(
@@ -3767,17 +3812,16 @@ impl Client {
                 lens,
                 scene_buf,
                 world_depth,
-                &self.here.world,
+                world,
                 ticks,
                 weather,
-                self.render.occlusion.has_pyramid(),
+                state.terrain.depth_levels(&self.render.occlusion),
                 scene.cloud_lod[1].min(environment.cloud_fog_end),
                 eye_y,
-                &self.environment.values,
-                &self.here.lightning,
-                &self.environment.sky,
+                environment,
+                lightning,
+                weights,
                 &overlays,
-                true,
             );
             scene.cloud = cloud;
             atmosphere = laid;
@@ -3794,54 +3838,89 @@ impl Client {
                 .draw_translucent(&state.terrain, &mut late, &cam, atmosphere.as_ref());
         }
         if stages.has(Stages::WAKE) {
-            let tick = self.anim_tick();
             self.wake_render
-                .draw(&mut state.wake, gpu, &mut late, frame.slot, &cam, scene_buf, tick);
+                .draw(&mut state.wake, gpu, &mut late, frame.slot, &cam, scene_buf, body_tick);
         }
-        let (gizmo_lines, gizmo_fills) = if marks.is_some() { (&self.gizmo_lines[..], &self.gizmo_fills[..]) } else { (&[][..], &[][..]) };
-        let Marks { hand, target, placement, cracks, signs } = marks.unwrap_or_default();
-        let alive = self.alive();
-        let has_body = self.camera_has(crate::tag_bits::camera::BODY);
-        let own_shadow = alive && sun.is_some() && self.camera_has(crate::tag_bits::camera::HAND);
-        let me = (alive && (has_body || hand.is_some() || own_shadow)).then_some(&self.me);
-        let world = &self.here.world;
+        let gizmos = marks.as_ref().is_some_and(|marks| marks.gizmos);
+        let (gizmo_lines, gizmo_fills) = if gizmos { (&self.gizmo_lines[..], &self.gizmo_fills[..]) } else { (&[][..], &[][..]) };
+        let marked = marks.is_some();
+        let Marks { hand, target, placement, cracks, signs, gizmos: _ } = marks.unwrap_or_default();
         let light = |p: DVec3| world.light_shown_at(p);
         let mut hand_late = std::mem::take(&mut self.hand_late);
         hand_late.clear();
-        let body_tick = self.anim_tick();
-        let now = self.ticks();
-        let sections = self.actor_sections();
+        let sections = &self.surfaces.sections;
         let mut guests =
-            sections.guests(self.here.world.dim, self.here.world.dim, self.player_id, &self.me, &self.here.entities, &self.surfaces.scenes);
-        let mut local_images = Vec::new();
-        if me.is_some() && hand.as_ref().is_some_and(|h| h.body) {
-            let eye = DVec3::from_array(cam.view_pose().eye);
-            guests.retain(|&(id, _, half)| {
-                if id != self.player_id {
-                    return true;
+            sections.guests(world.dim, self.here.world.dim, self.player_id, &self.me, &self.here.entities, &self.surfaces.scenes);
+        // The halves of the player's own body that this camera shows as cut by an opening, and
+        // whether each is seen from where the player's eye is: they are drawn from the body the
+        // eye's camera posed, and not again as an actor.
+        let mut images = Vec::new();
+        let own_shadow = posed.is_none() && alive && sun.is_some() && first_person;
+        let me = match posed {
+            // The player's eye. Its own body shows as the camera's mode has it.
+            None => {
+                let me = (alive && (has_body || hand.is_some() || own_shadow)).then_some(&self.me);
+                if me.is_some() && hand.as_ref().is_some_and(|h| h.body) {
+                    let eye = DVec3::from_array(cam.view_pose().eye);
+                    guests.retain(|&(id, _, half)| {
+                        if id != self.player_id {
+                            return true;
+                        }
+                        let same_eye = half.map_point(self.me.pos, eye).distance_squared(eye) < 1e-8;
+                        images.push((half, same_eye));
+                        false
+                    });
                 }
-                let same_eye = half.map_point(self.me.pos, eye).distance_squared(eye) < 1e-8;
-                local_images.push((half, same_eye));
-                false
-            });
-        }
-        if stages.has(Stages::ACTORS) {
+                me
+            }
+            // Another camera: the player is one more actor of the world they are in, but for
+            // the halves an opening cuts.
+            Some(posed) => {
+                let eye = DVec3::from_array(primary.view_pose().eye);
+                let mut use_body = |half: actor_sections::Half| {
+                    let matches_eye = first_person && half.map_point(self.me.pos, eye).distance_squared(cam.pos) < 1e-8;
+                    if posed.has_crossing_body() {
+                        images.push((half, matches_eye));
+                        true
+                    } else {
+                        matches_eye
+                    }
+                };
+                let me = (shown == Shown::Here
+                    && !sections
+                        .source(world.dim, self.player_id)
+                        .is_some_and(&mut use_body))
+                .then_some(&self.me);
+                guests.retain(|&(id, _, half)| id != self.player_id || !use_body(half));
+                me
+            }
+        };
+        // The blocks that move are the world's own: a scene elsewhere sends none.
+        let mut no_blocks = FxHashMap::default();
+        let blocks = if shown == Shown::Here { &mut self.here.showing_blocks } else { &mut no_blocks };
+        // Posing the actors of a camera that has none in sight costs what drawing them saves.
+        let any = marked
+            || !entities.is_empty()
+            || !blocks.is_empty()
+            || !guests.is_empty()
+            || me.is_some_and(|e| e.pos.distance_squared(cam.pos) < 160.0 * 160.0);
+        if stages.has(Stages::ACTORS) && any {
             self.entity_render.draw(
                 &mut state.actors,
                 gpu,
                 list,
                 frame,
                 lens,
-                actor_sections::ViewActors { sections: &sections, dimension: self.here.world.dim, guests: &guests, sun_depth: None },
+                actor_sections::ViewActors { sections, dimension: world.dim, guests: &guests, sun_depth: depth },
                 now,
-                &self.here.entities,
-                &self.here.showing_blocks,
+                entities,
+                blocks,
                 body_tick,
                 me,
                 hand,
                 textures,
                 &light,
-                &|p: IVec3| self.here.world.biome_at(p),
+                &|p: IVec3| world.biome_at(p),
                 &scene,
                 scene_buf,
                 target,
@@ -3865,29 +3944,29 @@ impl Client {
         }
         if stages.has(Stages::BODY_SECTIONS) {
             self.entity_render.draw_section_images(
-                &state.actors,
+                posed.unwrap_or(&state.actors),
                 gpu,
                 list,
-                &mut self.surfaces.renderer.primary_body,
+                &mut state.body,
                 frame.slot,
                 scene_buf,
                 textures.glow_buffer(),
-                &sections,
-                &local_images,
+                sections,
+                &images,
                 self.me.pos,
-                cam.pos,
+                primary.pos,
                 cam.pos,
                 &light,
             );
         }
         if stages.has(Stages::VIEWS) {
-            self.draw_surfaces(gpu, early, list, frame, textures, state, views, &sections);
+            self.draw_surfaces(gpu, early, list, frame, textures, state, views);
         }
-        self.surfaces.sections = sections;
         if stages.has(Stages::PARTICLES) {
             self.particles.draw(list, &mut late, scene_buf);
         }
         if stages.has(Stages::PRECIPITATION) {
+            let Some((world, _)) = shown.world(&self.here.world, &self.here.entities, &self.surfaces.scenes) else { return false };
             self.weather_render.draw(
                 &mut state.weather,
                 gpu,
@@ -3895,7 +3974,7 @@ impl Client {
                 frame,
                 &cam,
                 scene_buf,
-                &self.here.world,
+                world,
                 weather,
                 weather_ticks,
                 self.frame_dt,
@@ -3907,11 +3986,11 @@ impl Client {
         after.append(&mut late);
         after.append(&mut hand_late);
         (self.late, self.hand_late) = (late, hand_late);
-        after.push(weft_render::Cmd::Mark);
         *wants_depth = world_depth.is_some();
         if stages.has(Stages::SKY) {
-            state.sky.sample_atmosphere(air);
+            state.sky.sample_atmosphere(air_fill);
         }
+        true
     }
 
     /// Joined, alive and in a mode that acts on the world.
@@ -3946,7 +4025,7 @@ impl Client {
             .placement_preview
             .filter(|(frame, _, _)| self.target.is_some_and(|hit| hit.frame == *frame))
             .map(|(_, p, part)| (p, part));
-        Marks { hand, target, placement, cracks, signs }
+        Marks { hand, target, placement, cracks, signs, gizmos: true }
     }
 
     pub fn fog_color(&self) -> [f32; 4] {

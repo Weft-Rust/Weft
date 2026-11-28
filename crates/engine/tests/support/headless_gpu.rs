@@ -17,6 +17,14 @@ pub struct HeadlessGpu {
     pub written: u64,
 }
 
+impl HeadlessGpu {
+    /// What a buffer holds, as far as it was written.
+    #[allow(dead_code)]
+    pub fn mapped_bytes(&self, id: BufferId) -> &[u8] {
+        &self.buffers[id.0 as usize].1
+    }
+}
+
 impl Backend for HeadlessGpu {
     fn gpu_times(&self) -> &[f32] {
         &self.gpu_ms

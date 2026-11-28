@@ -8,8 +8,7 @@ mod projection;
 mod surface;
 pub use projection::{ApertureVertex, clip_aperture, select_apertures};
 pub(crate) use projection::{clip_polygon, projected_apertures, signed_area};
-pub(super) use surface::SurfaceTerrain;
-use surface::TerrainMeshes;
+use surface::{RegionDraws, TerrainMeshes};
 
 use glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
 use rayon::prelude::*;
@@ -383,7 +382,7 @@ impl Solid {
 }
 
 /// What `WorldRenderer` keeps for one camera: its distant terrain, the buffers a frame's draws
-/// read once the frame is recorded, the depth of its last frame, and what `draw` leaves for
+/// read once the frame is recorded, how its cubes are picked, and what `draw` leaves for
 /// `draw_translucent` and the sun's maps. The meshes, the pipelines and the tables are the
 /// renderer's, the same whatever the camera.
 #[derive(Default)]
@@ -398,37 +397,98 @@ pub struct TerrainView {
     rotations: Vec<(BufferId, u32)>,
     dry_volumes: Vec<(BufferId, u32)>,
     indirect: Vec<(BufferId, u32)>,
-    /// The draws `CubeTable::cull` makes for this camera.
-    table: TableDraws,
-    /// Its last frame's depth, for not drawing what that shows to be behind something.
-    occlusion: LastDepth,
+    /// How the cubes this camera sees are picked. `draw` goes by it: the state it is handed
+    /// says which way the cubes are drawn.
+    cubes: Cubes,
     /// Of the last `draw`: its runs (kind, layer, page, first record, records).
     runs: Vec<(u8, u8, u32, u32, u32)>,
-    /// Of the last `draw`: where its translucent draws start in `runs`, and the buffers
-    /// they use (globals, origins, indirect, offsets, the frame's scene).
+    /// Of the last `draw`: where its translucent draws start in `runs`, and what they bind.
     translucent: usize,
-    buffers: Option<(BufferId, BufferId, BufferId, BufferId, BufferId, BufferId, BufferId)>,
+    bound: Option<Bound>,
     pub drawn: u32,
     pub faces_drawn: u64,
     /// Distant terrain quads drawn, before the occlusion test.
     pub lod_drawn: u64,
 }
 
+/// The two ways a camera's cubes are picked, each with what it keeps for the camera.
+enum Cubes {
+    /// By the cube table, on the GPU, with what the camera's last frame shows to be hidden left
+    /// out: for the camera the world's cubes are loaded and meshed around.
+    Table {
+        /// The draws `CubeTable::cull` makes for this camera.
+        table: TableDraws,
+        /// Its last frame's depth, for not drawing what that shows to be behind something.
+        occlusion: LastDepth,
+    },
+    /// By the list of each region of meshes, on the CPU, in this dimension or in a scene's: for
+    /// a camera that stands elsewhere (a view through a surface).
+    Regions(RegionDraws),
+}
+
+impl Default for Cubes {
+    fn default() -> Self {
+        Cubes::Table { table: TableDraws::default(), occlusion: LastDepth::default() }
+    }
+}
+
+/// What the runs of a `draw` bind, for `draw_translucent` and the sun's maps after it.
+#[derive(Clone, Copy)]
+struct Bound {
+    globals: BufferId,
+    origins: BufferId,
+    indirect: BufferId,
+    offsets: BufferId,
+    scene: BufferId,
+    rotations: BufferId,
+    dry: BufferId,
+    /// Which blocks around the camera are solid, for shader packs.
+    solid: BufferId,
+    /// Stands where the caches of the air are bound while there are none: the shader needs a
+    /// valid descriptor even when the grid stride is zero.
+    no_air: BufferId,
+    /// The solid part binds it there too: its lists run inside those of another camera, after
+    /// what that one bound.
+    opaque_air: bool,
+    /// Where the camera's distant terrain gives way to cubes.
+    lod_mask: BufferId,
+    /// The sun's maps the camera's scene reads.
+    sun_depth: Option<BufferId>,
+    /// Whose table of drawn cubes.
+    dimension: u32,
+}
+
 impl TerrainView {
+    /// The state of a camera whose cubes are picked from the region lists (`Cubes::Regions`).
+    pub(in crate::client) fn regions() -> Self {
+        Self { cubes: Cubes::Regions(RegionDraws::default()), ..Self::default() }
+    }
+
     /// Prepare the depth copy before recording the atmosphere's draw.
     pub fn capture_buffer(&mut self, gpu: &mut dyn Backend, size: [u32; 2]) -> BufferId {
-        self.occlusion.capture_buffer(gpu, size)
+        match &mut self.cubes {
+            Cubes::Table { occlusion, .. } => occlusion.capture_buffer(gpu, size),
+            Cubes::Regions(regions) => regions.depth_buffer(gpu, size),
+        }
+    }
+
+    /// Whether the depth copied for this camera has its smaller copies after it, for what
+    /// reads it to know: the levels `occlusion` culls by, where the camera's cubes are culled so.
+    pub(super) fn depth_levels(&self, occlusion: &Occlusion) -> bool {
+        matches!(self.cubes, Cubes::Table { .. }) && occlusion.has_pyramid()
     }
 
     /// Depth from before a camera cut cannot occlude either cubes or LOD tiles.
     pub(super) fn forget_depth(&mut self) {
-        self.occlusion.now = None;
-        self.occlusion.last = None;
+        if let Cubes::Table { occlusion, .. } = &mut self.cubes {
+            occlusion.now = None;
+            occlusion.last = None;
+        }
     }
 
-    /// Frees its buffers. The distant terrain is the renderer's to take back
-    /// (`WorldRenderer::release_view`).
-    fn destroy(&mut self, gpu: &mut dyn Backend) {
+    /// Frees its buffers. Distant terrain kept here between frames is the renderer's to take
+    /// back first (`WorldRenderer::release_view`).
+    pub(in crate::client) fn destroy(&mut self, gpu: &mut dyn Backend) {
         for b in self.globals.drain(..) {
             gpu.destroy_buffer(b);
         }
@@ -439,17 +499,23 @@ impl TerrainView {
             .chain(self.offsets.drain(..))
             .chain(self.rotations.drain(..))
             .chain(self.dry_volumes.drain(..))
-            .chain(self.table.buckets.drain(..))
-            .chain(self.table.views.drain(..))
         {
             gpu.destroy_buffer(b);
         }
-        if let Some(o) = self.table.out.take() {
-            gpu.destroy_buffer(o.draws);
-            gpu.destroy_buffer(o.origins);
-        }
-        if let Some((b, ..)) = self.occlusion.depths.take() {
-            gpu.destroy_buffer(b);
+        match &mut self.cubes {
+            Cubes::Table { table, occlusion } => {
+                for (b, _) in table.buckets.drain(..).chain(table.views.drain(..)) {
+                    gpu.destroy_buffer(b);
+                }
+                if let Some(o) = table.out.take() {
+                    gpu.destroy_buffer(o.draws);
+                    gpu.destroy_buffer(o.origins);
+                }
+                if let Some((b, ..)) = occlusion.depths.take() {
+                    gpu.destroy_buffer(b);
+                }
+            }
+            Cubes::Regions(regions) => regions.destroy(gpu),
         }
     }
 }
@@ -1182,9 +1248,41 @@ impl WorldRenderer {
         (GpuMesh { slots: [u32::MAX; 6], faces, face_counts, quads, quad_counts }, sorted)
     }
 
+    /// The solid part of the cubes and the distant terrain `lens` sees of `dimension`.
     /// `frames`: structures to draw and where their block (0, 0, 0) is in the world.
     /// `state`: what the camera keeps; it is left as `draw_translucent` and `draw_sun` need it.
+    /// It also says which way the cubes are picked (`Cubes`): by the cube table for the camera
+    /// the world is loaded around, from the region lists for one elsewhere.
+    /// `radius`: how far from the camera the region lists are gone through, in cubes; the table
+    /// holds what is loaded. `terrain`: what of the camera's distant terrain cubes cover, for
+    /// the table.
     pub fn draw(
+        &mut self,
+        state: &mut TerrainView,
+        gpu: &mut dyn Backend,
+        list: &mut CommandList,
+        early: &mut CommandList,
+        frame: &FrameInfo,
+        lens: &super::record::Lens,
+        scene: BufferId,
+        dimension: u32,
+        radius: i32,
+        terrain: &super::lod::Lod,
+        frames: &[(u64, crate::physics::Transform)],
+        lights: &FxHashMap<MeshKey, u32>,
+        dry: &[(crate::physics::Transform, &[(IVec3, IVec3)])],
+        sun_depth: Option<BufferId>,
+    ) {
+        state.sun_depth = sun_depth;
+        match state.cubes {
+            Cubes::Table { .. } => self.draw_table(state, gpu, list, early, frame, lens, scene, terrain, frames, lights, dry),
+            Cubes::Regions(_) => self.draw_regions(state, gpu, list, frame.slot, lens, scene, dimension, radius),
+        }
+    }
+
+    /// `draw` by the cube table: the world's opaque cubes are culled on the GPU; the CPU makes
+    /// the draws of structures, of what is translucent and of the distant terrain.
+    fn draw_table(
         &mut self,
         state: &mut TerrainView,
         gpu: &mut dyn Backend,
@@ -1197,18 +1295,15 @@ impl WorldRenderer {
         frames: &[(u64, crate::physics::Transform)],
         lights: &FxHashMap<MeshKey, u32>,
         dry: &[(crate::physics::Transform, &[(IVec3, IVec3)])],
-        sun_depth: Option<BufferId>,
     ) {
+        let Cubes::Table { table: made, occlusion: kept } = &mut state.cubes else { return };
         let cam = &lens.cam;
-        state.sun_depth = sun_depth;
         if std::mem::take(&mut self.solid.tags_dirty) {
             gpu.write_buffer(self.solid.buf, 0, bytemuck::cast_slice(&self.solid.tags));
         }
         self.sort_translucent(gpu, cam.pos, frames);
         let view_proj = lens.projection * cam.view();
-        let last_frame = self
-            .occlusion
-            .next_frame(&mut state.occlusion, view_proj, cam.pos);
+        let last_frame = self.occlusion.next_frame(kept, view_proj, cam.pos);
         let cam_block = cam.pos.floor();
         let cam_cube: IVec3 = cam_block.as_ivec3() >> 4i32;
         let cam_frac = (cam.pos - (cam_cube * 16).as_dvec3()).as_vec3();
@@ -1373,7 +1468,7 @@ impl WorldRenderer {
         let (lod, lod_bounds): (Vec<DrawRecord>, Vec<[i32; 6]>) = lod.into_iter().unzip();
         let lods = lod.len() as u32;
         let n = opaque + lods + trans.len() as u32;
-        let (gpu_draws, gpu_faces) = self.table.drawn_last(&state.table, gpu, frame.slot);
+        let (gpu_draws, gpu_faces) = self.table.drawn_last(made, gpu, frame.slot);
         // Read back from the GPU: garbage before it has written them.
         state.drawn = n.saturating_add(gpu_draws);
         state.faces_drawn = faces_drawn.saturating_add(gpu_faces);
@@ -1475,9 +1570,24 @@ impl WorldRenderer {
             }
         }
         (self.parts, self.trans, state.runs) = (parts, trans, runs);
-        state.buffers = Some((gbuf, obuf, ibuf, fbuf, scene, rbuf, dry_buf));
+        let bound = Bound {
+            globals: gbuf,
+            origins: obuf,
+            indirect: ibuf,
+            offsets: fbuf,
+            scene,
+            rotations: rbuf,
+            dry: dry_buf,
+            solid: self.solid.buf,
+            no_air: dry_buf,
+            opaque_air: false,
+            lod_mask: state.lod.mask(self.empty_lod_mask),
+            sun_depth: state.sun_depth,
+            dimension: self.primary_dimension,
+        };
+        state.bound = Some(bound);
         let moved = last_frame.map_or(Vec3::ZERO, |l| (cam.pos - l.1).as_vec3());
-        let (size, levels) = state.occlusion.depth_size();
+        let (size, levels) = kept.depth_size();
         let view = crate::gpu_layout::OcclusionView {
             prev: last_frame
                 .map_or(Mat4::IDENTITY, |l| l.0)
@@ -1495,7 +1605,7 @@ impl WorldRenderer {
         };
         let vbuf = crate::gpu_layout::frame_buffer(
             gpu,
-            &mut state.table.views,
+            &mut made.views,
             frame.slot,
             1,
             size_of::<crate::gpu_layout::OcclusionView>() as u64,
@@ -1503,32 +1613,31 @@ impl WorldRenderer {
             "occlusion view",
         );
         gpu.mapped(vbuf)[..size_of::<crate::gpu_layout::OcclusionView>()].copy_from_slice(bytemuck::bytes_of(&view));
-        let depths = state.occlusion.depths();
+        let depths = kept.depths();
         if last_frame.is_some() && n > 0 {
-            self.occlusion
-                .test(&state.occlusion, early, vbuf, obuf, ibuf, n);
+            self.occlusion.test(kept, early, vbuf, obuf, ibuf, n);
         }
         if let Some(pipe) = self.occlusion.cull_pipe() {
             self.table
-                .cull(&mut state.table, gpu, early, frame.slot, pipe, vbuf, depths);
+                .cull(made, gpu, early, frame.slot, pipe, vbuf, depths);
         }
         let groups = self.table.groups();
         for &(kind, layer, page, id, base, max) in &groups {
             let (pipe, buf) = self.pipe_of(kind, layer, page);
-            self.bind_run(state, list, pipe, buf, state.table.out.as_ref().map_or(obuf, |o| o.origins));
-            let Some(o) = state.table.out.as_ref() else { continue };
+            self.bind_run(&bound, list, pipe, buf, made.out.as_ref().map_or(obuf, |o| o.origins));
+            let Some(o) = made.out.as_ref() else { continue };
             list.push(Cmd::DrawIndexedIndirectCount {
                 buffer: o.draws,
                 offset: base as u64 * 20,
-                count_buffer: state.table.buckets[frame.slot].0,
+                count_buffer: made.buckets[frame.slot].0,
                 count_offset: id as u64 * 8,
                 max,
             });
         }
-        self.emit(state, list, 0..state.translucent);
+        self.emit(&bound, &state.runs[..state.translucent], list);
         self.far_lod
             .draw(list, &state.lod.far, &state.lod.draw, cam_cube, false, |list, pipe, records| {
-                self.bind_run(state, list, pipe, records, obuf)
+                self.bind_run(&bound, list, pipe, records, obuf)
             });
     }
 
@@ -1565,7 +1674,7 @@ impl WorldRenderer {
         frames: &[(u64, crate::physics::Transform)],
         far_scene: Option<(usize, BufferId)>,
     ) {
-        let Some(pipes) = self.sun_pipes else { return };
+        let (Some(pipes), Some(bound)) = (self.sun_pipes, state.bound) else { return };
         let map = far_scene.map_or(0, |(map, _)| map);
         let far_scene = far_scene.map(|(_, scene)| scene);
         self.sun_dirty[map] = false;
@@ -1680,7 +1789,7 @@ impl WorldRenderer {
             if !on_map.is_empty() {
                 self.far_lod
                     .draw_with(list, &state.lod.far, &on_map, camera_cube, false, pipes[2], |list, pipe, records| {
-                        self.bind_run(state, list, pipe, records, state.lod.mask(self.empty_lod_mask));
+                        self.bind_run(&bound, list, pipe, records, state.lod.mask(self.empty_lod_mask));
                         list.bind(crate::gpu_layout::bind::world::SCENE, scene);
                     });
             }
@@ -1714,7 +1823,7 @@ impl WorldRenderer {
                 .count();
             let (_, records) = self.pipe_of(kind, layer, page);
             let pipe = if kind == 3 { lod_pipes.unwrap()[layer as usize] } else { pipes[kind as usize][layer as usize] };
-            self.bind_run(state, list, pipe, records, obuf);
+            self.bind_run(&bound, list, pipe, records, obuf);
             if let Some(scene) = far_scene {
                 list.bind(crate::gpu_layout::bind::world::SCENE, scene);
             }
@@ -1731,30 +1840,26 @@ impl WorldRenderer {
         camera: &Camera,
         atmosphere: Option<&super::sky::AtmosphereFrame>,
     ) {
-        if let Some((_, origins, _, _, _, _, dry)) = state.buffers {
-            // The shader needs a valid descriptor even when the grid stride is zero.
-            list.bind(crate::gpu_layout::bind::world::CLOUD_CELLS, atmosphere.and_then(|a| a.density).unwrap_or(dry));
-            list.bind(crate::gpu_layout::bind::world::RAIN_DEPTH, atmosphere.and_then(|a| a.rain).unwrap_or(dry));
-            list.bind(crate::gpu_layout::bind::world::RAIN_COVER, atmosphere.and_then(|a| a.cover).unwrap_or(dry));
-            let cam_cube = crate::world::cube_of(camera.pos.floor().as_ivec3());
-            self.far_lod
-                .draw(list, &state.lod.far, &state.lod.draw, cam_cube, true, |list, pipe, records| {
-                    self.bind_run(state, list, pipe, records, origins)
-                });
-        }
-        let n = state.runs.len();
-        if state.buffers.is_some() && state.translucent < n {
-            self.emit(state, list, state.translucent..n);
-        }
+        let Some(bound) = state.bound else { return };
+        // What is translucent is drawn over the air already laid on the picture, and lays its own.
+        let bound = Bound { opaque_air: false, ..bound };
+        list.bind(crate::gpu_layout::bind::world::CLOUD_CELLS, atmosphere.and_then(|a| a.density).unwrap_or(bound.no_air));
+        list.bind(crate::gpu_layout::bind::world::RAIN_DEPTH, atmosphere.and_then(|a| a.rain).unwrap_or(bound.no_air));
+        list.bind(crate::gpu_layout::bind::world::RAIN_COVER, atmosphere.and_then(|a| a.cover).unwrap_or(bound.no_air));
+        let cam_cube = crate::world::cube_of(camera.pos.floor().as_ivec3());
+        self.far_lod
+            .draw(list, &state.lod.far, &state.lod.draw, cam_cube, true, |list, pipe, records| {
+                self.bind_run(&bound, list, pipe, records, bound.origins)
+            });
+        self.emit(&bound, &state.runs[state.translucent.min(state.runs.len())..], list);
     }
 
-    /// Runs `range` of the last `draw`.
-    fn emit(&self, state: &TerrainView, list: &mut CommandList, range: std::ops::Range<usize>) {
-        let Some((_, obuf, ibuf, _, _, _, _)) = state.buffers else { return };
-        for &(kind, layer, page, start, count) in &state.runs[range] {
+    /// Runs `runs` of the last `draw`.
+    fn emit(&self, bound: &Bound, runs: &[(u8, u8, u32, u32, u32)], list: &mut CommandList) {
+        for &(kind, layer, page, start, count) in runs {
             let (pipe, buf) = self.pipe_of(kind, layer, page);
-            self.bind_run(state, list, pipe, buf, obuf);
-            list.push(Cmd::DrawIndexedIndirect { buffer: ibuf, offset: start as u64 * 20, count });
+            self.bind_run(bound, list, pipe, buf, bound.origins);
+            list.push(Cmd::DrawIndexedIndirect { buffer: bound.indirect, offset: start as u64 * 20, count });
         }
     }
 
@@ -1769,53 +1874,37 @@ impl WorldRenderer {
         }
     }
 
-    fn bind_run(&self, state: &TerrainView, list: &mut CommandList, pipe: PipelineId, records: BufferId, origins: BufferId) {
-        let Some((gbuf, _, _, fbuf, scene, rbuf, dry)) = state.buffers else { return };
-        let mask = state.lod.mask(self.empty_lod_mask);
-        self.bind_world(list, pipe, records, origins, gbuf, fbuf, scene, rbuf, dry, mask, state.sun_depth, self.primary_dimension);
-    }
-
-    /// `lod_mask` and `sun_depth` are the camera's own: where its distant terrain gives way to
-    /// cubes, and the sun's maps its scene reads. `dimension`: whose table of drawn cubes.
-    fn bind_world(
-        &self,
-        list: &mut CommandList,
-        pipe: PipelineId,
-        records: BufferId,
-        origins: BufferId,
-        gbuf: BufferId,
-        fbuf: BufferId,
-        scene: BufferId,
-        rbuf: BufferId,
-        dry: BufferId,
-        lod_mask: BufferId,
-        sun_depth: Option<BufferId>,
-        dimension: u32,
-    ) {
+    /// Binds a run of `records`, their places in `origins`, of the camera `bound` was left for.
+    fn bind_run(&self, bound: &Bound, list: &mut CommandList, pipe: PipelineId, records: BufferId, origins: BufferId) {
         list.push(Cmd::IndexBuffer(self.quad_index));
         list.pipeline(pipe);
         use crate::gpu_layout::bind::world as b;
-        list.bind(b::G, gbuf);
+        list.bind(b::G, bound.globals);
         list.bind(b::ORIGINS, origins);
         list.bind(b::RECORDS, records);
         list.bind(b::BIOMES, self.biomes);
         list.bind(b::TEX_INFO, self.tex_info);
         list.bind(b::FRAMES, self.anim);
-        list.bind(b::OFFSETS, fbuf);
-        list.bind(b::BODY_ROTATIONS, rbuf);
-        list.bind(b::DRY_VOLUMES, dry);
+        list.bind(b::OFFSETS, bound.offsets);
+        list.bind(b::BODY_ROTATIONS, bound.rotations);
+        list.bind(b::DRY_VOLUMES, bound.dry);
         list.bind(b::GLOW_MAP, self.glow);
         list.bind(b::TEX_SHADER, self.tex_shader);
-        list.bind(b::SCENE, scene);
+        list.bind(b::SCENE, bound.scene);
         let ready = self
             .coverage
-            .get(&dimension)
+            .get(&bound.dimension)
             .and_then(|c| c.buffer)
             .map_or(self.empty_lod_mask, |(id, _)| id);
         list.bind(b::READY_CHUNKS, ready);
-        list.bind(b::LOD_MASK, lod_mask);
-        list.bind(b::SOLID, self.solid.buf);
-        list.bind(b::SUN_DEPTH, sun_depth.unwrap_or(scene));
+        list.bind(b::LOD_MASK, bound.lod_mask);
+        list.bind(b::SOLID, bound.solid);
+        list.bind(b::SUN_DEPTH, bound.sun_depth.unwrap_or(bound.scene));
+        if bound.opaque_air {
+            list.bind(b::CLOUD_CELLS, bound.no_air);
+            list.bind(b::RAIN_DEPTH, bound.no_air);
+            list.bind(b::RAIN_COVER, bound.no_air);
+        }
     }
 
     fn upload_dry_volumes(
@@ -2212,7 +2301,19 @@ impl Occlusion {
         size: [u32; 2],
         atmosphere: bool,
     ) {
-        let kept = &mut state.occlusion;
+        let kept = match &mut state.cubes {
+            Cubes::Table { occlusion, .. } => occlusion,
+            Cubes::Regions(regions) => {
+                // Nothing is culled by this camera's last frame: the depth is copied for the air
+                // alone, and as it is, with no smaller copies after it.
+                if atmosphere {
+                    let buffer = regions.depth_buffer(gpu, size);
+                    list.push(Cmd::CopyDepthToBuffer { depth, buffer, offset: 0 });
+                    list.push(Cmd::Barrier);
+                }
+                return;
+            }
+        };
         let down = self.pipes.filter(|_| self.on).map(|p| p[0]);
         if down.is_none() && !atmosphere {
             kept.last = None;

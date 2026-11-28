@@ -131,10 +131,15 @@ fn fs_clouds(in: CloudOut) -> CloudPixel {
 }
 
 fn atmosphere_limit(dir: vec3<f32>, depth: f32) -> f32 {
-    let slope = (scene.view_proj * vec4(dir, 0.0)).w;
-    // Infinite reverse Z, with the optional translation from camera bobbing.
+    let along = scene.view_proj * vec4(dir, 0.0);
+    // Infinite reverse Z, with the optional translation from camera bobbing: depth does not
+    // change along a ray (along.z is zero). A view cut at the plane of its opening has a
+    // projection whose depth does, and where nothing was drawn its zero is no distance at all.
     let at_origin = scene.view_proj[3];
-    return (at_origin.z - depth * at_origin.w) / max(depth * slope, 1e-8);
+    if depth <= 0.0 {
+        return at_origin.z / 1e-8;
+    }
+    return (at_origin.z - depth * at_origin.w) / max(depth * along.w - along.z, 1e-8);
 }
 
 fn atmosphere_at(s: Sky, dir: vec3<f32>, depth: f32, pixel: vec2<f32>) -> vec4<f32> {
@@ -154,9 +159,15 @@ fn vs_atmosphere(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u3
     let m = mat(sky[0]);
     let center = m * vec3(0.0, 0.0, 1.0);
     let longest = sqrt(dot(center, center) + dot(m[0], m[0]) + dot(m[1], m[1]));
-    let forward = (scene.view_proj * vec4(center, 0.0)).w * closest / max(longest, 0.000001);
+    let along = scene.view_proj * vec4(center, 0.0);
+    let forward = along.w * closest / max(longest, 0.000001);
     let origin = scene.view_proj[3];
     out.clip.z = clamp(origin.z / max(forward + origin.w, 0.000001), 0.0, 1.0);
+    // That bound holds where depth is the same along a ray. In a view cut at the plane of its
+    // opening it is not: every pixel is looked at.
+    if abs(along.z) > 1e-6 * abs(along.w) {
+        out.clip.z = 1.0;
+    }
     return out;
 }
 

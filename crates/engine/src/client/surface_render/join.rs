@@ -10,8 +10,11 @@ pub(super) struct RecordedView {
     pub(super) parent_scissor: Cmd,
     pub(super) quad: BufferId,
     pub(super) count: u32,
-    pub(super) opaque: CommandList,
-    pub(super) translucent: CommandList,
+    /// Its pass, whose state keeps the copy of its depth.
+    pub(super) slot: usize,
+    /// Where its world is drawn: a picture of its own, or the one of the view around it.
+    pub(super) target: ViewTarget,
+    pub(super) world: Recorded,
 }
 
 #[derive(Clone, Copy)]
@@ -23,45 +26,44 @@ pub(super) struct Masks {
 
 /// The recorded views of a frame, by their place in its plan, while their commands are put
 /// in order.
-pub(super) struct Joined {
+pub(super) struct Joined<'a> {
     pub(super) views: Vec<Option<RecordedView>>,
     /// The views seen inside each, the last planned first.
     pub(super) inside: Vec<Vec<usize>>,
     /// What each drew of the views inside it that were not recorded: sealed or kept images.
     pub(super) own: Vec<CommandList>,
     pub(super) texture: PipelineId,
+    /// What copies the depth of a view drawn into a picture of its own, and the passes whose
+    /// states keep the copies.
+    pub(super) occlusion: &'a Occlusion,
+    pub(super) passes: &'a mut [Pass],
 }
 
-impl Joined {
+impl Joined<'_> {
     /// Puts view `index` and all inside it into `list`, the list of the view around it. A view
-    /// drawn to a texture becomes a pass of its own in `early`, after those it shows.
-    pub(super) fn put(&mut self, index: usize, list: &mut CommandList, early: &mut CommandList) {
-        let Some(RecordedView { reference, mask, parent_scissor, quad, count, mut opaque, mut translucent, .. }) = self.views[index].take()
+    /// drawn to a texture becomes passes of its own in `early`, after those it shows.
+    pub(super) fn put(&mut self, index: usize, gpu: &mut dyn Backend, list: &mut CommandList, early: &mut CommandList) {
+        let Some(RecordedView { reference, mask, parent_scissor, quad, count, slot, target, mut world, .. }) = self.views[index].take()
         else {
             return;
         };
-        let inside = std::mem::take(&mut self.inside[index]);
+        // What is seen inside the view follows its solid part, and what is laid over that part
+        // is laid over them too.
+        world.opaque.append(&mut self.own[index]);
+        for child in std::mem::take(&mut self.inside[index]) {
+            self.put(child, gpu, &mut world.opaque, early);
+        }
         if let Some(mask) = mask {
             aperture(list, mask.enter, quad, count);
             list.push(Cmd::StencilReference(reference + 1));
             aperture(list, mask.clear, quad, count);
-            list.append(&mut opaque);
-            list.append(&mut self.own[index]);
-            for child in inside {
-                self.put(child, list, early);
-            }
-            list.append(&mut translucent);
+            play(list, gpu, None, &target, &mut world);
             aperture(list, mask.leave, quad, count);
             list.push(Cmd::StencilReference(reference));
             list.push(parent_scissor);
         } else {
-            opaque.append(&mut self.own[index]);
-            for child in inside {
-                self.put(child, &mut opaque, early);
-            }
-            opaque.append(&mut translucent);
-            early.append(&mut opaque);
-            early.push(Cmd::EndPass);
+            let depth = Some((self.occlusion, &mut self.passes[slot].view.terrain));
+            play(early, gpu, depth, &target, &mut world);
             aperture(list, self.texture, quad, count);
         }
     }
