@@ -87,3 +87,30 @@ On the client the callback runs after the physics step that crossed, before the 
 before the camera is placed, and may predict a transfer. It can answer "hold" instead: the
 engine then takes the step back, the player stands where the step began, and the next step
 crosses again. That is how a way whose far side is not loaded yet behaves.
+
+## One description in the SDK
+
+`Passage` is a way through a surface said once: the opening's rectangle, the target place, the
+rotation and what goes through. `Passages` keeps them for a mod, with two components of the
+mod's own (a mark on holders with an open way, and each player's count of crossings).
+
+```rust
+static WAYS: Passages = Passages::named("mymod:passage", "mymod:trip");
+
+fn init(r: &mut Registry) {
+    r.passages(&WAYS);
+    r.block(&GATE).passage(&WAYS);
+}
+```
+
+`r.passages` declares the components and handles crossings on both sides: on the server it
+transfers what crossed, with its place, velocity and look turned as the way turns; on the
+client it predicts the local player's transfer with the same token (`transfer_token` of the
+player's count) and holds the player while that cannot be done. A body that does not fit the
+opening whole is not sent, and what rides something goes with its mount. `.passage(&WAYS)`
+attaches what a holder needs and gives it the camera through the opening.
+
+`WAYS.set(&w, holder, &passage)` writes every component at once, each only when it changed, and
+`WAYS.close(&w, holder)` takes them off. Which holders lead where, and when a way is open, stays
+with the mod. A holder on a moving structure, a target on one, or both are the same to the
+helper: it maps what the engine told in the one grid into the other.

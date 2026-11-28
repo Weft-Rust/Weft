@@ -28,6 +28,7 @@ mod feature;
 mod game;
 mod generation;
 mod out;
+mod passage;
 mod show;
 pub mod terrain;
 mod ui;
@@ -44,7 +45,8 @@ pub use camera::{CameraFrame, Shot, cameras, easing, shot};
 /// declares it with SAVE and SYNC_WATCHERS.
 pub static SURFACE_VIEW: Component<SurfaceView> = Component::named(SurfaceView::COMPONENT);
 /// Where the surface leads and what goes through it (`through`): crossing models drawn on both
-/// sides, block use and mining, light. The engine declares it with SYNC_WATCHERS; it is not saved.
+/// sides, block use and mining, light, word of what crosses. The engine declares it with
+/// SYNC_WATCHERS; it is not saved. `Passages` writes it with the rest of a way through.
 pub static SURFACE_LINK: Component<SurfaceLink> = Component::named(SurfaceLink::COMPONENT);
 /// Request bounded delivery of another scene near this entity.
 pub static SCENE_INTEREST: Component<SceneInterest> = Component::named(SceneInterest::COMPONENT);
@@ -60,6 +62,7 @@ pub use feature::*;
 pub use game::*;
 pub use generation::Generation;
 pub use out::{Drawing, Output};
+pub use passage::{Passage, Passages};
 pub use riding::{Exit, RiderRules, Seat, Steering, steer};
 pub use shape::{EntityFilter, Fill, Shape};
 pub use show::{ChatFormat, Show, TextPlaceBuilder, text_places};

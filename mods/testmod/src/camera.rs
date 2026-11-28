@@ -9,6 +9,8 @@ static DISPLAY: EntityKind = EntityKind::named("survey_display");
 /// A surface that only tells of what crosses it.
 static TRIPWIRE: EntityKind = EntityKind::named("tripwire");
 static TRIPPED: Component<Tripped> = Component::named("testmod:tripped");
+/// Ways through surfaces the engine's tests put up by hand: what crosses one is sent on.
+static GATES: Passages = Passages::named("testmod:gate", "testmod:gate_trip");
 
 value! {
     /// The last crossing of a tripwire and how many there were, kept on it for whoever asks.
@@ -57,6 +59,7 @@ pub fn register(r: &mut Registry) {
                 ..Default::default()
             })
         });
+    r.passages(&GATES);
     r.entity_component(&TRIPPED, Tripped::default(), 0);
     r.entity(&TRIPWIRE)
         .attach(&SURFACE_VIEW)

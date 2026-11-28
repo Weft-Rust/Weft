@@ -4553,9 +4553,7 @@ pub struct Host {
     /// of `kind` (`u32::MAX`: any): writes up to `max` ids, returns how many there are.
     pub entities_in:
         unsafe extern "C" fn(world: *mut WorldCtx, shape: Slice<ShapeStep>, kind: u32, flags: u32, out: *mut u64, max: usize) -> usize,
-    /// Mobile entities in the current simulation region, including mounted actors and spectators.
-    /// Writes up to `max` IDs and returns the total number.
-    pub mobile_entities: unsafe extern "C" fn(world: *mut WorldCtx, out: *mut u64, max: usize) -> usize,
+
     /// An entity's component bytes, null if it has none. Changes are found by comparing with
     /// what was last sent, so writing through the pointer is enough.
     pub component: unsafe extern "C" fn(world: *mut WorldCtx, id: u64, comp: u32) -> *mut u8,

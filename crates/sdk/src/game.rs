@@ -435,20 +435,6 @@ impl World {
         unsafe { (host().energy_move)(self.raw(), &h.into(), amount, simulate as u32) }
     }
 
-    /// Mobile entities in this simulation region, including players, vehicles and dropped items.
-    pub fn mobile_entities(&self) -> Vec<u64> {
-        let mut ids = vec![0; 64];
-        // SAFETY: the host writes at most the supplied length during this world callback.
-        let read = |ids: &mut [u64]| unsafe { (host().mobile_entities)(self.raw(), ids.as_mut_ptr(), ids.len()) };
-        let count = read(&mut ids);
-        if count > ids.len() {
-            ids.resize(count, 0);
-            read(&mut ids);
-        }
-        ids.truncate(count);
-        ids
-    }
-
     pub fn players(&self) -> Vec<u64> {
         self.players_iter().collect()
     }

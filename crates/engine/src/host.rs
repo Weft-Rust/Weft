@@ -63,7 +63,6 @@ pub static HOST: Host = Host {
     entity_in_reach,
     raycast,
     entities_in,
-    mobile_entities,
     in_liquid,
     entity_swing_strength,
     entity_use_item,
@@ -1290,20 +1289,6 @@ unsafe extern "C" fn component(w: *mut abi::WorldCtx, id: u64, comp: u32) -> *mu
             .get_mut(&(id, comp))
             .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr())
     }
-}
-
-unsafe extern "C" fn mobile_entities(w: *mut abi::WorldCtx, out: *mut u64, max: usize) -> usize {
-    // SAFETY: the callback owns a live region and provides space for at least max IDs.
-    let region = unsafe { dim(w) };
-    let mut count = 0;
-    for e in region.entities.list.iter().filter(|e| e.in_world()) {
-        if count < max {
-            // SAFETY: count is within the caller's output buffer.
-            unsafe { out.add(count).write(e.id) };
-        }
-        count += 1;
-    }
-    count
 }
 
 unsafe extern "C" fn player_count(w: *mut abi::WorldCtx) -> u32 {

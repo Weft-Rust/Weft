@@ -16,6 +16,8 @@ A predicted transfer onto a structure is placed where the client has the structu
 
 `predict_transfer` returns `false` while an earlier crossing is still unanswered, and while the destination area is not available locally. The callback then answers "hold": the player is put back where the step began and crosses again on the next step. On confirmation, the client reconciles the predicted movement with the position accepted by the server. If the server denies the transfer, or nothing on the server made the crossing a transfer within a few ticks, the client returns the player to the source side. A client that leaves a transfer unanswered for ten seconds is disconnected.
 
+`Passages` in the SDK does both sides of this for the surfaces a mod puts a [passage](surface-link.md#one-description-in-the-sdk) on.
+
 Other entities are shown at their new place at once: a transfer is not a move to be drawn on the way.
 
 For a frame-by-frame trace, run `weft.exe --log surface_trace=trace`. The log records `event=predict` when the client predicts a transfer, `event=ack` when it applies the server's transfer, and `event=rollback` when it rolls back a prediction.
