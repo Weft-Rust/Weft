@@ -73,6 +73,10 @@ pub struct Entity {
     pub(super) floater_driven: bool,
     /// Resolved world orientation, shared by all the operations that move a frame.
     pub frame_rotation: Option<Box<DQuat>>,
+    /// Its last step ended on the plane of a surface that tells of crossings, on neither side:
+    /// where the middle of its box was when that step began, and its `relocation` then. The step
+    /// that leaves the plane is measured from there (`server::opening::stepped`).
+    pub rested: Option<Box<(u64, DVec3)>>,
     pub(super) completion: Completion,
     /// Its own box (width, height, eye) and another kind it looks like, set by mods.
     pub size: Option<weft_abi::EntitySize>,
@@ -331,6 +335,7 @@ impl Entity {
             ship: None,
             floater_driven: false,
             frame_rotation: None,
+            rested: None,
             grab: None,
             completion: Completion::Stay,
             size: None,

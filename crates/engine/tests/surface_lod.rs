@@ -332,8 +332,15 @@ fn first_primary_draw_reuses_the_distant_ground_visible_in_the_display() {
             server.send(ToClient::SurfaceScene { dim: dest, centers: vec![cube_of(exit.floor().as_ivec3())] });
             server.send(ToClient::Clock { dim: dest, time: 1000, ticks: 200, weather: 0, rate: 20 });
         }
-        let travel =
-            EntityTransfer { position: exit.to_array().into(), velocity: [0.; 3].into(), yaw: 0., pitch: 0., dimension: dest, token: 17 };
+        let travel = EntityTransfer {
+            position: exit.to_array().into(),
+            velocity: [0.; 3].into(),
+            yaw: 0.,
+            pitch: 0.,
+            dimension: dest,
+            token: 17,
+            frame: 0,
+        };
         game.update(&mut gpu, &tex, &mut Input::default(), 0.);
         assert!(!game.predict_transfer(&travel), "unloaded exit must stay in the source scene");
         let air = Arc::new(Cube::uniform(AIR, 15));

@@ -178,6 +178,9 @@ pub struct Dim {
     pub space: Box<Space>,
     /// The blocks of bodies of this region, by entity.
     pub bodies: FxHashMap<u64, Box<Space>>,
+    /// Where each body stood before the last tick: how it moved in it, for what is asked
+    /// between ticks (a player's move at a surface a structure carries, a transfer onto one).
+    pub(super) stood: FxHashMap<u64, crate::physics::Transform>,
     pub(super) brain_writes: FxHashMap<(u64, u32), Box<[u8]>>,
     pub(super) observations: super::sense::Observations,
     pub(super) gaze: super::gaze::Watches,
@@ -342,6 +345,8 @@ struct TickHit {
     burn: bool,
     /// Hazards it meets (`content::Hazard`), and the block state they are of (0: none).
     met: Vec<(u32, crate::content::Hazard)>,
+    /// The surface its move went through (`event::SURFACE_CROSSED`).
+    crossed: Option<abi::SurfaceCrossed>,
 }
 
 /// The hazards entity `e` meets, by state and which of its: those in the cells its box is in or
@@ -570,6 +575,7 @@ impl Dim {
             seed,
             space: Box::default(),
             bodies: FxHashMap::default(),
+            stood: FxHashMap::default(),
             brain_writes: FxHashMap::default(),
             observations: Default::default(),
             gaze: Default::default(),
@@ -2261,6 +2267,7 @@ impl Dim {
         self.advance_ships(c, &before, &children);
         self.sample_gaze(c, tick_rate);
         self.tick_entities(c, &before);
+        self.stood = before;
         for id in landing {
             self.land_mount(c, id);
         }
@@ -2970,6 +2977,9 @@ impl Dim {
             }
             moving = order;
         }
+        // Where each stood before this tick, for the surfaces that tell of crossings: asked once
+        // all of them have moved, a surface may be on one of them.
+        let mut stood: Vec<(u64, DVec3)> = Vec::with_capacity(moving.len());
         for id in moving {
             if self
                 .entities
@@ -2984,7 +2994,16 @@ impl Dim {
                 .copied()
                 .unwrap_or_else(|| e.body_place());
             step(c, e, gravity, &block, &bodies);
+            stood.push((id, before.position()));
             bodies.extend(physics_body(c, e, body_blocks.get(&e.id), before));
+        }
+        let sensors = self.sensors(c, before_turn, true);
+        let sensors = sensors.as_slice();
+        let mut crossings: Vec<abi::SurfaceCrossed> = Vec::new();
+        for (id, old) in stood {
+            if let Some(e) = self.entities.get_mut(id) {
+                crossings.extend(super::opening::stepped(c, sensors, e, old, None));
+            }
         }
         let bodies = &bodies;
         let dry: Vec<_> = bodies
@@ -3028,12 +3047,14 @@ impl Dim {
                 let k = &c.game.entities[e.kind as usize];
                 let (mut fell, mut splash) = (None, None);
                 let mut crushed = Vec::new();
+                let mut crossed = None;
                 // Players move on their client, bodies moved above, projectiles after; the rest here.
                 if !e.player && !k.is(ef::SOLID) && k.projectile.is_none() {
                     let (wet, falling, before) = (e.in_liquid, -e.vel.y * crate::world::TICK, e.pos);
                     let s = step(c, e, gravity, &block, bodies);
                     crushed = s.crushed;
                     (fell, splash) = (s.land, super::entity::splashes(wet, e.in_liquid, falling).then_some(before));
+                    crossed = super::opening::stepped(c, sensors, e, before, None);
                 }
                 // The liquids where the entity is now, and whether they burn; what sets it on fire
                 // keeps it burning.
@@ -3098,7 +3119,14 @@ impl Dim {
                         e.gone(abi::removal::EXPIRED);
                     }
                 }
-                (fell.is_some() || splash.is_some() || burn || !met.is_empty()).then_some(TickHit { id: e.id, fell, splash, burn, met })
+                (fell.is_some() || splash.is_some() || burn || !met.is_empty() || crossed.is_some()).then_some(TickHit {
+                    id: e.id,
+                    fell,
+                    splash,
+                    burn,
+                    met,
+                    crossed,
+                })
             })
             .collect();
         let cram = crate::config::get(c.game.max_cramming) as u32;
@@ -3116,7 +3144,13 @@ impl Dim {
             }
         }
         self.seat_riders(c);
-        for TickHit { id, fell, splash, burn, met } in hits {
+        for crossed in crossings {
+            self.emit_engine(0, c, abi::event::SURFACE_CROSSED, &crossed);
+        }
+        for TickHit { id, fell, splash, burn, met, crossed } in hits {
+            if let Some(crossed) = crossed {
+                self.emit_engine(0, c, abi::event::SURFACE_CROSSED, &crossed);
+            }
             self.fall_effects(0, c, id, fell, splash);
             if let Some(f) = fell {
                 if let Some(amount) = self.fall_damage(0, c, id, f) {
@@ -3155,7 +3189,7 @@ impl Dim {
             }
         }
         self.turn_bodies();
-        self.fly_projectiles(c);
+        self.fly_projectiles(c, sensors);
         self.items(c);
         self.land_falling(c);
     }

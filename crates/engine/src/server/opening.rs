@@ -1,6 +1,6 @@
 //! Resolve block commands against both simulation regions before mutating either one.
 use super::*;
-use crate::opening::{Opening, Target};
+use crate::opening::{Opening, Sensor, Target};
 use crate::physics::{self, Hit};
 
 #[derive(Clone, Copy)]
@@ -40,7 +40,90 @@ impl Dim {
     }
 }
 
+impl Dim {
+    /// The surfaces of this region whose link asks to be told of crossings, with their
+    /// rectangles (`Entities::surface_holders` says who holds one, and is up to a tick old).
+    /// `before`: where the structures stood before this tick's moves; without it, where they
+    /// stand, for a move between ticks.
+    pub(super) fn sensors(&self, c: &Content, stood: &FxHashMap<u64, crate::physics::Transform>, since: bool) -> Vec<Sensor> {
+        let (Some(link), Some(surface)) = (c.ids.surface_link, c.ids.surface_view) else { return Vec::new() };
+        self.entities
+            .surface_holders
+            .iter()
+            .filter_map(|&holder| {
+                let comp = |key| self.entities.comps.get(&(holder, key));
+                crate::opening::linked(comp(link)?, abi::through::SENSOR)?;
+                let view = abi::SurfaceView::from_bytes(comp(surface)?)?;
+                let (frame, now) = self.entities.holder_place(holder)?;
+                let was = stood.get(&frame).copied().unwrap_or(now);
+                Some(Sensor { holder, frame, view, before: if since { was } else { now }, now, was })
+            })
+            .collect()
+    }
+
+    /// Tells mods of the surface entity `id` went through on the move that brought it from `old`
+    /// (its feet then) to where it is: for a move the tick's own loops do not make.
+    /// `since_tick`: the first such move since the region's last tick, in which the structures
+    /// moved: a surface on one of them is looked at from where it stood before that tick, so
+    /// that a structure carrying its surface over someone standing still is a crossing too.
+    pub(super) fn tell_step(&mut self, c: &'static Content, id: u64, old: DVec3, carried: Option<(u64, DVec3)>, since_tick: bool) {
+        let mut sensors = self.sensors(c, &self.stood, since_tick);
+        // On the structure at both ends it is asked on the structure, where it is now.
+        if let Some((frame, _)) = carried {
+            for sensor in sensors.iter_mut().filter(|s| s.frame == frame) {
+                sensor.before = sensor.now;
+            }
+        }
+        let Some(e) = self.entities.get_mut(id) else { return };
+        if let Some(crossed) = stepped(c, &sensors, e, old, carried) {
+            self.emit_engine(0, c, abi::event::SURFACE_CROSSED, &crossed);
+        }
+    }
+}
+
+/// The surface `e` went through on the move that brought it from `old` (its feet then) to where
+/// it is, measured by the middle of its box as it is now. `carried`: a frame it stood on at both
+/// ends, and where its old place on that frame is now, for the surfaces the frame carries.
+/// Keeps for it where a move that ended on a plane began. What rides something is not asked:
+/// its mount is, and takes it along.
+pub(super) fn stepped(
+    c: &Content,
+    sensors: &[Sensor],
+    e: &mut Entity,
+    old: DVec3,
+    carried: Option<(u64, DVec3)>,
+) -> Option<abi::SurfaceCrossed> {
+    let rested = e.rested.take().filter(|r| r.0 == e.relocation).map(|r| r.1);
+    if sensors.is_empty() || e.removed || e.vehicle.is_some() {
+        return None;
+    }
+    let height = e.dims(c).height;
+    let began = crate::opening::middle(old, height);
+    let from = |sensor: &Sensor| match (rested, carried) {
+        (Some(point), _) => point,
+        (None, Some((frame, feet))) if frame == sensor.frame => crate::opening::middle(feet, height),
+        _ => began,
+    };
+    let body = crate::opening::Moved { feet: e.pos, velocity: e.vel, yaw: e.yaw, pitch: e.pitch };
+    let (crossed, rests) = crate::opening::sense(sensors.iter().copied(), e.id, from, crate::opening::middle(e.pos, height), body);
+    if rests && crossed.is_none() {
+        e.rested = Some(Box::new((e.relocation, rested.unwrap_or(began))));
+    }
+    crossed
+}
+
 impl Server {
+    /// Where the grid of `frame` stands in dimension `dim` and stood before the last tick, for
+    /// how it moves: the world's own stands still.
+    pub(super) fn frame_motion(&self, dim: u32, frame: u64) -> Option<(crate::physics::Transform, crate::physics::Transform)> {
+        if frame == 0 {
+            return Some(Default::default());
+        }
+        let region = self.dims.get(dim as usize)?.entity_region_ref(frame)?;
+        let now = region.entities.get(frame)?.body_place();
+        Some((now, region.stood.get(&frame).copied().unwrap_or(now)))
+    }
+
     /// Where the grid of `frame` stands in dimension `dim`, whichever region its structure is in.
     pub(super) fn frame_pose(&self, dim: u32, frame: u64) -> Option<crate::physics::Transform> {
         if frame == 0 {

@@ -319,7 +319,7 @@ impl Server {
                 let on = frame.filter(|f| f.1.is_finite()).and_then(|(b, rel)| {
                     dim.entity_region_ref(b)
                         .and_then(|r| r.entities.get(b))
-                        .map(|e| (b, e.body_place().to_world(rel), rel))
+                        .map(|e| (b, e.body_place().to_world(rel), rel, e.body_place()))
                 });
                 let pos = on.map_or(pos, |o| o.1);
                 let place = on.map_or((None, pos), |o| (Some(o.0), o.2));
@@ -334,7 +334,12 @@ impl Server {
                 // Measured on what it rides, like a mob's: a lift going down under a jump isn't a
                 // fall. Getting on or off isn't a step.
                 let walked = if p.last_place.0 == place.0 { place.1 - p.last_place.1 } else { DVec3::ZERO };
+                // On the same body as at its last move: where it stood on it then is carried along.
+                let carried = on
+                    .filter(|o| p.last_place.0 == Some(o.0))
+                    .map(|o| (o.0, o.3.to_world(p.last_place.1)));
                 p.last_place = place;
+                let since_tick = std::mem::replace(&mut p.sensed, self.tick) != self.tick;
                 let Some((r, entity)) = self.region(pi) else { return };
                 let Some(e) = r.entities.get_mut(entity) else { return };
                 // On a mount it is where its seat is; only where it looks is its own.
@@ -349,6 +354,7 @@ impl Server {
                 let seen = crate::physics::ObservedCells { cells: super::space::CubeCells(&r.space.cubes), dry: &dry, bodies: &bodies };
                 let here = crate::physics::around(c, &seen, pos, dims.height, dims.half_width);
                 let Some(e) = r.entities.get_mut(entity) else { return };
+                let old = e.pos;
                 let splash = entity::splashes(e.in_liquid, here.in_liquid, -walked.y).then_some(e.pos);
                 let fell = entity::track_fall(&mut e.fall, walked.y, on_ground, here.in_liquid || here.climbing);
                 e.sprinting = sprint;
@@ -366,6 +372,9 @@ impl Server {
                 if let Some(amount) = fell.and_then(|f| r.fall_damage(0, c, entity, f)) {
                     r.damage(0, c, entity, &abi::Damage::new(amount, abi::damage_cause::FALL));
                 }
+                // Told now, and its events delivered before the next message is taken: what a mod
+                // makes of a crossing (a transfer) is done before the move after this one.
+                r.tell_step(c, entity, old, carried, since_tick);
             }
 
             ToServer::MountMove { pos, yaw, vel, on_ground } => {

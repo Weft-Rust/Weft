@@ -11,9 +11,9 @@ in the source scene. The same pose produces the same silhouette from either dire
 approach. If the entity center lies exactly on the plane, the previous frame determines its side.
 
 The side an entity is on is that of the middle of its collision box: its position raised by
-half its height. Transfer the entity when that point crosses the plane. For an upright opening
-the feet cross at the same moment; for one lying flat they do not, and an entity moved by its
-feet would for a while be drawn with its halves the wrong way round.
+half its height. The engine tells of a [crossing](surface-link.md#crossing) by that same point,
+so an entity transferred when it is told is never drawn with its halves the wrong way round.
+For an upright opening the feet cross at the same moment; for one lying flat they do not.
 
 
 Adjoining openings with the same transform produce one projected model instance.

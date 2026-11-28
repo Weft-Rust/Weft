@@ -38,7 +38,7 @@ pub use abi::{
     BlockPos, Blocking, EmbeddedProjectile, EntitySize, Holder, InventorySlot, ItemMove, ItemStack, MENU_CURSOR, OpenMenu, ProjectileCatch,
     Rect, UV_FROM_BOX, UV_NO_FACE, Vec3, Who, hitbox_part, hitbox_part_id, hud_anchor, tool_tier,
 };
-pub use abi::{Place, SceneInterest, SurfaceLink, SurfaceOutput, SurfaceView, ViewPose, through};
+pub use abi::{Place, SceneInterest, SurfaceCrossed, SurfaceLink, SurfaceOutput, SurfaceView, ViewPose, through};
 pub use camera::{CameraFrame, Shot, cameras, easing, shot};
 /// Attach to an entity to describe its planar scene display. The engine
 /// declares it with SAVE and SYNC_WATCHERS.

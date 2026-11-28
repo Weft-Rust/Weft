@@ -174,9 +174,18 @@ impl Server {
     }
 
     pub(super) fn transfer(&mut self, c: &'static Content, from: u32, origin: DVec3, id: u64, m: abi::EntityTransfer) {
-        let motion = Motion { velocity: crate::world::dvec(m.velocity), yaw: m.yaw, pitch: m.pitch };
-        let dest = Destination { dim: m.dimension, pos: crate::world::dvec(m.position), transfer: Some((motion, m.token)) };
-        let applied = self.relocate(c, from, id, dest);
+        // Said in the grid of a structure, it is put where the structure is now, moving as the
+        // structure moves there. Onto one that is not here nothing is sent.
+        let (pos, velocity) = (crate::world::dvec(m.position), crate::world::dvec(m.velocity));
+        let placed = self.frame_motion(m.dimension, m.frame).map(|(now, was)| {
+            let at = now.to_world(pos);
+            let carried = (at - was.to_world(pos)) * f64::from(crate::world::TPS);
+            let (yaw, pitch) = crate::opening::look_from(now, m.yaw, m.pitch);
+            (at, Motion { velocity: now.vector_to_world(velocity) + carried, yaw, pitch })
+        });
+        let (at, motion) = placed.unwrap_or((pos, Motion { velocity, yaw: m.yaw, pitch: m.pitch }));
+        let dest = Destination { dim: m.dimension, pos: at, transfer: Some((motion, m.token)) };
+        let applied = placed.is_some() && self.relocate(c, from, id, dest);
         if !applied && let Some(pi) = self.player_index(id) {
             self.players[pi]
                 .conn

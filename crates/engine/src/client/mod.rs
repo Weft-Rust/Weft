@@ -1066,6 +1066,8 @@ impl Client {
                 views: FxHashMap::default(),
                 placed: FxHashMap::default(),
                 framed: FxHashMap::default(),
+                crossing: None,
+                rested: None,
             },
             prediction: None,
             last_transfer_serial: None,
@@ -1353,6 +1355,7 @@ impl Client {
             self.conn.send(ToServer::OpenInventory);
         }
         let moved_for = self.step_physics(input, dt);
+        self.tell_crossing();
         // Where the camera goes by: placed before the physics step, the body would trail it by
         // part of a tick and catch up on each tick.
         let pos = self.smooth_pos();
@@ -1638,6 +1641,10 @@ impl Client {
         let mut ambient_steps = 0;
         if self.joined {
             let air_if_missing = world::SeenCells { world, air_if_missing: true };
+            let sensing = self.senses();
+            if !sensing {
+                self.surfaces.rested = None;
+            }
             self.accum += dt.min(0.25);
             while self.accum >= STEP {
                 self.accum -= STEP;
@@ -1654,6 +1661,9 @@ impl Client {
                     self.player.pos = e;
                 }
                 self.player.prev = self.player.pos;
+                // The player as this step begins, to take the step back if what it goes through
+                // holds it.
+                let start = (sensing && self.surfaces.crossing.is_none()).then(|| Box::new(self.player.clone()));
                 input.count_ticks(&mut self.key_ticks);
                 let flying = self.player.flying || self.player.noclip;
                 let gravity = c.dims[world.dim as usize].gravity as f64;
@@ -1688,7 +1698,9 @@ impl Client {
                         }
                     }
                 }
-                if !ready {
+                // Past a surface that tells of crossings the player waits out the frame's other
+                // steps: what is there is for whoever is told to say, before the next is taken.
+                if !ready || self.surfaces.crossing.is_some() {
                     continue;
                 }
                 // On a mount the seat carries it; in one that steers its keys move the mount.
@@ -1735,6 +1747,13 @@ impl Client {
                     .riding
                     .map_or(self.player.pos - self.player.prev, |(_, before, now)| now - before);
                 self.me.body_target = physics::turn_body(self.me.body_target, self.player.yaw, walked);
+                if let Some(start) = start {
+                    let (crossed, rested) = self.sense_step(at, step_ticks);
+                    self.surfaces.rested = rested;
+                    if let Some(crossed) = crossed {
+                        self.surfaces.crossing = Some((crossed, start));
+                    }
+                }
                 if crate::log::on(crate::log::Channel::Physics, log::Level::Trace) {
                     let p = &self.player;
                     let feet = p.pos.floor().as_ivec3() - glam::IVec3::Y;

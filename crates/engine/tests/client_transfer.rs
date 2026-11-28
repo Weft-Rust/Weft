@@ -11,7 +11,7 @@ use weft_engine::{
     content::{AIR, content},
     input::Input,
     modloader,
-    net::{ToClient, ToServer, local_pair},
+    net::{EntityView, ToClient, ToServer, local_pair},
     server::lod_tops::LodColumn,
     world::Cube,
 };
@@ -79,6 +79,7 @@ fn warm_crossing_draws_before_ack_and_coordinates_continue_from_the_confirmed_ex
     game.update(&mut gpu, &textures, &mut input, 0.);
     while server.recv().is_some() {}
     let mut predicted = EntityTransfer {
+        frame: 0,
         dimension: dest,
         token: 11,
         position: exit.to_array().into(),
@@ -305,4 +306,61 @@ fn warm_crossing_draws_before_ack_and_coordinates_continue_from_the_confirmed_ex
         std::thread::yield_now();
     }
     assert_eq!(game.here.world.cube(kept).unwrap().light(23), MARKER_LIGHT, "the authoritative edit outlives the worker");
+
+    // A transfer said in the grid of a structure: the client puts the player where it has the
+    // structure, turned with it, as the server does by where it has it.
+    let ship = 900;
+    let berth = at + DVec3::new(6., 0., 0.);
+    let turn = glam::Quat::from_rotation_y(0.5);
+    server.send(ToClient::Spawn {
+        dim: dest,
+        list: vec![EntityView {
+            id: ship,
+            kind: c.game.falling_kind,
+            pos: berth,
+            has_space: true,
+            yaw: 0.,
+            pitch: 0.,
+            body_yaw: 0.,
+            born: 0,
+            strode: 0.,
+            stride: 0.,
+            rotation: Some(turn.to_array()),
+            hidden_mode: false,
+        }],
+    });
+    game.update(&mut gpu, &textures, &mut input, 0.);
+    let deck = weft_engine::physics::Transform::rotated(berth, turn.as_dquat().normalize());
+    let local = DVec3::new(1.5, 1., 2.5);
+    let walk = DVec3::new(0., 0., -4.);
+    let onto = EntityTransfer {
+        frame: ship,
+        position: local.to_array().into(),
+        velocity: walk.to_array().into(),
+        yaw: 0.3,
+        pitch: 0.,
+        dimension: dest,
+        token: 21,
+    };
+    assert!(game.predict_transfer(&onto), "onto a structure the client has");
+    assert!(game.player.pos.distance(deck.to_world(local)) < 1e-6, "at {}", game.player.pos);
+    assert!((game.player.vel * 20.).distance(deck.vector_to_world(walk)) < 1e-6);
+    assert!((game.player.yaw - 0.8).abs() < 1e-5, "the look turns with the deck: {}", game.player.yaw);
+    assert!(!game.predict_transfer(&EntityTransfer { frame: ship + 1, token: 22, ..onto }), "not onto one it does not have");
+    // The server has the structure a block further on, and the player a quarter of a block
+    // aside on its deck. The two are compared on the deck: the quarter is taken, the block is
+    // only where each has the structure.
+    let rel = local + DVec3::X * 0.25;
+    server.send(ToClient::Transferred {
+        serial: 28,
+        token: 21,
+        dim: dest,
+        pos: deck.to_world(rel) + DVec3::Z,
+        velocity: deck.vector_to_world(walk),
+        yaw: 0.8,
+        pitch: 0.,
+        frame: Some((ship, rel)),
+    });
+    game.update(&mut gpu, &textures, &mut input, 0.);
+    assert!(game.player.pos.distance(deck.to_world(rel)) < 1e-6, "at {}", game.player.pos);
 }

@@ -53,6 +53,7 @@ fn transfer_applies_motion_once_and_discards_source_moves_until_the_matching_ack
     let pos = region.entities.get(id).unwrap().pos;
     let vel = DVec3::new(-3., 1., 2.);
     let transfer = EntityTransfer {
+        frame: 0,
         position: pos.to_array().into(),
         velocity: vel.to_array().into(),
         yaw: 1.3,

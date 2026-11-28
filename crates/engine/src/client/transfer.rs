@@ -15,7 +15,10 @@ pub(super) struct Pending {
     started: Instant,
     player: LocalPlayer,
     scene: SceneTransition,
+    /// Where the player was put, in the world.
     target: EntityTransfer,
+    /// The transfer as it was asked: in the grid of a structure, when it leads onto one.
+    asked: EntityTransfer,
     deferred: Vec<ToClient>,
 }
 
@@ -62,10 +65,42 @@ impl LocalPlayer {
 }
 
 impl Client {
-    pub fn predict_transfer(&mut self, target: &EntityTransfer) -> bool {
-        if !self.joined || self.dead || self.me.vehicle.is_some() || !target.valid() || target.token == 0 {
+    /// A transfer said in the grid of a structure, in the world: where the client has the
+    /// structure at this physics step, turned with it and moving as it moves, as the server
+    /// places the same transfer by where it has the structure. `None` for a structure the
+    /// client does not have.
+    fn transfer_placed(&self, asked: &EntityTransfer) -> Option<EntityTransfer> {
+        if asked.frame == 0 {
+            return Some(*asked);
+        }
+        let entities = if asked.dimension == self.here.world.dim {
+            &self.here.entities
+        } else {
+            &self.surfaces.scenes.get(&asked.dimension)?.entities
+        };
+        let structure = entities.get(&asked.frame)?;
+        let at = self.body_tick(self.body_clock);
+        let (now, was) = (structure.known(at), structure.known(at - STEP * self.tick_rate));
+        let (pos, velocity) = (crate::world::dvec(asked.position), crate::world::dvec(asked.velocity));
+        let placed = now.to_world(pos);
+        let carried = (placed - was.to_world(pos)) * f64::from(crate::world::TPS);
+        let (yaw, pitch) = crate::opening::look_from(now, asked.yaw, asked.pitch);
+        Some(EntityTransfer {
+            position: placed.to_array().into(),
+            velocity: (now.vector_to_world(velocity) + carried).to_array().into(),
+            yaw,
+            pitch,
+            frame: 0,
+            ..*asked
+        })
+    }
+
+    pub fn predict_transfer(&mut self, asked: &EntityTransfer) -> bool {
+        if !self.joined || self.dead || self.me.vehicle.is_some() || !asked.valid() || asked.token == 0 {
             return false;
         }
+        let Some(target) = self.transfer_placed(asked) else { return false };
+        let target = &target;
         // One crossing at a time. Until the server has answered the last, the step that would
         // cross is not taken: gone on, the player would be past the opening in the wrong world,
         // and fast enough along a short way between two openings that is every time.
@@ -109,7 +144,8 @@ impl Client {
         let player = self.player.clone();
         let scene = SceneTransition::begin(self, target.dimension, pos, target.yaw, target.pitch);
         self.place_transfer(target, None);
-        self.prediction = Some(Box::new(Pending { started: Instant::now(), player, scene, target: *target, deferred: Vec::new() }));
+        self.prediction =
+            Some(Box::new(Pending { started: Instant::now(), player, scene, target: *target, asked: *asked, deferred: Vec::new() }));
         log::trace!(target: "surface_trace", "frame={} event=predict token={} dim={} pos={pos:?}", self.surfaces.frame, target.token, target.dimension);
         true
     }
@@ -186,6 +222,7 @@ impl Client {
                     dimension: dim,
                     position: pos.to_array().into(),
                     velocity: velocity.to_array().into(),
+                    frame: 0,
                     yaw,
                     pitch,
                 };
@@ -202,6 +239,21 @@ impl Client {
                     }
                     if let Some(p) = self.prediction.take() {
                         let expected = crate::world::dvec(p.target.position);
+                        // Sent onto a structure and landed on it, the two places are compared on
+                        // the structure, where the client has it now: it has it a little behind
+                        // the server, and that is no miss, nor is how far it has carried the
+                        // player since.
+                        let on_deck = frame
+                            .filter(|f| f.0 == p.asked.frame)
+                            .and_then(|(id, rel)| {
+                                let place = self
+                                    .here
+                                    .entities
+                                    .get(&id)?
+                                    .known(self.body_tick(self.body_clock));
+                                Some((place.to_world(crate::world::dvec(p.asked.position)), place.to_world(rel)))
+                            });
+                        let (expected, pos) = on_deck.unwrap_or((expected, pos));
                         let now = reconciled_position(expected, self.player.pos, pos);
                         let prev = reconciled_position(expected, self.player.prev, pos);
                         let continued = expected.distance_squared(pos) <= 4.0;

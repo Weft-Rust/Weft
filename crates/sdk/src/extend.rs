@@ -297,7 +297,8 @@ schema_values!(
     abi::ProjectileHit,
     abi::KeyChange,
     abi::EffectChange,
-    abi::FeaturePlaced
+    abi::FeaturePlaced,
+    abi::SurfaceCrossed
 );
 
 /// The engine's events with no question before them; the others are `actions`.
@@ -320,6 +321,10 @@ pub static ENTITY_REMOVED: Event<abi::Removed> = Event::named(abi::event::ENTITY
 pub static FEATURE_PLACED: Event<abi::FeaturePlaced> = Event::named(abi::event::FEATURE_PLACED);
 /// An effect ran out or was taken off.
 pub static EFFECT_ENDED: Event<abi::EffectChange> = Event::named(abi::event::EFFECT_ENDED);
+/// An entity's move took the middle of its box through a surface whose `SURFACE_LINK` has
+/// `through::SENSOR`: which side it came from, where across the rectangle and how far into the
+/// move. A player's is told right after the move its client sent, anything else's in the tick.
+pub static SURFACE_CROSSED: Event<abi::SurfaceCrossed> = Event::named(abi::event::SURFACE_CROSSED);
 /// The strongest applied collision impulse with each obstacle during a ship's tick.
 pub static SHIP_COLLISION: Event<abi::ShipCollision> = Event::named(abi::event::SHIP_COLLISION);
 

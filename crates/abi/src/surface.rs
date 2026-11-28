@@ -97,6 +97,46 @@ impl SurfaceLink {
     }
 }
 
+/// Something crossed a surface whose link has `through::SENSOR` (`event::SURFACE_CROSSED`): the
+/// middle of its box went through the rectangle, from one side of its plane to the other.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceCrossed {
+    pub entity: u64,
+    pub holder: u64,
+    /// Where it went through, in the grid of the holder.
+    pub point: [f64; 3],
+    /// The same across the rectangle: -1 to 1 along `half_right` and along `half_up`.
+    pub uv: [f64; 2],
+    /// How much of the step lay before the surface, 0 to 1.
+    pub fraction: f64,
+    /// 1: it came from the side `half_right x half_up` points to. -1: from the other.
+    pub side: i32,
+    /// Zero.
+    pub reserved: u32,
+    /// The body as the move ended, in the grid of the holder as that grid stands then: its
+    /// feet, and its velocity relative to the grid in blocks per second (on a structure, less
+    /// the structure's own motion where the body is).
+    pub position: [f64; 3],
+    pub velocity: [f64; 3],
+    /// Where it looks, in the grid's axes: radians, as `EntityState`.
+    pub yaw: f32,
+    pub pitch: f32,
+}
+impl crate::Schema for SurfaceCrossed {
+    const SCHEMA: &'static str = "{entity:u64,holder:u64,point:[f64;3],uv:[f64;2],fraction:f64,side:i32,reserved:u32,position:[f64;3],velocity:[f64;3],yaw:f32,pitch:f32}";
+}
+
+/// What `Host::reg_client_surface_crossed` callbacks are called with.
+#[repr(C)]
+pub struct ClientCrossingArgs {
+    pub client: *mut crate::ClientCtx,
+    pub crossing: SurfaceCrossed,
+    /// Set to hold the player before the surface for now: the engine takes the step back, and
+    /// the next one crosses again.
+    pub hold: u32,
+}
+
 /// A bounded scene subscription requested near the owning entity, independent of rendering.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]

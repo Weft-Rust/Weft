@@ -368,6 +368,7 @@ schema_data!(
     BrainMemory,
     HeldChange,
     SurfaceLink,
+    SurfaceCrossed,
     SurfaceView,
     SceneInterest,
     ShapeStep,

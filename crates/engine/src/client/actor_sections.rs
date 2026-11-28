@@ -134,22 +134,18 @@ impl Client {
                 .collect();
             for (holder, opening) in openings {
                 let view = &opening.view;
-                let center = DVec3::from_array(view.center);
-                let r = DVec3::from_array(view.half_right);
-                let u = DVec3::from_array(view.half_up);
-                let cross = r.cross(u);
-                let n = cross.normalize();
-                // Dual basis also handles skewed apertures.
-                let across = u.cross(cross) / cross.length_squared();
-                let up = cross.cross(r) / cross.length_squared();
+                // The plane, and below the point of a body that says its side, are those a crossing
+                // is told by (`opening::step`): what is drawn before the surface has not crossed.
+                let plane = crate::opening::Plane::of(view);
+                let crate::opening::Plane { center, normal: n, across, up } = plane;
                 let rotation = opening.rotation;
                 for &(id, e, half) in &actors {
                     if id == holder {
                         continue;
                     }
                     let dims = e.dims();
-                    let mid = (e.pos - center) + DVec3::Y * (dims.height * 0.5);
-                    let distance = n.dot(mid);
+                    let middle = crate::opening::middle(e.pos, dims.height);
+                    let (mid, distance) = (middle - center, plane.before(middle));
                     if distance.abs() > half.dot(n.abs())
                         || mid.dot(across).abs() - half.dot(across.abs()) > 1. + 0.001 * across.length()
                         || mid.dot(up).abs() - half.dot(up.abs()) > 1. + 0.001 * up.length()

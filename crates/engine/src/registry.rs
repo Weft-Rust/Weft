@@ -474,6 +474,8 @@ pub struct Game {
     /// `Host::reg_client_frame`, in mod order.
     pub client_frames: Vec<(ModId, Callback)>,
     pub client_after_moves: Vec<(ModId, Callback)>,
+    /// `Host::reg_client_surface_crossed`, in mod order.
+    pub client_crossings: Vec<(ModId, Callback)>,
     /// Camera modifiers after the active mode, in mod order.
     pub camera_frames: Vec<(ModId, Callback)>,
     /// (model, bone, how it moves), from `entry_kind::BONE_MOTION`.
@@ -891,6 +893,7 @@ pub struct RawGame {
     pub command_extensions: Vec<(ModId, CommandExtension)>,
     pub client_frames: Vec<(ModId, Callback)>,
     pub client_after_moves: Vec<(ModId, Callback)>,
+    pub client_crossings: Vec<(ModId, Callback)>,
     pub camera_frames: Vec<(ModId, Callback)>,
     /// (owner, name, side, callback).
     /// (owner, channel, schema, side, callback).
@@ -1644,6 +1647,7 @@ pub const ENGINE_EVENTS: &[(&str, &str, u32)] = {
         (abi::event::EFFECT_ENDED, abi::EffectChange::SCHEMA, size_of::<abi::EffectChange>() as u32),
         (abi::action::PROJECTILE_HIT, abi::ProjectileHit::SCHEMA, size_of::<abi::ProjectileHit>() as u32),
         (abi::event::KEY, abi::KeyChange::SCHEMA, size_of::<abi::KeyChange>() as u32),
+        (abi::event::SURFACE_CROSSED, abi::SurfaceCrossed::SCHEMA, size_of::<abi::SurfaceCrossed>() as u32),
     ]
 };
 
@@ -2219,6 +2223,7 @@ pub fn freeze(
     for r in raws {
         g.client_frames.extend(r.client_frames);
         g.client_after_moves.extend(r.client_after_moves);
+        g.client_crossings.extend(r.client_crossings);
         g.camera_frames.extend(r.camera_frames);
         packets.extend(r.packets);
         event_handlers.extend(r.event_handlers);
@@ -2236,6 +2241,7 @@ pub fn freeze(
     g.ship_kind = tables.1.ids(ek::ENTITY)[SHIP];
     g.client_frames.sort_by_key(|h| order(h.0));
     g.client_after_moves.sort_by_key(|h| order(h.0));
+    g.client_crossings.sort_by_key(|h| order(h.0));
     g.camera_frames.sort_by_key(|h| order(h.0));
     let configs = take_kind(&mut entries, ek::CONFIG);
     let mut kind = |kind: u32| {

@@ -753,6 +753,21 @@ impl Registry {
         unsafe { (host().reg_client_after_move)(self.raw, cb) }
     }
 
+    /// When a physics step takes the local player through a surface whose `SURFACE_LINK` has
+    /// `through::SENSOR`: the same crossing the server tells with `SURFACE_CROSSED`, for a mod
+    /// to answer ahead of it (`Client::predict_transfer`). Called after that step, before the
+    /// next and before the camera is placed. Return true to hold the player: the step is then
+    /// taken back, and the next one crosses again (the far side is not here yet).
+    pub fn client_surface_crossed(&mut self, f: impl Fn(&Client, &abi::SurfaceCrossed) -> bool + Send + Sync + 'static) {
+        let cb = callback(move |a: &mut abi::ClientCrossingArgs| {
+            if f(&Client::from_raw(a.client), &a.crossing) {
+                a.hold = 1;
+            }
+        });
+        // SAFETY: Registration installs the owned callback in the current mod's registrar.
+        unsafe { (host().reg_client_surface_crossed)(self.raw, cb) }
+    }
+
     /// Every frame on the client for each entity of `kind`, the local player too: its effects
     /// (wing flaps, sparks, purring), any number of mods on one kind. The engine's steps, idle
     /// noises and death smoke go on unless the kind says otherwise (`.effect(..)`, `.own_effects()`).

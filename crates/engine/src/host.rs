@@ -126,6 +126,7 @@ pub static HOST: Host = Host {
     gizmo_text,
     reg_client_frame,
     reg_client_after_move,
+    reg_client_surface_crossed,
     reg_camera_frame,
     client_pose_bone: crate::app::api::client_pose_bone,
     client_bone_position: crate::app::api::client_bone_position,
@@ -2649,6 +2650,12 @@ unsafe extern "C" fn reg_client_after_move(r: *mut abi::Registrar, cb: Callback)
     // SAFETY: Registration callbacks receive the live registrar for this mod.
     let r = unsafe { reg(r) };
     r.game.client_after_moves.push((r.owner, cb));
+}
+
+unsafe extern "C" fn reg_client_surface_crossed(r: *mut abi::Registrar, cb: Callback) {
+    // SAFETY: Registration callbacks receive the live registrar for this mod.
+    let r = unsafe { reg(r) };
+    r.game.client_crossings.push((r.owner, cb));
 }
 
 unsafe extern "C" fn reg_camera_frame(r: *mut abi::Registrar, cb: Callback) {

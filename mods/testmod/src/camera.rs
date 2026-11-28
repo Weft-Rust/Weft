@@ -6,6 +6,20 @@ pub static ORBIT: CameraMode = CameraMode::named("orbit");
 static ORBIT_KEY: Key = Key::named("orbit");
 static RETURN_VIEW: EntityKind = EntityKind::named("return_view");
 static DISPLAY: EntityKind = EntityKind::named("survey_display");
+/// A surface that only tells of what crosses it.
+static TRIPWIRE: EntityKind = EntityKind::named("tripwire");
+static TRIPPED: Component<Tripped> = Component::named("testmod:tripped");
+
+value! {
+    /// The last crossing of a tripwire and how many there were, kept on it for whoever asks.
+    #[derive(Default)]
+    pub struct Tripped {
+        pub entity: u64,
+        pub fraction: f64,
+        pub count: u32,
+        pub side: i32,
+    }
+}
 
 pub fn register(r: &mut Registry) {
     r.entity(&DISPLAY)
@@ -43,6 +57,19 @@ pub fn register(r: &mut Registry) {
                 ..Default::default()
             })
         });
+    r.entity_component(&TRIPPED, Tripped::default(), 0);
+    r.entity(&TRIPWIRE)
+        .attach(&SURFACE_VIEW)
+        .attach(&SURFACE_LINK)
+        .attach(&TRIPPED);
+    r.on_event(&SURFACE_CROSSED, |crossings| {
+        let w = crossings.world();
+        for crossed in crossings.iter() {
+            if let Some(tripped) = w.component_mut(crossed.holder, &TRIPPED) {
+                *tripped = Tripped { entity: crossed.entity, fraction: crossed.fraction, count: tripped.count + 1, side: crossed.side };
+            }
+        }
+    });
     r.camera(&ORBIT)
         .shot(shot::orbit(6.0))
         .key(&ORBIT_KEY, "O")

@@ -202,6 +202,8 @@ pub struct Player {
     /// Set by teleports: moves sent before the client saw the teleport are stale and would read
     /// as a long fall, so they are ignored until one arrives near this point.
     teleported: Option<DVec3>,
+    /// The tick in which its last move was asked at the surfaces that tell of crossings.
+    sensed: u64,
     /// Ignore movement from the old world until the ordered transfer acknowledgement.
     pending_transfer: Option<u64>,
     /// The tick the transfer still waited on was told to the client.
@@ -640,6 +642,7 @@ impl Server {
                 surface_terrain: Default::default(),
                 vis: None,
                 teleported: None,
+                sensed: 0,
                 pending_transfer: None,
                 transfer_told: 0,
                 opening_mining: None,

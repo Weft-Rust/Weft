@@ -119,8 +119,15 @@ fn a_structure_in_a_scene_is_meshed_once_and_kept_across_a_crossing() {
 
     // The player goes through, before the server has said so. The two dimensions change
     // places with their structures: the meshes are the ones there were, at once and after.
-    let mut crossing =
-        EntityTransfer { dimension: away, token: 11, position: exit.to_array().into(), velocity: [0.; 3].into(), yaw: 0., pitch: 0. };
+    let mut crossing = EntityTransfer {
+        dimension: away,
+        token: 11,
+        position: exit.to_array().into(),
+        velocity: [0.; 3].into(),
+        yaw: 0.,
+        pitch: 0.,
+        frame: 0,
+    };
     let ready = Instant::now() + Duration::from_secs(10);
     while !game.predict_transfer(&crossing) {
         assert!(Instant::now() < ready, "the destination was not ready to cross into");

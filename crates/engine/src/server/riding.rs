@@ -339,6 +339,7 @@ impl Dim {
             return;
         };
         let dy = pos.y - m.pos.y;
+        let old = m.pos;
         m.moved = (pos - m.pos).with_y(0.0).length() as f32;
         (m.pos, m.yaw, m.vel, m.on_ground) = (pos, yaw, vel, on_ground);
         let fell = super::entity::track_fall(&mut m.fall, dy, on_ground, m.in_liquid);
@@ -349,6 +350,8 @@ impl Dim {
             self.riders_fall(space_id, c, mount, f);
         }
         self.seat_riders(c);
+        // The mount is what crosses: its riders go where it goes.
+        self.tell_step(c, mount, old, None, false);
     }
 
     /// A mount's fall hurts its riders too, when its kind says so (`RIDERS_FALL`).

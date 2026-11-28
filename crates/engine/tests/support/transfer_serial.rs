@@ -6,8 +6,15 @@ fn repeated_token_applies_the_pose_and_duplicate_serial_only_acknowledges() {
     let mut dimension = 0;
     let mut last = None;
     let mut applied = 0;
-    let first =
-        EntityTransfer { dimension: 1, token: 42, position: [3., 4., 5.].into(), velocity: [4., 2., -1.].into(), yaw: 0.5, pitch: -0.25 };
+    let first = EntityTransfer {
+        dimension: 1,
+        token: 42,
+        position: [3., 4., 5.].into(),
+        velocity: [4., 2., -1.].into(),
+        yaw: 0.5,
+        pitch: -0.25,
+        frame: 0,
+    };
     let second =
         EntityTransfer { dimension: 0, position: [10., -2., 8.].into(), velocity: [-2., 5., 6.].into(), yaw: -0.7, pitch: 0.3, ..first };
     let (mut conn, mut server) = crate::net::local_pair();

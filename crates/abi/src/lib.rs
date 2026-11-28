@@ -12,7 +12,9 @@ pub mod data;
 pub mod editor;
 pub mod environment;
 mod surface;
-pub use surface::{Place, SceneInterest, SurfaceCameraArgs, SurfaceLink, SurfaceOutput, SurfaceView, ViewPose, through};
+pub use surface::{
+    ClientCrossingArgs, Place, SceneInterest, SurfaceCameraArgs, SurfaceCrossed, SurfaceLink, SurfaceOutput, SurfaceView, ViewPose, through,
+};
 
 use core::ffi::c_void;
 use core::sync::atomic::AtomicU32;
@@ -99,7 +101,11 @@ impl core::ops::Sub for BlockPos {
     }
 }
 
-/// An atomic transfer expressed in the destination dimension's world axes.
+/// An atomic transfer expressed in a grid of the destination dimension: the world's own
+/// (`frame` 0), or the one a moving structure carries (`frame`: its entity). The engine puts it
+/// in the world where that structure is at the moment the transfer is made, turns the velocity
+/// and the look with it and adds the structure's own motion to the velocity; a transfer onto a
+/// structure that is not there is refused.
 /// Angles are radians; pitch must be in [-π/2, π/2]. Velocity is blocks per second. A predicted local
 /// transfer and its authoritative counterpart must use the same token.
 #[repr(C)]
@@ -108,6 +114,7 @@ pub struct EntityTransfer {
     pub position: Vec3,
     pub velocity: Vec3,
     pub token: u64,
+    pub frame: u64,
     pub yaw: f32,
     pub pitch: f32,
     pub dimension: u32,
@@ -4667,6 +4674,10 @@ pub struct Host {
     /// `ClientFrameArgs`, every frame on the client before input is handled; may drive the client.
     pub reg_client_frame: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
     pub reg_client_after_move: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
+    /// `ClientCrossingArgs`, on the client when a physics step takes the local player through a
+    /// surface whose link has `through::SENSOR`, before the next step and before the camera is
+    /// placed; may drive the client (`client_predict_transfer`).
+    pub reg_client_surface_crossed: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
     pub reg_camera_frame: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
     /// Moves a bone of what `entity` is or has on, for the next frame: radians about x, y, z, pixels, scale.
     pub client_pose_bone:
@@ -5440,6 +5451,12 @@ pub mod event {
     pub const KEY: &str = "core:key";
     /// `EffectChange`: an effect ran out or was taken off.
     pub const EFFECT_ENDED: &str = "core:effect_ended";
+    /// `SurfaceCrossed`: an entity's move took the middle of its box through a surface whose link
+    /// has `through::SENSOR`. Told in the region of the surface's holder in the tick of the move,
+    /// or for a player right after the move its client sent, before the next one is taken. One
+    /// is told a move, the first surface on its way; what rides something is not told, what it
+    /// rides is.
+    pub const SURFACE_CROSSED: &str = "core:surface_crossed";
     /// `FeaturePlaced`: a feature on a grid stands in the world now, its start's cube generated
     /// (a village to put on a map, its guards to name).
     pub const FEATURE_PLACED: &str = "core:feature_placed";
