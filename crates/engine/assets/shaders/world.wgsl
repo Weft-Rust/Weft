@@ -125,11 +125,12 @@ fn texture_frame(name: u32) -> Frame {
 
 // A corner's light where another dimension's sky comes through an opening: five levels of
 // 3 bits, and whose sky it is from a bit of each corner. That dimension's own daylight weighs
-// its sky; the brighter of the two skies shows.
-fn guest_lit(lo: u32, hi: u32, c: u32) -> vec4<f32> {
+// its sky; the brighter of the two skies shows. On a moving structure (`k`) its own light is
+// what the world's leaves of it there, as on any of its faces.
+fn guest_lit(lo: u32, hi: u32, c: u32, k: i32) -> vec4<f32> {
     let l = (select(lo, hi, c >= 2u) >> ((c & 1u) * FACE_CORNER_SHIFT)) & 65535u;
     let b = FACE_GUEST_BITS;
-    let own = vec4<f32>(vec4<u32>(l, l >> b, l >> (2u * b), l >> (3u * b)) & vec4(FACE_GUEST_MASK)) / f32(FACE_GUEST_MASK);
+    let own = on_body(vec4<f32>(vec4<u32>(l, l >> b, l >> (2u * b), l >> (3u * b)) & vec4(FACE_GUEST_MASK)) / f32(FACE_GUEST_MASK), k);
     let level = f32((l >> (4u * b)) & FACE_GUEST_MASK) / f32(FACE_GUEST_MASK);
     let whose = ((lo >> 15u) & 1u) | ((lo >> 31u) & 1u) << 1u | ((hi >> 15u) & 1u) << 2u | (hi >> 31u) << 3u;
     let theirs = scene.guest[whose];
@@ -187,7 +188,7 @@ fn face_vertex(vi: u32, ii: u32) -> VOut {
     out.glow = glow_of(fr.a);
     out.light = on_body(corner_light(w2, w3, c), origins[ii].w);
     if (w0 & FACE_GUEST) != 0u {
-        out.light = guest_lit(w2, w3, c);
+        out.light = guest_lit(w2, w3, c, origins[ii].w);
     }
     let o = origins[ii] + g.cam_cube;
     out.slot = shader_of(tex_id);
@@ -258,7 +259,7 @@ fn quad_vertex(vi: u32, ii: u32) -> VOut {
     out.glow = glow_of(fr.a);
     out.light = on_body(corner_light(light0, light1, c), origins[ii].w);
     if ((uvw >> QUAD_TINT_SHIFT) & QUAD_GUEST) != 0u {
-        out.light = guest_lit(light0, light1, c);
+        out.light = guest_lit(light0, light1, c, origins[ii].w);
     }
     let o = origins[ii] + g.cam_cube;
     out.slot = shader_of(tex_id);

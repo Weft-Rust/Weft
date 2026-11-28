@@ -351,8 +351,38 @@ impl Space {
                 let mut light = Lighter::new(&mut cubes, c, true);
                 light.light_new(cp, true);
                 self.light_dirty.extend(light.changed);
+                // The cube was lit whole, as if no opening cut its cells.
+                let cells = self.seam_cells(|seams| seams.around(cp).to_vec());
+                self.mend_light(c, &cells);
             }
         }
+    }
+
+    /// Seam cells of this space among `pick`'s, each with the way out of the half it does not keep.
+    fn seam_cells(&self, pick: impl FnOnce(&crate::world::seam::Seams) -> Vec<IVec3>) -> Vec<(IVec3, u8)> {
+        let Some((seams, _)) = &self.seams else { return Vec::new() };
+        pick(seams)
+            .into_iter()
+            .filter_map(|p| Some((p, seams.get(p)?.back)))
+            .collect()
+    }
+
+    /// Sets the light of a structure right around seam cells (`Lighter::mend`): they changed, or
+    /// light was laid across them without regard.
+    pub(super) fn mend_light(&mut self, c: &Content, cells: &[(IVec3, u8)]) {
+        if cells.is_empty() {
+            return;
+        }
+        let seams = self.seams.as_ref().map(|(s, id)| (&**s, *id));
+        let changed = light::mend(&mut Cubes(&mut self.cubes), c, Sky::Open, &self.body_light, seams, &mut self.light_out, cells);
+        self.light_dirty.extend(changed);
+    }
+
+    /// Takes in light other grids sent to cells of a structure through openings.
+    pub(super) fn receive_light(&mut self, c: &Content, inbox: &[light::Cross]) {
+        let seams = self.seams.as_ref().map(|(s, id)| (&**s, *id));
+        let changed = light::receive(&mut Cubes(&mut self.cubes), c, Sky::Open, &self.body_light, seams, &mut self.light_out, inbox);
+        self.light_dirty.extend(changed);
     }
 
     pub(super) fn geometry_changed(&mut self) {
@@ -409,6 +439,9 @@ impl Space {
             light.light_new(pos, true);
         }
         self.light_dirty.extend(light.changed);
+        // All of it was lit as if no opening cut its cells, and without what came through them.
+        let cells = self.seam_cells(|seams| seams.cells().map(|(p, _)| p).collect());
+        self.mend_light(c, &cells);
     }
 
     pub(super) fn relight_at(&mut self, c: &Content, sky_light: bool, pos: IVec3, old: Option<u32>) {

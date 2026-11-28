@@ -13,17 +13,47 @@ use weft_abi::SurfaceView;
 use super::{DIRS, cube_of};
 
 /// A grid of cells, which a cell's position is in: the world's own of a dimension (`frame` 0),
-/// or the one a structure carries (`frame`: its entity). Only the world's grids have seams and
-/// are handed light yet; the address says the rest so that what comes later is no change to it.
+/// or the one a structure carries (`frame`: its entity). Either has seams and is handed light.
+/// A structure's grid holds the structure alone: an opening it holds joins a room to the cells
+/// of its hull, not to the world's cells around it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Grid {
     pub dim: u32,
     pub frame: u64,
 }
 
+/// How sky gets across a seam from one grid into another (`Grid::sky_into`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkyWay {
+    /// As the sky light it is, in the flood.
+    Flood,
+    /// Kept apart, with whose sky it is (`guest_sky`).
+    Guest,
+    /// Not at all.
+    Shut,
+}
+
 impl Grid {
     pub const fn world(dim: u32) -> Self {
         Self { dim, frame: 0 }
+    }
+
+    /// How sky in a cell of this grid gets across a seam into grid `to`: the one rule for it,
+    /// which the server's light and every client's go by. A structure is lit as if it stood
+    /// under open sky, wherever it is, so the sky in its grid is no sky to hand on: none leaves
+    /// it. The sky of a world's grid floods on into the grid of the same world. Into a
+    /// structure's grid, as into another dimension, it comes as a guest: there it is weighed
+    /// against the light the structure has where it stands, which the flood knows nothing of.
+    pub fn sky_into(self, to: Grid) -> SkyWay {
+        if self == to {
+            SkyWay::Flood
+        } else if self.frame != 0 {
+            SkyWay::Shut
+        } else if to.frame == 0 && to.dim == self.dim {
+            SkyWay::Flood
+        } else {
+            SkyWay::Guest
+        }
     }
 }
 
@@ -244,8 +274,8 @@ pub fn guest_sky(
     };
     for (cell, seam) in seams.cells() {
         let peer = seam.peer;
-        // Another grid under the same sky is no guest.
-        if peer.grid.dim == grid.dim {
+        // Sky that floods across, or does not cross at all, is no guest.
+        if peer.grid.sky_into(grid) != SkyWay::Guest {
             continue;
         }
         let back = seam.back as usize;

@@ -302,6 +302,8 @@ pub struct Server {
     player_list_text: std::collections::HashMap<String, String>,
     /// Openings that carry light, as last seen (carry_light).
     light_links: Vec<crate::world::seam::Link>,
+    /// The seams of structures' grids those openings make, each structure's to follow.
+    body_seams: FxHashMap<crate::world::seam::Grid, Arc<crate::world::seam::Seams>>,
     /// Generated and inserted totals at the last `load` report.
     load_seen: (u64, u64),
     /// World rule values by rule id.
@@ -548,6 +550,7 @@ impl Server {
                 .unwrap_or_default(),
             cfg,
             light_links: Vec::new(),
+            body_seams: FxHashMap::default(),
             tick_rate: TPS,
             frozen: false,
             steps: 0,

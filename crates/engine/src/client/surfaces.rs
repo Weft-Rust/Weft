@@ -19,7 +19,7 @@ pub(crate) struct Surfaces {
     /// Daylight of each dimension shown, for the sky it gives others (Scene::guest), and
     /// what that sky was last worked out for.
     pub(super) climates: [[f32; 4]; surface_light::SKIES],
-    pub(super) shown: Vec<(u32, usize)>,
+    pub(super) shown: Vec<(crate::world::seam::Grid, usize)>,
     pub(super) seams: FxHashMap<crate::world::seam::Grid, std::sync::Arc<crate::world::seam::Seams>>,
     /// The rectangles of the dimension shown as their holders say them: each in the grid of its
     /// holder (the world's, or of the structure a block is part of).

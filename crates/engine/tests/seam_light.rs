@@ -4,8 +4,8 @@ use rustc_hash::FxHashMap;
 use std::path::Path;
 use weft_abi::SurfaceView;
 use weft_engine::content::content;
-use weft_engine::world::light::{Cross, CubeMap, Lighter};
-use weft_engine::world::seam::{Grid, Link, Next, Seams, guest_sky};
+use weft_engine::world::light::{self, Cross, CubeMap, Lighter, Sky};
+use weft_engine::world::seam::{Grid, Link, Next, Seams, SkyWay, guest_sky};
 use weft_engine::world::{Cube, cube_of, local_index};
 
 #[derive(Default)]
@@ -23,6 +23,10 @@ impl CubeMap for Map {
 impl Map {
     fn light(&self, p: IVec3) -> u8 {
         (self.0[&cube_of(p)].light(local_index(p)) >> 8) as u8
+    }
+
+    fn sky(&self, p: IVec3) -> u8 {
+        self.0[&cube_of(p)].light(local_index(p)) as u8
     }
 }
 
@@ -66,8 +70,15 @@ fn view(cell: IVec3) -> SurfaceView {
 
 type Glow = FxHashMap<IVec3, [u8; 3]>;
 
-/// Lights or puts out a lamp and carries light between the spaces until it settles.
+/// Lights or puts out a lamp and carries light between the spaces until it settles: each the
+/// world of the dimension of its number.
 fn lamp(maps: &mut [Map], seams: &FxHashMap<Grid, Seams>, glows: &mut [Glow], space: usize, at: IVec3, on: bool) {
+    let grids: Vec<Grid> = (0..maps.len() as u32).map(Grid::world).collect();
+    lamp_in(maps, &grids, seams, glows, space, at, on);
+}
+
+/// `lamp` between spaces that are the `grids`.
+fn lamp_in(maps: &mut [Map], grids: &[Grid], seams: &FxHashMap<Grid, Seams>, glows: &mut [Glow], space: usize, at: IVec3, on: bool) {
     if on {
         glows[space].insert(at, [15, 0, 0]);
     } else {
@@ -77,7 +88,7 @@ fn lamp(maps: &mut [Map], seams: &FxHashMap<Grid, Seams>, glows: &mut [Glow], sp
     let mut mail: Vec<Cross> = {
         let mut lighter = Lighter::new(&mut maps[space], c, false)
             .with_extra(&glows[space])
-            .with_seams(seams.get(&Grid::world(space as u32)), Grid::world(space as u32));
+            .with_seams(seams.get(&grids[space]), grids[space]);
         lighter.source_changed(at);
         lighter.out
     };
@@ -90,14 +101,14 @@ fn lamp(maps: &mut [Map], seams: &FxHashMap<Grid, Seams>, glows: &mut [Glow], sp
             let inbox: Vec<_> = mail
                 .iter()
                 .copied()
-                .filter(|m| m.grid == Grid::world(space as u32) && maps[space].0.contains_key(&cube_of(m.cell)))
+                .filter(|m| m.grid == grids[space] && maps[space].0.contains_key(&cube_of(m.cell)))
                 .collect();
             if inbox.is_empty() {
                 continue;
             }
             let mut lighter = Lighter::new(&mut maps[space], c, false)
                 .with_extra(&glows[space])
-                .with_seams(seams.get(&Grid::world(space as u32)), Grid::world(space as u32));
+                .with_seams(seams.get(&grids[space]), grids[space]);
             lighter.receive(&inbox);
             next.append(&mut lighter.out);
         }
@@ -274,4 +285,105 @@ fn sky_of_another_space_comes_through_as_a_guest() {
     assert_eq!(guest.get(&(hole_b + x)), None);
     // Nothing of the dark space shows in the lit one.
     assert!(guest_sky(&seams[&Grid::world(0)], Grid::world(0), &read).is_empty());
+}
+
+/// The grid of a structure in dimension 0.
+const DECK: Grid = Grid { dim: 0, frame: 9 };
+
+/// An opening the structure holds at `hole_b` of its grid, onto `hole_a` of the world's.
+fn held(hole_a: IVec3, hole_b: IVec3) -> FxHashMap<Grid, Seams> {
+    Seams::build([Link {
+        grid: DECK,
+        view: view(hole_b),
+        to: Grid::world(0),
+        target: hole_a.as_dvec3() + DVec3::splat(0.5),
+        rotation: DQuat::IDENTITY,
+    }])
+}
+
+/// What `guest_sky` reads of the world's map and the structure's, in that order.
+fn read<'a>(maps: [&'a Map; 2]) -> impl Fn(Grid, IVec3) -> Option<(weft_engine::content::Tight, u32)> + 'a {
+    move |grid, p| {
+        let cube = maps[usize::from(grid == DECK)].0.get(&cube_of(p))?;
+        Some((cube.light_material(content(), local_index(p)), cube.light(local_index(p))))
+    }
+}
+
+#[test]
+fn a_structure_and_the_world_light_each_other_through_an_opening_it_holds() {
+    load();
+    let ((a, hole_a), (b, hole_b)) = (walled(IVec3::ZERO), walled(IVec3::ZERO));
+    let mut maps = vec![Map(FxHashMap::from_iter([(IVec3::ZERO, a)])), Map(FxHashMap::from_iter([(IVec3::ZERO, b)]))];
+    let grids = [Grid::world(0), DECK];
+    let seams = held(hole_a, hole_b);
+    let mut glows = vec![Glow::default(); 2];
+    let x = IVec3::X;
+
+    // A lamp in the world: its room goes on behind the opening on the structure.
+    lamp_in(&mut maps, &grids, &seams, &mut glows, 0, hole_a + x * 2, true);
+    assert_eq!(maps[0].light(hole_a), 13);
+    assert_eq!(maps[1].light(hole_b - x), 12, "the world's lamp lights the structure through its opening");
+    assert_eq!(maps[1].light(hole_b - x * 2), 11);
+    assert_eq!(maps[1].light(hole_b), 0, "the other half is another room");
+    lamp_in(&mut maps, &grids, &seams, &mut glows, 0, hole_a + x * 2, false);
+    assert_eq!(maps[1].light(hole_b - x), 0, "light taken back out of the structure");
+
+    // A lamp on the structure lights the room of the world behind its opening.
+    lamp_in(&mut maps, &grids, &seams, &mut glows, 1, hole_b + x * 2, true);
+    assert_eq!(maps[1].light(hole_b), 13);
+    assert_eq!(maps[0].light(hole_a - x), 12, "the structure's lamp lights the world through its opening");
+    assert_eq!(maps[0].light(hole_a), 0);
+    lamp_in(&mut maps, &grids, &seams, &mut glows, 1, hole_b + x * 2, false);
+    assert_eq!(maps[0].light(hole_a - x), 0, "light taken back out of the world");
+}
+
+#[test]
+fn sky_does_not_leave_a_structure_and_comes_into_one_as_a_guest() {
+    load();
+    let c = content();
+    let world = Grid::world(0);
+    assert_eq!(DECK.sky_into(world), SkyWay::Shut);
+    assert_eq!(DECK.sky_into(Grid::world(1)), SkyWay::Shut);
+    assert_eq!(DECK.sky_into(Grid { dim: 0, frame: 10 }), SkyWay::Shut);
+    assert_eq!(world.sky_into(DECK), SkyWay::Guest);
+    assert_eq!(world.sky_into(Grid::world(1)), SkyWay::Guest);
+    assert_eq!(world.sky_into(world), SkyWay::Flood);
+    assert_eq!(DECK.sky_into(DECK), SkyWay::Flood, "between two openings of one structure it is the same sky");
+
+    // A structure under its own open sky, and a room of the world that has none.
+    let ((dark, hole_a), (hull, hole_b)) = (walled(IVec3::ZERO), walled(IVec3::ZERO));
+    let mut deck = Map(FxHashMap::from_iter([(IVec3::ZERO, hull)]));
+    Lighter::new(&mut deck, c, true).light_new(IVec3::ZERO, true);
+    let mut cave = Map(FxHashMap::from_iter([(IVec3::ZERO, dark)]));
+    let x = IVec3::X;
+    assert_eq!((deck.sky(hole_b), deck.sky(hole_b + x), cave.sky(hole_a - x)), (14, 15, 0), "the opening is in a wall");
+    let seams = held(hole_a, hole_b);
+    let glow = Glow::default();
+    // The structure's light is set right around its opening, and the room of the world takes
+    // what that sends: nothing of the sky.
+    let cells: Vec<_> = seams[&DECK].cells().map(|(p, s)| (p, s.back)).collect();
+    let mut out = Vec::new();
+    light::mend(&mut deck, c, Sky::Open, &glow, Some((&seams[&DECK], DECK)), &mut out, &cells);
+    assert!(out.iter().any(|m| m.grid == world), "the opening leads to the world");
+    assert!(out.iter().all(|m| m.channel != 0), "sky left the structure: {out:?}");
+    let mut back = Vec::new();
+    light::receive(&mut cave, c, Sky::Loaded, &glow, Some((&seams[&world], world)), &mut back, &out);
+    for p in [hole_a - x * 2, hole_a - x, hole_a, hole_a + x, hole_a + x * 2] {
+        assert_eq!(cave.sky(p), 0, "the structure's sky in the world at {p}");
+    }
+    assert_eq!(deck.sky(hole_b + x), 15, "the structure keeps its own");
+    assert!(guest_sky(&seams[&world], world, &read([&cave, &deck])).is_empty(), "nor does it come as a guest");
+
+    // The world's sky comes into the structure as a guest, of the world's own dimension: the
+    // room on the +x side of the world's cell goes on on the -x side of the structure's.
+    let mut open = Map(FxHashMap::from_iter([(IVec3::ZERO, Cube::uniform(0, 0))]));
+    Lighter::new(&mut open, c, true).light_new(IVec3::ZERO, true);
+    let mut out = Vec::new();
+    let cells: Vec<_> = seams[&world].cells().map(|(p, s)| (p, s.back)).collect();
+    light::mend(&mut open, c, Sky::Loaded, &glow, Some((&seams[&world], world)), &mut out, &cells);
+    assert!(out.iter().all(|m| m.channel != 0), "the world's sky went into the structure's flood: {out:?}");
+    let guest = guest_sky(&seams[&DECK], DECK, &read([&open, &deck]));
+    assert_eq!(guest.get(&(hole_b - x)), Some(&(14, 0)), "the world's sky behind the structure's opening");
+    assert_eq!(guest.get(&(hole_b - x * 2)), Some(&(13, 0)));
+    assert_eq!(guest.get(&hole_b), Some(&(14, 0)), "and before it, from the world's other side");
 }

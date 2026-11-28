@@ -22,17 +22,35 @@ dimension's daylight now, so nothing is rebuilt as either day goes on. To the se
 as block light of the strength that sky has at the moment. Within one dimension sky crosses as
 any light does, except that full sky no longer keeps its strength going down past an opening.
 
+## An opening on a moving structure
+
+A structure's blocks are in a grid of their own, lit by itself. An opening that a block of a
+structure holds, or that leads onto one, joins that grid at the opening as it joins the world's:
+by cells, as the holder says them, whatever way the structure stands or moves.
+
+- Block light crosses either way. A lamp in the room beyond lights the hull around the opening,
+  and a lamp on the structure lights the room beyond.
+- Sky comes into a structure's grid and never leaves it. A structure is lit as if under open sky
+  wherever it is, and what it shows of that is cut down to the world's light where it stands
+  only when it is drawn, so the sky in its grid is no light to hand on. Sky that comes in is
+  kept apart as another dimension's is, with whose sky it is, also when it is the sky of the
+  dimension the structure is in: a deck in a cave is lit by an opening onto the surface.
+- A structure's grid holds the structure alone. An opening it holds lights the cells of its
+  hull, not the world's cells around them: the water, the ground and other structures beside
+  it take nothing from it, and their light does not go in through it. Only cubes the structure
+  has blocks in keep light.
+
 ## Limits
 
 - The opening lies on the block grid: its plane is across an axis and passes through the
   centers of its cells, and the mapping turns by quarter turns. Any other opening carries no
   light, and light passes it as if it were not there.
 - At most 4096 cells an opening.
-- Both ends are in the world's own grid. A cell is addressed by its dimension, its frame and its
-  position (`seam::Grid`), so a seam can name a cell of a moving structure, but a structure's
-  space is lit by itself: a link from or to one makes no seam and carries no light. Such an
-  opening is seen and gone through like any other, with each side in its own light: a lamp
-  beyond it does not light the deck before it, and the cells its plane cuts are lit as one.
+- A cell is addressed by its dimension, its frame and its position (`seam::Grid`): an end is in
+  the world's own grid or in a structure's. An opening on a structure lights that structure
+  and nothing of the world around it (above).
+- While a structure is not loaded, an opening that leads onto it is dark on that side, and
+  takes its light when the structure comes.
 - Sky of another dimension is followed through one opening, not on through a second, and
   shows on whole-block faces only. Sixteen dimensions can show their sky in another.
 - Faces lit by another sky have eight levels of light in place of sixteen.

@@ -93,6 +93,9 @@ pub struct ClientWorld {
     /// A moving structure's blocks: cubes that are not there are air (the server sends all of
     /// them), and the block bounds (inclusive), for collisions.
     pub bounded: bool,
+    /// The structure it is the blocks of, 0 for a dimension's own world: with `dim`, the grid
+    /// its cells are in (`grid`).
+    frame: u64,
     /// What moving bodies' lights give cells of the world, for working out light as the server does.
     body_glow: FxHashMap<IVec3, [u8; 3]>,
     /// Light that moves with entities, the client's own (`glow`).
@@ -341,6 +344,7 @@ impl ClientWorld {
             coverage: Default::default(),
             tints_dirty: FxHashSet::default(),
             bounded: false,
+            frame: 0,
             body_glow: FxHashMap::default(),
             glow: Default::default(),
             surface_light: Default::default(),
@@ -357,9 +361,14 @@ impl ClientWorld {
         }
     }
 
-    /// A moving structure's blocks (in its own coordinates).
-    pub fn structure(dim: u32) -> Self {
-        ClientWorld { bounded: true, ..ClientWorld::new(dim) }
+    /// The blocks of the moving structure `frame` (in its own coordinates).
+    pub fn structure(dim: u32, frame: u64) -> Self {
+        ClientWorld { bounded: true, frame, ..ClientWorld::new(dim) }
+    }
+
+    /// The grid its cells are in: what openings name them by.
+    pub fn grid(&self) -> crate::world::seam::Grid {
+        crate::world::seam::Grid { dim: self.dim, frame: self.frame }
     }
 
     pub(super) fn apply_update(&mut self, update: super::terrain::Out) {
@@ -929,10 +938,7 @@ impl ClientWorld {
         use crate::world::light::{self, Sky};
         let c = content();
         let sky = Sky::local(self.bounded, c.dims[self.dim as usize].sky_light);
-        let seams = self
-            .seams
-            .as_deref()
-            .map(|s| (s, crate::world::seam::Grid::world(self.dim)));
+        let seams = self.seams.as_deref().map(|s| (s, self.grid()));
         let changed = light::relight(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, seams, &mut self.light_out, pos, old);
         self.relit(changed);
     }
@@ -942,10 +948,7 @@ impl ClientWorld {
         use crate::world::light::{self, Sky};
         let c = content();
         let sky = Sky::local(self.bounded, c.dims[self.dim as usize].sky_light);
-        let seams = self
-            .seams
-            .as_deref()
-            .map(|s| (s, crate::world::seam::Grid::world(self.dim)));
+        let seams = self.seams.as_deref().map(|s| (s, self.grid()));
         let changed = light::receive(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, seams, &mut self.light_out, inbox);
         self.relit(changed);
     }

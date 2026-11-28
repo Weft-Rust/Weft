@@ -1,8 +1,9 @@
-//! Sky of another dimension seen through an opening. Block light crosses in the world's own
-//! light (`world::seam`); sky cannot, the other side's day and weather being its own, so each
-//! cell it reaches keeps its level and whose sky it is, and the shader weighs it by that
-//! dimension's daylight.
-use super::{Client, world::ClientWorld};
+//! Sky that comes through an opening as a guest (`seam::Grid::sky_into`): another dimension's,
+//! and any that comes into a structure. Block light crosses in the flood (`world::seam`); this
+//! sky cannot, the other side's day and weather being its own, or a structure's own light
+//! being apart from the light where it stands, so each cell it reaches keeps its level and
+//! whose sky it is, and the shader weighs it by that dimension's daylight.
+use super::{Client, client_dim::ClientDim, remote_scene::RemoteScene, world::ClientWorld};
 use crate::{
     content::content,
     world::{cube_of, local_index, seam},
@@ -68,13 +69,37 @@ impl SurfaceLight {
     }
 }
 
+/// Every space the client lights: the world of each dimension it holds, and the structures in
+/// them, each a grid of its own.
+fn lit<'a>(here: &'a mut ClientDim, scenes: &'a mut FxHashMap<u32, RemoteScene>) -> Vec<&'a mut ClientWorld> {
+    std::iter::once(here)
+        .chain(scenes.values_mut().map(|scene| &mut scene.dim))
+        .flat_map(|dim| {
+            let ClientDim { world, entities, .. } = dim;
+            std::iter::once(world).chain(
+                entities
+                    .values_mut()
+                    .filter_map(|e| e.structure.as_deref_mut()),
+            )
+        })
+        .collect()
+}
+
+/// Where each of them is in the list, by its grid.
+fn by_grid(worlds: &[&mut ClientWorld]) -> FxHashMap<seam::Grid, usize> {
+    worlds
+        .iter()
+        .enumerate()
+        .map(|(i, world)| (world.grid(), i))
+        .collect()
+}
+
 impl Client {
     pub(super) fn update_surface_light(&mut self) {
         let c = content();
         let Some(key) = c.ids.surface_link else { return };
         self.carry_light(key);
         let mut climates = [Climate::default(); SKIES];
-        let mut shown = Vec::new();
         {
             let scenes = self
                 .surfaces
@@ -85,18 +110,21 @@ impl Client {
                 if let Some(slot) = climates.get_mut(world.dim as usize) {
                     *slot = self.environment.light_climate(world, weather);
                 }
-                shown.push((
-                    world.dim,
-                    world
-                        .seams
-                        .as_ref()
-                        .map_or(0, |s| std::sync::Arc::as_ptr(s) as usize),
-                ));
             }
         }
         self.surfaces.climates = climates.map(|k| [f32::from(k.day) / 63., f32::from(k.ambient) / 31., f32::from(k.sun) / 15., 0.]);
-        let mut worlds: Vec<&mut ClientWorld> = std::iter::once(&mut self.here.world)
-            .chain(self.surfaces.scenes.values_mut().map(|s| &mut s.world))
+        let mut worlds = lit(&mut self.here, &mut self.surfaces.scenes);
+        // The worlds shown, and the structures with openings, with which openings.
+        let shown: Vec<_> = worlds
+            .iter()
+            .filter(|world| !world.bounded || world.seams.is_some())
+            .map(|world| {
+                let seams = world
+                    .seams
+                    .as_ref()
+                    .map_or(0, |s| std::sync::Arc::as_ptr(s) as usize);
+                (world.grid(), seams)
+            })
             .collect();
         for world in &mut worlds {
             world.surface_light.climates = climates;
@@ -105,20 +133,21 @@ impl Client {
                 .copied()
                 .unwrap_or_default();
         }
-        // Again when the openings or the worlds shown change, or anything near an opening does.
+        // Again when the openings or the spaces they join change, or anything near an opening does.
         if shown == self.surfaces.shown && worlds.iter().all(|w| !w.surface_light.stale) {
             return;
         }
         self.surfaces.shown = shown;
+        let index = by_grid(&worlds);
         let fields: Vec<_> = worlds
             .iter()
             .map(|world| {
                 let Some(seams) = &world.seams else { return FxHashMap::default() };
                 let read = |grid: seam::Grid, p: IVec3| {
-                    let there = worlds.iter().find(|w| seam::Grid::world(w.dim) == grid)?;
+                    let there = &worlds[*index.get(&grid)?];
                     Some((there.cube(cube_of(p))?.light_material(c, local_index(p)), there.light_loaded(p)?))
                 };
-                seam::guest_sky(seams, seam::Grid::world(world.dim), &read)
+                seam::guest_sky(seams, world.grid(), &read)
                     .into_iter()
                     .filter(|(_, (_, from))| (*from as usize) < SKIES)
                     .map(|(p, (level, from))| (p, (level, from as u8)))
@@ -175,17 +204,13 @@ impl Client {
                     continue;
                 };
                 let Some(to) = c.dim_by_key(link.target.dimension) else { continue };
-                // By cells, so by the grids as the holder says them. A structure's space is lit by
-                // itself, as on the server: only the world's own grid has seams.
+                // By cells, so by the grids as the holder says them, as on the server: the
+                // world's own, or the one of the structure a holder is a block of.
                 let frame = blocks.get(&id).map_or(0, |block| block.view.frame);
-                let (grid, to) = (seam::Grid { dim, frame }, seam::Grid { dim: to, frame: link.target.frame });
-                if grid.frame != 0 || to.frame != 0 {
-                    continue;
-                }
                 links.push(Link {
-                    grid,
+                    grid: seam::Grid { dim, frame },
                     view,
-                    to,
+                    to: seam::Grid { dim: to, frame: link.target.frame },
                     target: link.target.position.into(),
                     rotation: glam::DQuat::from_array(link.rotation).normalize(),
                 });
@@ -204,13 +229,12 @@ impl Client {
             self.surfaces.links = links;
         }
         let seams = &self.surfaces.seams;
-        let mut worlds: Vec<&mut ClientWorld> = std::iter::once(&mut self.here.world)
-            .chain(self.surfaces.scenes.values_mut().map(|s| &mut s.world))
-            .collect();
+        let mut worlds = lit(&mut self.here, &mut self.surfaces.scenes);
         for world in &mut worlds {
-            // A world shown since then gets them too.
-            world.seams = seams.get(&seam::Grid::world(world.dim)).cloned();
+            // A world shown since then gets them too, and a structure that came.
+            world.seams = seams.get(&world.grid()).cloned();
         }
+        let index = by_grid(&worlds);
         // The half of each cut cell that its pair keeps, for the faces around it.
         let halves: Vec<FxHashMap<IVec3, (u8, u32)>> = worlds
             .iter()
@@ -219,9 +243,7 @@ impl Client {
                 seams
                     .cells()
                     .filter_map(|(cell, seam)| {
-                        let there = worlds
-                            .iter()
-                            .find(|w| seam::Grid::world(w.dim) == seam.peer.grid)?;
+                        let there = &worlds[*index.get(&seam.peer.grid)?];
                         Some((cell, (seam.back, there.light_loaded(seam.peer.cell)?)))
                     })
                     .collect()
@@ -259,7 +281,7 @@ impl Client {
                 let inbox: Vec<_> = sent
                     .iter()
                     .copied()
-                    .filter(|m| m.grid == seam::Grid::world(world.dim) && world.cube(cube_of(m.cell)).is_some())
+                    .filter(|m| m.grid == world.grid() && world.cube(cube_of(m.cell)).is_some())
                     .collect();
                 if !inbox.is_empty() {
                     world.receive_light(&inbox);

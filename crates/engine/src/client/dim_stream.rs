@@ -289,7 +289,7 @@ impl ClientDim {
             if e.has_space {
                 self.landings.remove(&e.id);
                 self.new_bodies.push(e.id);
-                shown.structure = Some(Box::new(ClientWorld::structure(self.world.dim)));
+                shown.structure = Some(Box::new(ClientWorld::structure(self.world.dim, e.id)));
             }
             shown.target_rotation = entity_rotation(e.rotation);
             (shown.born, shown.body_yaw, shown.body_target) = (e.born as f64, e.body_yaw, e.body_yaw);

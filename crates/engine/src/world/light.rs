@@ -27,7 +27,7 @@ pub trait CubeMap {
 }
 
 use super::DIRS;
-use super::seam::{Grid, Next, Seams};
+use super::seam::{Grid, Next, Seams, SkyWay};
 pub const SKY_FULL: u8 = 15;
 
 /// The one rule light moves by: from a block at `v` into one taking `op` (its opacity, or the
@@ -208,6 +208,26 @@ pub fn receive<M: CubeMap>(
     lighter.changed.into_iter().collect()
 }
 
+/// Sets right the light around seam cells (`Lighter::mend`); what that sends to other grids
+/// goes to `out`.
+pub fn mend<M: CubeMap>(
+    map: &mut M,
+    c: &crate::content::Content,
+    sky: Sky,
+    glow: &rustc_hash::FxHashMap<IVec3, [u8; 3]>,
+    seams: Option<(&Seams, Grid)>,
+    out: &mut Vec<Cross>,
+    cells: &[(IVec3, u8)],
+) -> Vec<IVec3> {
+    let mut lighter = Lighter::new(map, c, !matches!(sky, Sky::Dark))
+        .with_extra(glow)
+        .with_seams(seams.map(|s| s.0), seams.map_or_else(Grid::default, |s| s.1));
+    lighter.open_sky = matches!(sky, Sky::Open);
+    lighter.mend(cells.iter().copied());
+    out.append(&mut lighter.out);
+    lighter.changed.into_iter().collect()
+}
+
 fn ch(v: u32, c: usize) -> u8 {
     (v >> (c * 8)) as u8
 }
@@ -308,8 +328,8 @@ impl<'a, M: CubeMap> Lighter<'a, M> {
     }
 
     fn send(&mut self, grid: Grid, cell: IVec3, dir: usize, c: usize, value: u8, kind: CrossKind) {
-        // Sky of another dimension is not this one's sky.
-        if c == SKY && grid.dim != self.grid.dim {
+        // Sky floods on only where it is the same sky there (`Grid::sky_into`).
+        if c == SKY && self.grid.sky_into(grid) != SkyWay::Flood {
             return;
         }
         self.out
