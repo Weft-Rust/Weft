@@ -10,6 +10,7 @@ static DISPLAY: EntityKind = EntityKind::named("survey_display");
 static TRIPWIRE: EntityKind = EntityKind::named("tripwire");
 static TRIPPED: Component<Tripped> = Component::named("testmod:tripped");
 /// Ways through surfaces the engine's tests put up by hand: what crosses one is sent on.
+static GATE: Block = Block::named("gate");
 static GATES: Passages = Passages::named("testmod:gate", "testmod:gate_trip");
 
 value! {
@@ -60,6 +61,11 @@ pub fn register(r: &mut Registry) {
             })
         });
     r.passages(&GATES);
+    // A block that can hold one, with the camera through its opening.
+    r.block(&GATE)
+        .texture("red_sand")
+        .hardness(1.0)
+        .passage(&GATES);
     r.entity_component(&TRIPPED, Tripped::default(), 0);
     r.entity(&TRIPWIRE)
         .attach(&SURFACE_VIEW)
