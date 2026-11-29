@@ -107,8 +107,8 @@ fn chest_and_mining_share_reach_across_the_opening() {
         let owner = region.anchored(0, pos).unwrap();
         let loot = ItemStack::new(c.item_by_ref("base:stone").unwrap(), 7);
         region.entities.set_slot(owner, 0, loot);
-        let use_chest = || ToServer::UseThrough { via, dim: dst, pos, part: Part::aligned(chest), sneak: false, by_face: false };
-        let mine = || ToServer::MineThrough { via, dim: dst, pos, part: Part::aligned(stone) };
+        let use_chest = || ToServer::UseThrough { via, dim: dst, frame: 0, pos, part: Part::aligned(chest), sneak: false, by_face: false };
+        let mine = || ToServer::MineThrough { via, dim: dst, frame: 0, pos, part: Part::aligned(stone) };
         // Both individual segments fit reach, but their sum exceeds it, including server slack.
         let far = foot + DVec3::Z * 4.;
         server.dims[src as usize]
@@ -217,7 +217,7 @@ fn chest_and_mining_share_reach_across_the_opening() {
             .get_mut(player)
             .unwrap()
             .pos = foot;
-        let use_stone = || ToServer::UseThrough { via, dim: dst, pos, part: Part::aligned(stone), sneak: false, by_face: false };
+        let use_stone = || ToServer::UseThrough { via, dim: dst, frame: 0, pos, part: Part::aligned(stone), sneak: false, by_face: false };
         let src_region = server.dims[src as usize].entity_region(player).unwrap();
         let slot = src_region.entities.get(player).unwrap().selected;
         src_region.entities.get_mut(player).unwrap().mode = GameMode::SURVIVAL;

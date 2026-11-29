@@ -700,9 +700,9 @@ messages! {
         /// The client crossed ahead of the server on the move just sent and waits for a transfer
         /// with this token: one that does not come is answered with `TransferDenied`.
         world TransferExpected { token: u64 },
-        world UseThrough { via: u64, dim: u32, pos: IVec3, part: Part, sneak: bool, by_face: bool },
+        world UseThrough { via: u64, dim: u32, frame: u64, pos: IVec3, part: Part, sneak: bool, by_face: bool },
         world AttackThrough { via: u64, dim: u32, target: u64 },
-        world MineThrough { via: u64, dim: u32, pos: IVec3, part: Part },
+        world MineThrough { via: u64, dim: u32, frame: u64, pos: IVec3, part: Part },
     }
 }
 

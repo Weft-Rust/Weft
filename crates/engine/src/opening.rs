@@ -56,10 +56,13 @@ pub(crate) struct Opening {
     pub dimension: u32,
 }
 
+/// A block looked at through the opening `via` holds: its cell in the grid of `frame` (0: the
+/// world's own, else the structure it is part of) in dimension `dim`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
     pub via: u64,
     pub dim: u32,
+    pub frame: u64,
     pub pos: IVec3,
     pub part: Part,
 }

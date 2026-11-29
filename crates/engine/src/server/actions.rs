@@ -46,6 +46,8 @@ impl Server {
         hit: [f32; 3],
         by_face: bool,
     ) -> bool {
+        // What is not placed is used in the player's own world, whatever grid was clicked beyond.
+        let own = if destination.is_some() { 0 } else { frame };
         let Some((r, entity)) = self.region(pi) else { return false };
         let Some(e) = r.entities.get(entity) else { return false };
         let off_hand = c.game.entities[e.kind as usize].off == Some(slot);
@@ -58,7 +60,7 @@ impl Server {
             .and_then(|i| i.block)
             .filter(|_| !held.is_empty() && !no_place)
         else {
-            return self.use_in_hand(c, pi, slot, frame, destination.is_none().then_some((pos, face)));
+            return self.use_in_hand(c, pi, slot, own, destination.is_none().then_some((pos, face)));
         };
         let place = |r: &mut Dim| {
             r.with_space(c, frame, |d, space_id, o| {
@@ -80,12 +82,14 @@ impl Server {
         };
         let placed = match destination {
             // Through an opening: the one who places is there for the rules that ask about them.
-            Some((dim, opening)) => self.as_guest(c, pi, dim, pos, opening, place).flatten(),
+            Some((dim, opening)) => self
+                .as_guest(c, pi, dim, frame, pos, opening, place)
+                .flatten(),
             None => place(r),
         };
         // Where it can't be placed, it is used like any item (a seed's own use, a bucket of it).
         if !matches!(placed, Some(Some(()))) {
-            return self.use_in_hand(c, pi, slot, frame, destination.is_none().then_some((pos, face)));
+            return self.use_in_hand(c, pi, slot, own, destination.is_none().then_some((pos, face)));
         }
         let Some((r, _)) = self.region(pi) else { return false };
         if !creative {
@@ -184,11 +188,13 @@ impl Server {
             return;
         }
         match msg {
-            ToServer::UseThrough { via, dim, pos, part, sneak, by_face } => {
-                self.use_opening(c, pi, crate::opening::Target { via, dim, pos, part }, sneak, by_face)
+            ToServer::UseThrough { via, dim, frame, pos, part, sneak, by_face } => {
+                self.use_opening(c, pi, crate::opening::Target { via, dim, frame, pos, part }, sneak, by_face)
             }
             ToServer::AttackThrough { via, dim, target } => self.attack_opening(c, pi, via, dim, target),
-            ToServer::MineThrough { via, dim, pos, part } => self.mine_opening(c, pi, crate::opening::Target { via, dim, pos, part }),
+            ToServer::MineThrough { via, dim, frame, pos, part } => {
+                self.mine_opening(c, pi, crate::opening::Target { via, dim, frame, pos, part })
+            }
             ToServer::Join { name, key } => self.prepare_join(c, pi, name, key),
             ToServer::Ready => {
                 if let Some(arrival) = &mut self.players[pi].arrival {

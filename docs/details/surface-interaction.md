@@ -9,6 +9,11 @@ The server picks the target again from the player's own eye and look: a block in
 before the opening, a nearer opening, or a different first block beyond it refuses the
 action. A menu opened this way closes when the link, the reach or the far region goes.
 
+What is beyond is picked as at hand: the first block the look meets, of the world or of a
+moving structure, or an entity. The client names a block by its cell in the grid it is part
+of (`UseThrough` and `MineThrough` carry the frame, 0 for the world's own), and the server
+uses, places against and breaks it in that grid.
+
 ## Who the rules see
 
 Block callbacks and questions about the one acting run in the region of the block or entity
@@ -29,10 +34,13 @@ asks only that the first thing the look meets beyond the opening is the same blo
 entity the client named, within the reach left; a look that grazes the edge of a block on a
 structure that moves fast may be refused and is aimed again the next frame.
 
-What is acted on beyond the opening has to be of the world's own grid, or an entity. A block
-that is itself part of a moving structure on the far side is not reached: the messages that
-name the target say no grid, and the client does not pick a structure's blocks through an
-opening.
+Mining and an open menu last many ticks, and a structure at either end moves on meanwhile.
+Each tick the server takes the look again with the poses of that tick. The way is the same
+one while its holder says the same rectangle and the same link in its own grid; where the
+grids stand in the world is not part of that. A menu is held by the point of the block it
+was opened at, kept in the block's grid, so it stays open on a chest that sails along and
+closes when the look from the player's eye to that point no longer goes through the opening
+within reach.
 
 ## Limits
 

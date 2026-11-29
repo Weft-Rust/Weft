@@ -53,7 +53,7 @@ impl<'a> MenuRegions<'a> {
             .position(|r| r.entities.get(player).is_some())?;
         if let Some(route) = route {
             let dst = route.target.dim as usize;
-            let b = dims.get(dst)?.region_index(route.target.pos)?;
+            let b = super::opening::region_of(dims.get(dst)?, route.target.frame, route.target.pos)?;
             if dst != src {
                 let [s, t] = dims.get_disjoint_mut([src, dst]).ok()?;
                 return Some(Self { player: &mut s.regions[a], remote: Some(&mut t.regions[b]) });

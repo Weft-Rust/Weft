@@ -1811,31 +1811,23 @@ impl Client {
                 self.target = None;
                 self.target_entity = None;
                 let scene = if link.dimension == self.here.world.dim {
-                    Some((&self.here.world, &self.here.entities))
+                    Some(&self.here)
                 } else {
-                    self.surfaces
-                        .scenes
-                        .get(&link.dimension)
-                        .map(|s| (&s.world, &s.entities))
+                    self.surfaces.scenes.get(&link.dimension).map(|s| &s.dim)
                 };
-                if let Some((world, actors)) = scene {
-                    let block = physics::raycast(
-                        c,
-                        &world::SeenCells { world, air_if_missing: false },
-                        exit,
-                        dir,
-                        reach.max(entity_reach) - distance,
-                        weft_abi::ray::BLOCKS,
-                    );
+                if let Some(scene) = scene {
+                    // Beyond the opening as at hand: the world's blocks or a structure's.
+                    let block = self.raycast_in(scene, exit, dir, reach.max(entity_reach) - distance, weft_abi::ray::BLOCKS);
                     let limit = block.map_or(entity_reach - distance, |h| h.dist.min(entity_reach - distance));
                     if limit > 0.
                         // Through an opening the nearest body may be one's own, seen from behind.
-                        && let Some(id) = self.pick_entity_in(actors, exit, dir, limit, link.dimension == self.here.world.dim)
+                        && let Some(id) =
+                            self.pick_entity_in(&scene.entities, exit, dir, limit, link.dimension == self.here.world.dim)
                     {
                         self.surfaces.actor = Some((via, link.dimension, id));
                     } else if let Some(h) = block.filter(|h| h.dist + distance <= reach) {
                         self.surfaces.target =
-                            Some((crate::opening::Target { via, dim: link.dimension, pos: h.origin, part: h.part() }, h));
+                            Some((crate::opening::Target { via, dim: link.dimension, frame: h.frame, pos: h.origin, part: h.part() }, h));
                     }
                 }
             }
@@ -1935,7 +1927,7 @@ impl Client {
             if let Some(t) = mining {
                 send_look.send(&mut self.conn);
                 self.conn
-                    .send(ToServer::MineThrough { via: t.via, dim: t.dim, pos: t.pos, part: t.part });
+                    .send(ToServer::MineThrough { via: t.via, dim: t.dim, frame: t.frame, pos: t.pos, part: t.part });
                 self.surfaces.mining = Some(t);
                 self.swing_arm();
             }
@@ -2255,6 +2247,7 @@ impl Client {
                 self.conn.send(ToServer::UseThrough {
                     via: t.via,
                     dim: t.dim,
+                    frame: t.frame,
                     pos: t.pos,
                     part: t.part,
                     sneak: input.held("core:sneak"),
@@ -3075,10 +3068,15 @@ impl Client {
     }
 
     fn raycast_blocks(&self, eye: DVec3, look: DVec3, reach: f64, flags: u32) -> Option<Hit> {
-        let world = &self.here.world;
-        let now = self.body_tick(self.body_clock - STEP + self.accum);
-        let structures: Vec<(u64, physics::Transform, &dyn physics::Blocks)> = self
-            .here
+        self.raycast_in(&self.here, eye, look, reach, flags)
+    }
+
+    /// The same in any dimension the client has: the one shown, or a scene seen through a
+    /// surface, its structures where they are drawn this frame.
+    fn raycast_in(&self, dim: &ClientDim, eye: DVec3, look: DVec3, reach: f64, flags: u32) -> Option<Hit> {
+        let world = &dim.world;
+        let now = self.anim_tick();
+        let structures: Vec<(u64, physics::Transform, &dyn physics::Blocks)> = dim
             .entities
             .iter()
             .filter_map(|(&id, e)| {

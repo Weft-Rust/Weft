@@ -3,12 +3,30 @@ use super::*;
 use crate::opening::{Opening, Sensor, Target};
 use crate::physics::{self, Hit};
 
+/// A look through an opening to the block it met beyond, as the server last found it.
 #[derive(Clone, Copy)]
 pub(super) struct Route {
     pub target: Target,
+    /// The rectangle and its link as their holder says them, in its own grid: what has to stay
+    /// for the way to be the same one. Where the grids stand may change from tick to tick.
+    said: (abi::SurfaceView, abi::SurfaceLink),
+    /// The opening in the world when the look was taken.
     opening: Opening,
+    /// Where the look met the block, in the grid of the block.
     point: DVec3,
+    /// The look beyond the opening, in the world.
     direction: DVec3,
+}
+
+/// The region of dimension `set` that simulates the cell `pos` of the grid of `frame`: the
+/// structure's own, or the one the world's cell is in.
+pub(super) fn region_of(set: &DimSet, frame: u64, pos: IVec3) -> Option<usize> {
+    if frame == 0 {
+        return set.region_index(pos);
+    }
+    set.regions
+        .iter()
+        .position(|r| r.entities.get(frame).is_some())
 }
 
 #[derive(Clone, Copy)]
@@ -135,15 +153,16 @@ impl Server {
             .map(Entity::body_place)
     }
 
-    /// Runs `work` in the region holding `pos` of dimension `dim` with player `pi` there for the
-    /// while, standing where the opening shows them. What a block or an entity there asks about
-    /// who acts on it (who they ride, what they may do, what it costs them) is asked of the
-    /// actor, who otherwise is in another region and answers nothing.
+    /// Runs `work` in the region holding `pos` of the grid of `frame` in dimension `dim` with
+    /// player `pi` there for the while, standing where the opening shows them. What a block or
+    /// an entity there asks about who acts on it (who they ride, what they may do, what it costs
+    /// them) is asked of the actor, who otherwise is in another region and answers nothing.
     pub(super) fn as_guest<R>(
         &mut self,
         c: &'static Content,
         pi: usize,
         dim: u32,
+        frame: u64,
         pos: IVec3,
         opening: Opening,
         work: impl FnOnce(&mut Dim) -> R,
@@ -153,7 +172,7 @@ impl Server {
             .regions
             .iter()
             .position(|r| r.entities.get(id).is_some())?;
-        let to = self.dims.get(dim as usize)?.region_index(pos)?;
+        let to = region_of(self.dims.get(dim as usize)?, frame, pos)?;
         if (home, from) == (dim, to) {
             return Some(work(&mut self.dims[dim as usize].regions[to]));
         }
@@ -177,35 +196,52 @@ impl Server {
     }
 
     /// Re-pick from the authoritative eye. Only a currently linked surface and the first
-    /// block within the remaining reach can satisfy the client's target.
+    /// block within the remaining reach can satisfy the client's target: a block of the world
+    /// or of a structure, each named in its own grid. `previous`: the way has to be the one it
+    /// was, by what its holder says; where the structures at either end stand is read anew.
     fn opening_hit(&mut self, c: &'static Content, pi: usize, target: Target, previous: Option<Route>, menu: bool) -> Option<(Route, Hit)> {
-        let aim = if menu { Aim::Menu(previous?.point) } else { Aim::Block };
-        let (link, exit, dir, remaining) = self.opening_ray(c, pi, target.via, target.dim, aim)?;
-        if previous.is_some_and(|route| route.opening != link) {
+        let aim = if menu {
+            // The point the menu was opened at, where the block's grid has it now.
+            Aim::Menu(
+                self.frame_pose(target.dim, target.frame)?
+                    .to_world(previous?.point),
+            )
+        } else {
+            Aim::Block
+        };
+        let (link, said, exit, dir, remaining) = self.opening_ray(c, pi, target.via, target.dim, aim)?;
+        if previous.is_some_and(|route| route.said != said) {
             return None;
         }
-        let dst = self
-            .dims
-            .get_mut(link.dimension as usize)?
-            .region_at(exit.floor().as_ivec3())?;
+        let set = self.dims.get(link.dimension as usize)?;
+        let at = if target.frame == 0 { exit.floor().as_ivec3() } else { target.pos };
+        let dst = set.regions.get(region_of(set, target.frame, at)?)?;
         let hit = dst.ray(0, c, exit, dir, remaining, abi::ray::BLOCKS, &[])?;
-        if hit.frame != 0 || hit.origin != target.pos || hit.part() != target.part {
+        if hit.frame != target.frame || hit.origin != target.pos || hit.part() != target.part || !dst.active_space(hit.frame) {
             return None;
         }
-        let point = exit + dir * hit.dist;
-        Some((Route { target, opening: link, point, direction: dir }, hit))
+        let point = dst.space_pose(hit.frame).to_local(exit + dir * hit.dist);
+        Some((Route { target, said, opening: link, point, direction: dir }, hit))
     }
 
-    fn opening_ray(&mut self, c: &'static Content, pi: usize, via: u64, dimension: u32, aim: Aim) -> Option<(Opening, DVec3, DVec3, f64)> {
+    #[allow(clippy::type_complexity)]
+    fn opening_ray(
+        &mut self,
+        c: &'static Content,
+        pi: usize,
+        via: u64,
+        dimension: u32,
+        aim: Aim,
+    ) -> Option<(Opening, (abi::SurfaceView, abi::SurfaceLink), DVec3, DVec3, f64)> {
         let p = &self.players[pi];
         if p.pending_transfer.is_some() {
             return None;
         }
         // Where the far side stands is asked before the player's region is taken.
-        let far = {
+        let (said, far) = {
             let src = self.dims[p.dim as usize].entity_region_ref(p.entity)?;
             let link = crate::opening::linked(src.entities.comps.get(&(via, c.ids.surface_link?))?, abi::through::INTERACTION)?;
-            self.frame_pose(c.dim_by_key(link.target.dimension)?, link.target.frame)?
+            ((src.surface(c, via)?.0, link), self.frame_pose(c.dim_by_key(link.target.dimension)?, link.target.frame)?)
         };
         let src = self.dims[p.dim as usize].entity_region(p.entity)?;
         let reach = if matches!(aim, Aim::Actor) {
@@ -251,11 +287,11 @@ impl Server {
         {
             return None;
         }
-        Some((link, exit, dir, reach - dist))
+        Some((link, said, exit, dir, reach - dist))
     }
 
     pub(super) fn attack_opening(&mut self, c: &'static Content, pi: usize, via: u64, dim: u32, target: u64) {
-        let Some((link, exit, dir, remaining)) = self.opening_ray(c, pi, via, dim, Aim::Actor) else { return };
+        let Some((link, _, exit, dir, remaining)) = self.opening_ray(c, pi, via, dim, Aim::Actor) else { return };
         let id = self.players[pi].entity;
         let Some(dst) = self.dims[dim as usize].region_at(exit.floor().as_ivec3()) else { return };
         let limit = dst
@@ -278,7 +314,7 @@ impl Server {
         let slot = me.selected;
         let mapped = link.image_point(me.pos);
         // Attacker and target in one region: the rules of a fight look at both.
-        self.as_guest(c, pi, dim, exit.floor().as_ivec3(), link, |dst| {
+        self.as_guest(c, pi, dim, 0, exit.floor().as_ivec3(), link, |dst| {
             let (q, mut damage) = dst.prepare_strike(0, c, id, target, held, part)?;
             let victim = dst.entities.get(target)?;
             damage.knock = (victim.pos - mapped).normalize_or_zero().to_array().into();
@@ -299,11 +335,15 @@ impl Server {
         let id = self.players[pi].entity;
         let Some((src, _)) = self.region(pi) else { return };
         let (item, empty_hands) = src.use_hands(c, id);
-        let Some((consumed, menus)) = self.as_guest(c, pi, target.dim, target.pos, route.opening, |dst| {
+        let Some((consumed, menus)) = self.as_guest(c, pi, target.dim, target.frame, target.pos, route.opening, |dst| {
             let start = dst.events.len();
-            let consumed = dst.as_placed(0, target.pos, target.part, |dst| {
-                dst.player_use_with_hands(0, c, target.pos, hit.state, hit.face, id, sneak, item, empty_hands)
-            });
+            let consumed = dst
+                .with_space(c, target.frame, |dst, space, _| {
+                    dst.as_placed(space, target.pos, target.part, |dst| {
+                        dst.player_use_with_hands(space, c, target.pos, hit.state, hit.face, id, sneak, item, empty_hands)
+                    })
+                })
+                .unwrap_or(false);
             // A block callback can open a menu. Bind it to this interaction before another
             // queued command can change the player's menu or the route.
             let mut menus = Vec::new();
@@ -332,7 +372,7 @@ impl Server {
                     pi,
                     slot,
                     Some((target.dim, route.opening)),
-                    0,
+                    target.frame,
                     hit.block,
                     hit.part().in_cell(hit.block - hit.origin),
                     hit.face,
@@ -409,9 +449,13 @@ impl Server {
         let local = (current.point - t.pos.as_dvec3() - t.part.shift())
             .as_vec3()
             .to_array();
-        let broken = self.as_guest(c, pi, t.dim, t.pos, current.opening, |dst| {
-            dst.as_placed(0, t.pos, t.part, |d| d.break_piece(0, c, t.pos, hit.state, hit.face, local, held, id, !creative))
-        });
+        let broken = self
+            .as_guest(c, pi, t.dim, t.frame, t.pos, current.opening, |dst| {
+                dst.with_space(c, t.frame, |d, space, _| {
+                    d.as_placed(space, t.pos, t.part, |d| d.break_piece(space, c, t.pos, hit.state, hit.face, local, held, id, !creative))
+                })
+            })
+            .flatten();
         if broken == Some(true)
             && !held.is_empty()
             && c.states[hit.state as usize].hardness > 0.0
