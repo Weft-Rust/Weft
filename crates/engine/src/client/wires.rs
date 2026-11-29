@@ -52,7 +52,8 @@ impl Buffer {
     }
 }
 
-/// The pipeline, and the wire of each thing there is wire on: the world (0) and bodies.
+/// The pipeline, and the wire of each thing there is wire on: the world shown (0) and bodies,
+/// those of the dimension shown and of the ones seen through surfaces, each under its entity.
 pub struct Wires {
     pipe: Option<PipelineId>,
     sets: FxHashMap<u64, WireSet>,
@@ -144,6 +145,30 @@ impl Wires {
         }
     }
 
+    /// Another dimension is shown in place of this one, and both are kept with the bodies in
+    /// them: the world's wire starts from nothing, that on bodies stays as it is.
+    pub fn clear_world(&mut self) {
+        if let Some(set) = self.sets.get_mut(&0) {
+            set.clear();
+        }
+    }
+
+    /// What the server has said of the world's wire, taken along when another world is shown in
+    /// its place: the server says it once and will not again for cubes the client keeps.
+    pub fn take_power(&mut self) -> FxHashMap<wire::Site, [u8; 6]> {
+        self.sets
+            .get_mut(&0)
+            .map(|set| std::mem::take(&mut set.power))
+            .unwrap_or_default()
+    }
+
+    /// The world shown now had this said of its wire while it was seen from another.
+    pub fn restore_power(&mut self, power: FxHashMap<wire::Site, [u8; 6]>) {
+        if !power.is_empty() {
+            self.sets.entry(0).or_default().power = power;
+        }
+    }
+
     /// A cube left: when it comes back, it says what has power there.
     pub fn cube_gone(&mut self, frame: u64, pos: IVec3) {
         if let Some(set) = self.sets.get_mut(&frame) {
@@ -180,11 +205,23 @@ impl Wires {
     }
 
     /// `frames`: where bodies' block (0, 0, 0) is drawn; `lit` the world's light where each is.
-    pub fn draw(&self, list: &mut CommandList, cam: &Camera, scene: BufferId, frames: &[(u64, crate::physics::Transform)], lit: &[u32]) {
+    /// `world`: the camera is in the dimension shown, whose wire the world's is; of a dimension
+    /// seen through a surface only the wire on bodies is kept.
+    pub fn draw(
+        &self,
+        list: &mut CommandList,
+        cam: &Camera,
+        scene: BufferId,
+        world: bool,
+        frames: &[(u64, crate::physics::Transform)],
+        lit: &[u32],
+    ) {
         let Some(pipe) = self.pipe else { return };
         for (&frame, set) in &self.sets {
             if frame == 0 {
-                set.draw(list, pipe, cam.pos, glam::Quat::IDENTITY, scene, None);
+                if world {
+                    set.draw(list, pipe, cam.pos, glam::Quat::IDENTITY, scene, None);
+                }
             } else if let Some(k) = frames.iter().position(|f| f.0 == frame) {
                 let place = frames[k].1;
                 set.draw(list, pipe, place.to_local(cam.pos), place.rotation().as_quat(), scene, Some(lit[k]));

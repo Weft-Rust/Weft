@@ -28,7 +28,7 @@ pub(super) fn collect(c: &Content, p: &Player, dim: &DimSet, tick: u64, eye: DVe
 
     let mut mobs: Vec<_> = p
         .known
-        .iter()
+        .keys()
         .filter_map(|&id| {
             let region = dim.entity_region_ref(id)?;
             let e = region.entities.get(id)?;

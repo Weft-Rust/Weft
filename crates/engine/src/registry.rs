@@ -110,6 +110,7 @@ pub struct EntityKind {
     pub on_interact: Vec<(ModId, Callback)>,
     /// Every frame on the client for each one, in order (`comp::entity::FRAMES`).
     pub frames: Vec<(ModId, Callback)>,
+    pub surface_camera: Option<(ModId, Callback)>,
     /// Components attached at spawn.
     pub components: Vec<u32>,
     /// Starting values of attached components for this kind, where they differ from the
@@ -472,6 +473,9 @@ pub struct Game {
     pub resource_conduits: FxHashMap<u32, Vec<usize>>,
     /// `Host::reg_client_frame`, in mod order.
     pub client_frames: Vec<(ModId, Callback)>,
+    pub client_after_moves: Vec<(ModId, Callback)>,
+    /// `Host::reg_client_surface_crossed`, in mod order.
+    pub client_crossings: Vec<(ModId, Callback)>,
     /// Camera modifiers after the active mode, in mod order.
     pub camera_frames: Vec<(ModId, Callback)>,
     /// (model, bone, how it moves), from `entry_kind::BONE_MOTION`.
@@ -779,6 +783,15 @@ fn engine_components() -> Vec<RawEntry> {
     // Variable length (no bytes): attribute modifiers, timers, a placed block's own name (a
     // renamed chest).
     for (name, schema, flags, default) in [
+        (
+            abi::SceneInterest::COMPONENT,
+            <abi::SceneInterest as abi::Schema>::SCHEMA,
+            cf::SAVE | shown,
+            vec![0; size_of::<abi::SceneInterest>()],
+        ),
+        (abi::SurfaceLink::COMPONENT, <abi::SurfaceLink as abi::Schema>::SCHEMA, shown, vec![0; size_of::<abi::SurfaceLink>()]),
+        (abi::SurfaceView::COMPONENT, <abi::SurfaceView as abi::Schema>::SCHEMA, cf::SAVE | shown, vec![0; size_of::<abi::SurfaceView>()]),
+        (abi::SurfaceVeil::COMPONENT, <abi::SurfaceVeil as abi::Schema>::SCHEMA, cf::SAVE | shown, vec![0; size_of::<abi::SurfaceVeil>()]),
         (abi::comp::ENERGY, energy.0, energy.1, energy.2),
         (MODIFIERS, "bytes", cf::SAVE, Vec::new()),
         (TIMERS, "bytes", cf::SAVE, Vec::new()),
@@ -880,6 +893,8 @@ pub struct RawGame {
     pub client_commands: Vec<(ModId, String, String, Callback)>,
     pub command_extensions: Vec<(ModId, CommandExtension)>,
     pub client_frames: Vec<(ModId, Callback)>,
+    pub client_after_moves: Vec<(ModId, Callback)>,
+    pub client_crossings: Vec<(ModId, Callback)>,
     pub camera_frames: Vec<(ModId, Callback)>,
     /// (owner, name, side, callback).
     /// (owner, channel, schema, side, callback).
@@ -1625,6 +1640,7 @@ pub const ENGINE_EVENTS: &[(&str, &str, u32)] = {
         (abi::action::MOUNT, abi::Mounting::SCHEMA, size_of::<abi::Mounting>() as u32),
         (abi::action::DISMOUNT, abi::Mounting::SCHEMA, size_of::<abi::Mounting>() as u32),
         (abi::event::SHIP_COLLISION, abi::ShipCollision::SCHEMA, size_of::<abi::ShipCollision>() as u32),
+        (abi::action::TRANSFER_RESULT, abi::TransferResult::SCHEMA, size_of::<abi::TransferResult>() as u32),
         (abi::action::ENTER_DIMENSION, abi::DimensionChange::SCHEMA, size_of::<abi::DimensionChange>() as u32),
         (abi::action::SPAWN, abi::Spawned::SCHEMA, size_of::<abi::Spawned>() as u32),
         (abi::event::ENTITY_REMOVED, abi::Removed::SCHEMA, size_of::<abi::Removed>() as u32),
@@ -1632,6 +1648,7 @@ pub const ENGINE_EVENTS: &[(&str, &str, u32)] = {
         (abi::event::EFFECT_ENDED, abi::EffectChange::SCHEMA, size_of::<abi::EffectChange>() as u32),
         (abi::action::PROJECTILE_HIT, abi::ProjectileHit::SCHEMA, size_of::<abi::ProjectileHit>() as u32),
         (abi::event::KEY, abi::KeyChange::SCHEMA, size_of::<abi::KeyChange>() as u32),
+        (abi::event::SURFACE_CROSSED, abi::SurfaceCrossed::SCHEMA, size_of::<abi::SurfaceCrossed>() as u32),
     ]
 };
 
@@ -1805,6 +1822,7 @@ fn bake_entity(e: &Entry) -> EntityKind {
             .collect(),
         on_interact: e.callback(k::ON_INTERACT).into_iter().collect(),
         frames: e.callbacks(k::FRAMES),
+        surface_camera: e.callback(k::SURFACE_CAMERA),
         components: Vec::new(),
         values: Vec::new(),
         slots: 0,
@@ -2205,6 +2223,8 @@ pub fn freeze(
         .collect();
     for r in raws {
         g.client_frames.extend(r.client_frames);
+        g.client_after_moves.extend(r.client_after_moves);
+        g.client_crossings.extend(r.client_crossings);
         g.camera_frames.extend(r.camera_frames);
         packets.extend(r.packets);
         event_handlers.extend(r.event_handlers);
@@ -2221,6 +2241,8 @@ pub fn freeze(
     g.platform_kind = tables.1.ids(ek::ENTITY)[PLATFORM];
     g.ship_kind = tables.1.ids(ek::ENTITY)[SHIP];
     g.client_frames.sort_by_key(|h| order(h.0));
+    g.client_after_moves.sort_by_key(|h| order(h.0));
+    g.client_crossings.sort_by_key(|h| order(h.0));
     g.camera_frames.sort_by_key(|h| order(h.0));
     let configs = take_kind(&mut entries, ek::CONFIG);
     let mut kind = |kind: u32| {

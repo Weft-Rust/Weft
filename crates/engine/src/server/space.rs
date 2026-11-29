@@ -45,6 +45,14 @@ pub struct Space {
     /// Cubes whose light changed this tick, sent whole.
     pub resend: Vec<(IVec3, Arc<Cube>)>,
     pub(super) light_dirty: FxHashSet<IVec3>,
+    /// Where openings join this space to others, and which space it is (Server::carry_light).
+    pub(super) seams: Option<(Arc<crate::world::seam::Seams>, crate::world::seam::Grid)>,
+    /// Sky of other dimensions come through openings (`seam::guest_sky`): its level in each cell
+    /// and whose it is, and every dimension's daylight now, to weigh it by.
+    pub(super) guest: Option<Arc<FxHashMap<IVec3, (u8, u32)>>>,
+    pub(super) guest_day: Arc<[f32]>,
+    /// Light on its way to cells of other regions and dimensions.
+    pub(super) light_out: Vec<light::Cross>,
     /// Cubes changed since the last save. Untouched cubes are never written (regenerating is cheaper).
     pub modified: FxHashSet<IVec3>,
     /// Cubes with block changes since players' sight was last brought up to date (lines of
@@ -320,6 +328,21 @@ impl Space {
             .or(self.finite.then_some(AIR))
     }
 
+    /// The light of the cell at `p` as what asks about it sees it, `None` where no cube is: a
+    /// mod, a mob, a structure that stands there.
+    pub(super) fn light_seen(&self, p: IVec3) -> Option<u32> {
+        let light = self.cubes.get(&cube_of(p))?.light(local_index(p));
+        // A sky come through an opening as a guest is not this space's own: what asks sees it
+        // as light of its own strength now, whatever the hour here.
+        let Some(&(level, from)) = self.guest.as_ref().and_then(|g| g.get(&p)) else { return Some(light) };
+        let day = self.guest_day.get(from as usize).copied().unwrap_or(0.);
+        let lit = (f32::from(level) * day) as u32;
+        Some((0..3).fold(light, |l, ch| {
+            let shift = 8 + ch * 8;
+            if (l >> shift) & 0xFF < lit { l & !(0xFF << shift) | lit << shift } else { l }
+        }))
+    }
+
     /// What else is in the cell at `p`.
     pub fn extras(&self, p: IVec3) -> &[u32] {
         &self.layout(p).extras
@@ -343,8 +366,38 @@ impl Space {
                 let mut light = Lighter::new(&mut cubes, c, true);
                 light.light_new(cp, true);
                 self.light_dirty.extend(light.changed);
+                // The cube was lit whole, as if no opening cut its cells.
+                let cells = self.seam_cells(|seams| seams.around(cp).to_vec());
+                self.mend_light(c, &cells);
             }
         }
+    }
+
+    /// Seam cells of this space among `pick`'s, each with the way out of the half it does not keep.
+    fn seam_cells(&self, pick: impl FnOnce(&crate::world::seam::Seams) -> Vec<IVec3>) -> Vec<(IVec3, u8)> {
+        let Some((seams, _)) = &self.seams else { return Vec::new() };
+        pick(seams)
+            .into_iter()
+            .filter_map(|p| Some((p, seams.get(p)?.back)))
+            .collect()
+    }
+
+    /// Sets the light of a structure right around seam cells (`Lighter::mend`): they changed, or
+    /// light was laid across them without regard.
+    pub(super) fn mend_light(&mut self, c: &Content, cells: &[(IVec3, u8)]) {
+        if cells.is_empty() {
+            return;
+        }
+        let seams = self.seams.as_ref().map(|(s, id)| (&**s, *id));
+        let changed = light::mend(&mut Cubes(&mut self.cubes), c, Sky::Open, &self.body_light, seams, &mut self.light_out, cells);
+        self.light_dirty.extend(changed);
+    }
+
+    /// Takes in light other grids sent to cells of a structure through openings.
+    pub(super) fn receive_light(&mut self, c: &Content, inbox: &[light::Cross]) {
+        let seams = self.seams.as_ref().map(|(s, id)| (&**s, *id));
+        let changed = light::receive(&mut Cubes(&mut self.cubes), c, Sky::Open, &self.body_light, seams, &mut self.light_out, inbox);
+        self.light_dirty.extend(changed);
     }
 
     pub(super) fn geometry_changed(&mut self) {
@@ -401,12 +454,24 @@ impl Space {
             light.light_new(pos, true);
         }
         self.light_dirty.extend(light.changed);
+        // All of it was lit as if no opening cut its cells, and without what came through them.
+        let cells = self.seam_cells(|seams| seams.cells().map(|(p, _)| p).collect());
+        self.mend_light(c, &cells);
     }
 
     pub(super) fn relight_at(&mut self, c: &Content, sky_light: bool, pos: IVec3, old: Option<u32>) {
         let sky = Sky::local(self.finite, sky_light);
-        self.light_dirty
-            .extend(light::relight(&mut Cubes(&mut self.cubes), c, sky, &self.body_light, pos, old));
+        let seams = self.seams.as_ref().map(|(s, id)| (&**s, *id));
+        self.light_dirty.extend(light::relight(
+            &mut Cubes(&mut self.cubes),
+            c,
+            sky,
+            &self.body_light,
+            seams,
+            &mut self.light_out,
+            pos,
+            old,
+        ));
     }
 
     pub(super) fn queue_cell(&mut self, pos: IVec3) {

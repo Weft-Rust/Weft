@@ -46,6 +46,9 @@ struct TextSink {
 pub struct ClientView {
     pub client: *const Client,
     pub run: *mut std::ffi::c_void,
+    /// Writable only during a standalone movement callback, between physics and the network send.
+    pub(crate) standalone: *mut Client,
+    pub(super) scene_dimension: Option<u32>,
     pub read_music: std::cell::Cell<bool>,
 }
 
@@ -54,8 +57,25 @@ impl ClientView {
         ClientView {
             client: client.map_or(std::ptr::null(), |c| c as *const Client),
             run: std::ptr::null_mut(),
+            standalone: std::ptr::null_mut(),
+            scene_dimension: None,
             read_music: std::cell::Cell::new(false),
         }
+    }
+
+    pub(crate) fn remote_scene<'a>(&self, cl: &'a Client) -> Option<&'a super::remote_scene::RemoteScene> {
+        self.scene_dimension
+            .and_then(|d| cl.surfaces.scenes.get(&d))
+    }
+
+    pub(super) fn movement(client: &mut Client) -> Self {
+        let ptr = std::ptr::from_mut(client);
+        Self { client: ptr.cast_const(), standalone: ptr, ..Self::new(None) }
+    }
+
+    pub(crate) fn invoke_frame(&mut self, owner: abi::ModId, callback: abi::Callback) {
+        let mut args = abi::ClientFrameArgs { client: self.raw() };
+        crate::host::invoke(owner, callback, &mut args);
     }
 
     /// For a binding run with `ctx`.
@@ -639,20 +659,60 @@ pub unsafe extern "C" fn client_using(c: *mut abi::ClientCtx) -> f32 {
 }
 
 pub unsafe extern "C" fn client_day_time(c: *mut abi::ClientCtx) -> u64 {
-    unsafe { view(c).map_or(0, |cl| cl.world.time) }
+    unsafe {
+        view(c).map_or(0, |cl| {
+            (*c.cast::<ClientView>())
+                .remote_scene(cl)
+                .map_or(cl.here.world.time, |s| s.world.time)
+        })
+    }
 }
 
 pub unsafe extern "C" fn client_weather(c: *mut abi::ClientCtx) -> u32 {
-    unsafe { view(c).map_or(0, |cl| cl.weather_id as u32) }
+    unsafe {
+        view(c).map_or(0, |cl| {
+            (*c.cast::<ClientView>())
+                .remote_scene(cl)
+                .map_or(cl.weather_id as u32, |s| s.weather())
+        })
+    }
+}
+
+pub unsafe extern "C" fn client_component_holders(c: *mut abi::ClientCtx, comp: u32, out: *mut u64, capacity: usize) -> usize {
+    // SAFETY: c belongs to the active client callback.
+    let Some(cl) = (unsafe { view(c) }) else { return 0 };
+    // SAFETY: this context belongs to the current read-only callback.
+    let remote = unsafe { &*c.cast::<ClientView>() }.remote_scene(cl);
+    let own = (remote.is_none() && cl.components.contains_key(&comp)).then_some(cl.player_id);
+    let others = remote
+        .map_or(&cl.here.entity_components, |scene| &scene.entity_components)
+        .keys()
+        .filter_map(|&(id, key)| (key == comp && id != cl.player_id).then_some(id));
+    let mut count = 0;
+    for id in own.into_iter().chain(others) {
+        if count < capacity && !out.is_null() {
+            // SAFETY: the caller supplies capacity writable u64s.
+            unsafe { out.add(count).write(id) };
+        }
+        count += 1;
+    }
+    count
 }
 
 pub unsafe extern "C" fn client_component(c: *mut abi::ClientCtx, id: u64, comp: u32) -> *const u8 {
     unsafe {
         let own = view(c).is_some_and(|cl| id == cl.player_id || id == 0);
         let found = match view(c) {
+            Some(cl) if let Some(scene) = (*c.cast::<ClientView>()).remote_scene(cl) => {
+                scene.entity_components.get(&(id, comp)).map(|v| v.as_ptr())
+            }
             Some(cl) if own => cl.components.get(&comp).map(|v| v.as_ptr()),
             // Other entities' components the server shares (`SYNC_WATCHERS`, `SYNC_MENU`).
-            Some(cl) => cl.entity_components.get(&(id, comp)).map(|v| v.as_ptr()),
+            Some(cl) => cl
+                .here
+                .entity_components
+                .get(&(id, comp))
+                .map(|v| v.as_ptr()),
             None => None,
         };
         if found.is_none() && view(c).is_some() {
@@ -691,15 +751,28 @@ pub unsafe extern "C" fn client_menu_owner(c: *mut abi::ClientCtx) -> u64 {
     }
 }
 
+impl Client {
+    /// Target reported to crosshair overlays, in the dimension where it was picked.
+    pub fn crosshair_target(&self) -> Option<abi::Target> {
+        if let Some((dimension, entity)) = self
+            .surfaces
+            .actor
+            .map(|(_, dim, id)| (dim, id))
+            .or(self.target_entity.map(|id| (self.here.world.dim, id)))
+        {
+            return Some(abi::Target { entity, dimension, ..Default::default() });
+        }
+        let (dimension, h) = self
+            .surfaces
+            .target
+            .map(|(t, hit)| (t.dim, hit))
+            .or(self.target.map(|hit| (self.here.world.dim, hit)))?;
+        Some(abi::Target { pos: h.block.to_array().into(), state: h.state, body: h.frame, dimension, ..Default::default() })
+    }
+}
+
 pub unsafe extern "C" fn client_target(c: *mut abi::ClientCtx, out: *mut abi::Target) -> u32 {
-    let Some(cl) = (unsafe { view(c) }) else { return 0 };
-    let target = if let Some(entity) = cl.target_entity {
-        abi::Target { entity, ..Default::default() }
-    } else if let Some(h) = cl.target {
-        abi::Target { pos: h.block.to_array().into(), state: h.state, body: h.frame, ..Default::default() }
-    } else {
-        return 0;
-    };
+    let Some(target) = (unsafe { view(c) }).and_then(Client::crosshair_target) else { return 0 };
     unsafe { *out = target };
     1
 }
@@ -708,8 +781,15 @@ pub unsafe extern "C" fn client_entity(c: *mut abi::ClientCtx, id: u64, out: *mu
     unsafe {
         let Some(cl) = view(c) else { return 0 };
         let content = crate::content::content();
-        if id == cl.player_id || id == 0 {
+        let remote = (*c.cast::<ClientView>()).remote_scene(cl).or_else(|| {
+            let (_, dim, actor) = cl.surfaces.actor?;
+            (actor == id && dim != cl.here.world.dim)
+                .then(|| cl.surfaces.scenes.get(&dim))
+                .flatten()
+        });
+        if remote.is_none() && (id == cl.player_id || id == 0) {
             let state = abi::EntityState {
+                relocation: cl.player.relocation,
                 kind: content.game.player_kind,
                 pos: cl.player.pos.to_array().into(),
                 vel: cl.player.vel.to_array().into(),
@@ -733,7 +813,7 @@ pub unsafe extern "C" fn client_entity(c: *mut abi::ClientCtx, id: u64, out: *mu
             *out = state;
             return 1;
         }
-        match cl.entities.get(&id) {
+        match remote.map_or_else(|| cl.here.entities.get(&id), |s| s.entities.get(&id)) {
             Some(e) => {
                 let state = abi::EntityState {
                     kind: e.kind,
@@ -743,7 +823,8 @@ pub unsafe extern "C" fn client_entity(c: *mut abi::ClientCtx, id: u64, out: *mu
                     moved: e.swing,
                     health: e.health,
                     max_health: {
-                        cl.entity_components
+                        remote
+                            .map_or(&cl.here.entity_components, |s| &s.entity_components)
                             .get(&(id, content.game.fields.health))
                             .and_then(|b| <crate::net::HealthField as crate::net::codec::Wire>::from_bytes(b))
                             .map(|h| h.maximum)

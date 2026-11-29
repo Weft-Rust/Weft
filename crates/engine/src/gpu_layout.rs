@@ -45,6 +45,11 @@ shared! {
         Z_SHIFT = 8,
         DIR_SHIFT = 12,
         DIR_MASK = 7,
+        /// Another dimension's sky reaches this face: its corners' light is five levels of 3 bits
+        /// (sky, red, green, blue, the other sky) and a bit of the four that say whose.
+        GUEST = 32768,
+        GUEST_BITS = 3,
+        GUEST_MASK = 7,
         AO_SHIFT = 16,
         AO_MASK = 3,
         TINT_SHIFT = 24,
@@ -78,6 +83,8 @@ shared! {
         LIQUID = 32,
         /// A clipped model face has uniform light in word 6 and its six clipping planes in word 7.
         CLIP = 64,
+        /// Corner light as a face's with `face::GUEST`.
+        GUEST = 128,
     }
     /// Distant terrain record (`client::lod`), four words in the faces' pages: x, z in the tile
     /// (10 bits each), direction, tint kind, sky light; texture and biome like a face's; y
@@ -317,6 +324,10 @@ pub mod terrain {
 ",
             "struct Params {
     cubes: u32,
+    far_x: i32,
+    far_z: i32,
+    far_level: u32,
+    far_palette: u32,
 }
 ",
             "var<immediate> params: Params;
@@ -350,6 +361,16 @@ pub fn face_record(pos: [i32; 3], dir: u32, ao: u32, tint: u32, turn: u32, tex: 
         | tint << face::TINT_SHIFT
         | (turn & face::TURN_MASK) << face::TURN_SHIFT;
     [w0, tex | biome << face::BIOME_SHIFT, light[0] | light[1] << face::CORNER_SHIFT, light[2] | light[3] << face::CORNER_SHIFT]
+}
+
+/// Corner light where another dimension's sky comes (`face::GUEST`): `light` as `corner_light`
+/// gives it, the other sky's `level` (0..15), and this corner's bit of whose it is.
+#[inline]
+pub fn guest_light(light: u32, level: u32, whose: u32) -> u32 {
+    let coarse = |v: u32| ((v + 1) / 2).min(face::GUEST_MASK);
+    (0..4).fold(coarse(level) << (4 * face::GUEST_BITS) | (whose & 1) << 15, |w, ch| {
+        w | coarse((light >> (ch * 4)) & face::LIGHT_MASK) << (ch * face::GUEST_BITS)
+    })
 }
 
 /// The direction of a face record.
@@ -567,7 +588,7 @@ pub fn frame_buffer(
     label: &str,
 ) -> weft_render::BufferId {
     use weft_render::usage::HOST;
-    while slots.len() < gpu.frames_in_flight() {
+    while slots.len() < gpu.frames_in_flight().max(slot + 1) {
         slots.push((gpu.create_buffer(stride * 1024, usage | HOST, label), 1024));
     }
     if slots[slot].1 < needed {
@@ -593,6 +614,7 @@ wgsl_types! {
     [f32; 2] => "vec2<f32>", 8, 8, [f32; 3] => "vec3<f32>", 16, 12, [f32; 4] => "vec4<f32>", 16, 16,
     [u32; 4] => "vec4<u32>", 16, 16, [i32; 4] => "vec4<i32>", 16, 16,
     [[f32; 4]; 3] => "array<vec4<f32>, 3>", 16, 48, [[f32; 4]; 4] => "mat4x4<f32>", 16, 64, [[f32; 4]; 6] => "array<vec4<f32>, 6>", 16, 96,
+    [[f32; 4]; 16] => "array<vec4<f32>, 16>", 16, 256,
     GpuSky => "Sky", 16, core::mem::size_of::<GpuSky>(),
 }
 
@@ -675,9 +697,13 @@ gpu_struct! {
         pub sun_far_view: [[f32; 4]; 4],
         /// Fractional camera position on the world grid, and the shadow strength (0 disables it).
         pub sun_grid: [f32; 4],
-        /// The other coarse map and the fraction of it to blend into the first.
+        /// The other coarse map and the fraction of it to blend into the first. y: not zero for
+        /// a camera with no detailed map of its own, which reads the coarse ones alone.
         pub sun_far_other_view: [[f32; 4]; 4],
         pub sun_far_blend: [f32; 4],
+        /// Each dimension's own daylight, by its id: x daylight, y ambient, z the sun's strength.
+        /// For faces another dimension's sky reaches through an opening (`face::GUEST`).
+        pub guest: [[f32; 4]; 16],
     }
 }
 
@@ -712,7 +738,7 @@ gpu_struct! {
         pub ids: [u32; 4],
         /// Origins are relative to this cube.
         pub cam_cube: [i32; 4],
-        /// x, y unused, z tint kinds, w half the width of `lod_mask`.
+        /// x: full-detail draw radius plus one (zero for unrestricted), z: tint kinds, w: LOD mask radius.
         pub extra: [u32; 4],
     }
 }
@@ -721,6 +747,9 @@ gpu_struct! {
     /// A box of an entity or a held item (`entity.wgsl`): its unit cube's placement and how it
     /// is textured (`box_mode`).
     pub struct GpuBox as "Box" {
+        /// Camera-relative model section; zero keeps every fragment.
+        pub section:[f32;4],
+        pub clip_range: [u32; 4],
         /// Unit cube -> camera-relative world, rows of a 3x4 matrix.
         pub rows: [[f32; 4]; 3],
         /// Box size in texels (w, h, d) for the classic unwrap; `QUAD`: x its shade.
@@ -740,6 +769,8 @@ gpu_struct! {
 gpu_struct! {
     /// One model drawn (`model.wgsl`).
     pub struct Instance as "Instance" {
+        pub section:[f32;4],
+        pub clip_range: [u32; 4],
         /// First bone matrix, first box and box count, first mesh corner of its kind (filled in
         /// when queued).
         pub bones: u32,
@@ -1071,6 +1102,7 @@ bindings! {
         RAIN_DEPTH "rain_depth": "array<vec2<u32>>",
         RAIN_COVER "rain_cover": "array<i32>",
         SUN_DEPTH "sun_depth": "array<f32>",
+        READY_CHUNKS "ready_chunks": "array<vec4<u32>>",
     }
     // `item_boxes`: item models in their own space, kept between frames
     // (`EntityRenderer::item_model`); an item instance is a box in `boxes` whose rows place
@@ -1080,6 +1112,7 @@ bindings! {
         SCENE "scene": "Scene",
         GLOW_MAP "glow_map": "array<u32>",
         ITEM_BOXES "item_boxes": "array<Box>",
+        SECTION_ROWS "section_rows": "array<vec4<f32>>",
     }
     model "model.wgsl" {
         INSTANCES "instances": "array<Instance>",
@@ -1088,6 +1121,7 @@ bindings! {
         CORNERS "corners": "array<Corner>",
         BONES "bones": "array<Bone>",
         SUN_DEPTH "sun_depth": "array<f32>",
+        SECTION_ROWS "section_rows": "array<vec4<f32>>",
     }
     particle "particle.wgsl" {
         PARTICLES "particles": "array<Particle>",
@@ -1203,6 +1237,9 @@ pub fn prelude(shader: &str, common: &str) -> String {
             "read"
         };
         s.push_str(&format!("@group(1) @binding({i}) var<storage, {access}> {name}: {ty};\n"));
+    }
+    if matches!(shader, "model.wgsl" | "entity.wgsl") {
+        s.push_str(include_str!("../assets/shaders/model_section.wgsl"));
     }
     if shader == "world.wgsl" {
         s.push_str(SOLID_AT);

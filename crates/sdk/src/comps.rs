@@ -569,6 +569,7 @@ pub mod block {
     pub static PLACEMENT: Component<Callback, Block> = Component::named(b::PLACEMENT);
     pub static MERGE: Component<Callback, Block> = Component::named(b::MERGE);
     pub static ON_SIGNAL: Component<Callback, Block> = Component::named(b::ON_SIGNAL);
+    pub static SURFACE_CAMERA: Component<Callback, Block> = Component::named(b::SURFACE_CAMERA);
     pub static SIGNAL_GATE: Component<Callback, Block> = Component::named(b::SIGNAL_GATE);
     pub static SIGNAL_READ: Component<Callback, Block> = Component::named(b::SIGNAL_READ);
     pub static OPENS: Component<Text, Block> = Component::named(b::OPENS);
@@ -634,6 +635,7 @@ pub mod entity {
     pub static ON_INTERACT: Component<abi::Callback, Entity> = Component::named(e::ON_INTERACT);
     pub static STEER: Component<abi::Callback, Entity> = Component::named(e::STEER);
     pub static DISMOUNT: Component<abi::Callback, Entity> = Component::named(e::DISMOUNT);
+    pub static SURFACE_CAMERA: Component<abi::Callback, Entity> = Component::named(e::SURFACE_CAMERA);
     pub static FRAMES: Component<Vec<abi::Callback>, Entity> = Component::named(e::FRAMES);
     pub static SLOT_GROUPS: Component<Vec<abi::SlotGroupDef>, Entity> = Component::named(e::SLOT_GROUPS);
     pub static INVENTORY_MENU: Component<Text, Entity> = Component::named(e::INVENTORY_MENU);

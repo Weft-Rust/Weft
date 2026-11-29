@@ -154,10 +154,11 @@ impl Running {
         let loaded = self.game.as_ref().is_some_and(|g| {
             let terrain = g
                 .client
+                .here
                 .terrain
                 .pending
                 .load(std::sync::atomic::Ordering::Relaxed);
-            g.client.joined && g.client.world.len() > 50 && g.client.pending_meshes() == 0 && terrain == 0
+            g.client.joined && g.client.here.world.len() > 50 && g.client.pending_meshes() == 0 && terrain == 0
         });
         let idle = loaded
             && self
@@ -253,6 +254,9 @@ pub unsafe extern "C" fn client_state(c: *mut abi::ClientCtx, out: *mut abi::Cli
             }
         }
         if let Some(cl) = client(c) {
+            if view(c).is_some_and(|v| !v.standalone.is_null()) {
+                s.frame = cl.surfaces.frame;
+            }
             s.flags |= cf::IN_WORLD;
             let p = &cl.player;
             let bit = |on: bool, f: u32| if on { f } else { 0 };
@@ -261,7 +265,9 @@ pub unsafe extern "C" fn client_state(c: *mut abi::ClientCtx, out: *mut abi::Cli
                 | bit(p.flying, cf::FLYING)
                 | bit(p.on_ground, cf::ON_GROUND)
                 | bit(cl.menu.is_some(), cf::MENU_OPEN);
-            s.dim = cl.world.dim;
+            let remote = view(c).and_then(|v| v.remote_scene(cl));
+            let world = remote.map_or(&cl.here.world, |s| &s.world);
+            s.dim = world.dim;
             s.player = cl.player_id;
             s.pos = p.pos.to_array().into();
             s.shown = cl.smooth_pos().to_array().into();
@@ -274,13 +280,13 @@ pub unsafe extern "C" fn client_state(c: *mut abi::ClientCtx, out: *mut abi::Cli
             s.selected = cl.selected as u32;
             s.mode = cl.mode.0 as u32;
             s.health = cl.health();
-            s.cubes = cl.world.len() as u32;
+            s.cubes = world.len() as u32;
             s.pending_meshes = cl.pending_meshes() as u32;
             s.gpu_cubes = crate::client::terrain_gpu::GPU_CUBES.load(std::sync::atomic::Ordering::Relaxed);
             s.gpu_mismatches = crate::client::terrain_gpu::GPU_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed);
             let (shown, _, _, pending) = cl.lod_stats();
             (s.lod_tiles, s.lod_pending) = (shown as u32, pending as u32);
-            s.entities = cl.entities.len() as u32;
+            s.entities = remote.map_or(&cl.here.entities, |s| &s.entities).len() as u32;
             s.particles = cl.particles.len() as u32;
         }
         *out = s;
@@ -344,6 +350,7 @@ pub unsafe extern "C" fn client_set_player(c: *mut abi::ClientCtx, control: *con
         let ctl = *control;
         let p = &mut g.client.player;
         if ctl.mask & m::POS != 0 && crate::world::dvec(ctl.pos).is_finite() {
+            p.relocation = p.relocation.wrapping_add(1);
             p.pos = crate::world::dvec(ctl.pos);
             p.prev = p.pos;
         }
@@ -367,6 +374,19 @@ pub unsafe extern "C" fn client_set_player(c: *mut abi::ClientCtx, control: *con
             g.client.send(crate::net::ToServer::Select(ctl.selected));
         }
     }
+}
+
+pub unsafe extern "C" fn client_predict_transfer(c: *mut abi::ClientCtx, transfer: *const abi::EntityTransfer) -> u32 {
+    // SAFETY: The mod passes its live writable client context and a transfer borrowed for this call.
+    let Some(transfer) = (unsafe { transfer.as_ref() }) else { return 0 };
+    if let Some(r) = unsafe { run(c) } {
+        return r
+            .game
+            .as_mut()
+            .is_some_and(|g| g.client.predict_transfer(transfer)) as u32;
+    }
+    // SAFETY: only Client::update supplies a standalone pointer, from its unique borrow.
+    unsafe { view(c).and_then(|v| v.standalone.as_mut()) }.is_some_and(|cl| cl.predict_transfer(transfer)) as u32
 }
 
 pub unsafe extern "C" fn client_command(c: *mut abi::ClientCtx, op: u32, text: Str, num: f64) -> u64 {
@@ -605,10 +625,12 @@ pub unsafe extern "C" fn client_block_in(c: *mut abi::ClientCtx, frame: u64, pos
     unsafe {
         let Some(cl) = client(c) else { return u32::MAX };
         let p = crate::world::ivec(*pos);
+        let remote = view(c).and_then(|v| v.remote_scene(cl));
         if frame == 0 {
-            return cl.world.seen(p);
+            return remote.map_or(&cl.here.world, |s| &s.world).seen(p);
         }
-        cl.entities
+        remote
+            .map_or(&cl.here.entities, |s| &s.entities)
             .get(&frame)
             .and_then(|e| e.structure.as_ref())
             .map_or(u32::MAX, |s| s.seen(p))
@@ -618,7 +640,9 @@ pub unsafe extern "C" fn client_block_in(c: *mut abi::ClientCtx, frame: u64, pos
 pub unsafe extern "C" fn client_cube_shown(c: *mut abi::ClientCtx, pos: *const abi::BlockPos) -> u32 {
     unsafe {
         client(c).is_some_and(|cl| {
-            cl.world
+            view(c)
+                .and_then(|v| v.remote_scene(cl))
+                .map_or(&cl.here.world, |s| &s.world)
                 .cube_shown(crate::world::cube_of(crate::world::ivec(*pos)))
         }) as u32
     }
@@ -627,7 +651,12 @@ pub unsafe extern "C" fn client_cube_shown(c: *mut abi::ClientCtx, pos: *const a
 pub unsafe extern "C" fn client_light(c: *mut abi::ClientCtx, pos: *const abi::BlockPos) -> u32 {
     unsafe {
         let p = crate::world::ivec(*pos);
-        client(c).map_or(u32::MAX, |cl| if cl.world.block(p) == u32::MAX { u32::MAX } else { cl.world.light(p) })
+        client(c).map_or(u32::MAX, |cl| {
+            let world = view(c)
+                .and_then(|v| v.remote_scene(cl))
+                .map_or(&cl.here.world, |s| &s.world);
+            if world.block(p) == u32::MAX { u32::MAX } else { world.light(p) }
+        })
     }
 }
 
@@ -689,7 +718,7 @@ pub unsafe extern "C" fn client_menu_move(c: *mut abi::ClientCtx, window: u32, m
 pub unsafe extern "C" fn client_entities(c: *mut abi::ClientCtx, out: *mut u64, max: usize) -> usize {
     unsafe {
         let Some(cl) = client(c) else { return 0 };
-        let mut ids: Vec<u64> = cl.entities.keys().copied().collect();
+        let mut ids: Vec<u64> = cl.here.entities.keys().copied().collect();
         ids.sort_unstable();
         for (i, id) in ids.iter().take(max).enumerate() {
             *out.add(i) = *id;
@@ -836,7 +865,7 @@ pub unsafe extern "C" fn client_particle_burst(c: *mut abi::ClientCtx, burst: *c
     unsafe {
         let Some(r) = run(c) else { return };
         if let Some(g) = r.game.as_mut() {
-            g.client.particles.spawn(&*burst, &g.client.world);
+            g.client.particles.spawn(&*burst, &g.client.here.world);
         }
     }
 }
@@ -857,7 +886,8 @@ pub unsafe extern "C" fn client_pose_bone(
             scale: glam::Vec3::from_array(*scale),
         };
         g.client
-            .entity_render
+            .view
+            .actors
             .models
             .turned
             .entry(entity)
@@ -877,7 +907,7 @@ unsafe fn with_entity<T>(
         if entity == g.client.player_id {
             return Some(f(&g.client, &g.client.me));
         }
-        g.client.entities.get(&entity).map(|e| f(&g.client, e))
+        g.client.here.entities.get(&entity).map(|e| f(&g.client, e))
     }
 }
 
@@ -943,7 +973,7 @@ pub unsafe extern "C" fn client_displayed(c: *mut abi::ClientCtx, entity: u64, s
         if source == abi::display_source::SHOWN
             && let Some(block) = run(c)
                 .and_then(|r| r.game.as_ref())
-                .and_then(|g| g.client.showing_blocks.get(&entity))
+                .and_then(|g| g.client.here.showing_blocks.get(&entity))
         {
             return copy(&block.shown);
         }
@@ -969,7 +999,7 @@ pub unsafe extern "C" fn client_bone_position(c: *mut abi::ClientCtx, entity: u6
             .client
             .entity_render
             .models
-            .bone_position(entity, bone.as_str())
+            .bone_position(&g.client.view.actors.models, entity, bone.as_str())
         {
             Some(p) => {
                 *out = p.to_array().into();

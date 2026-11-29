@@ -1122,6 +1122,7 @@ const POSITION: &[DebugLine] = &[
         let Some(cl) = c.client.as_ref() else { return vec![Arg::Text("-".into())] };
         let p = cl.player.pos.floor().as_ivec3();
         let id = cl
+            .here
             .world
             .cube(p >> 4i32)
             .map_or(0, |cube| cube.biome((p.x & 15) as usize, (p.z & 15) as usize));
@@ -1133,12 +1134,13 @@ const POSITION: &[DebugLine] = &[
         )]
     }),
     ("hud.debug.dimension", |c| {
-        let d = c.client.as_ref().map_or(0, |cl| cl.world.dim);
+        let d = c.client.as_ref().map_or(0, |cl| cl.here.world.dim);
         vec![Arg::Text(content().dims[d as usize].name.clone())]
     }),
     ("hud.debug.light", |c| {
         let l = c.client.as_ref().map_or(0, |cl| {
-            cl.world
+            cl.here
+                .world
                 .light((cl.player.pos + glam::DVec3::Y * 0.5).floor().as_ivec3())
         });
         let ch = |s: u32| Arg::Int(((l >> s) & 255) as i64);
@@ -1159,12 +1161,12 @@ const WORLD: &[DebugLine] = &[
     ("hud.debug.world", |c| {
         c.client
             .as_ref()
-            .map_or_else(|| vec![Arg::Int(0); 2], |cl| vec![Arg::Int(cl.world.len() as i64), Arg::Int(cl.pending_meshes() as i64)])
+            .map_or_else(|| vec![Arg::Int(0); 2], |cl| vec![Arg::Int(cl.here.world.len() as i64), Arg::Int(cl.pending_meshes() as i64)])
     }),
     ("hud.debug.draws", |c| {
         c.client.as_ref().map_or_else(
             || vec![Arg::Int(0); 2],
-            |cl| vec![Arg::Int(cl.render.drawn as i64), Arg::Int((cl.render.faces_drawn / 1000) as i64)],
+            |cl| vec![Arg::Int(cl.view.terrain.drawn as i64), Arg::Int((cl.view.terrain.faces_drawn / 1000) as i64)],
         )
     }),
     ("hud.debug.lod", |c| {
@@ -1173,7 +1175,7 @@ const WORLD: &[DebugLine] = &[
     }),
     ("hud.debug.entities", |c| {
         vec![
-            Arg::Int(c.client.as_ref().map_or(0, |cl| cl.entities.len()) as i64),
+            Arg::Int(c.client.as_ref().map_or(0, |cl| cl.here.entities.len()) as i64),
             Arg::Int(c.client.as_ref().map_or(0, |cl| cl.particles.len()) as i64),
         ]
     }),

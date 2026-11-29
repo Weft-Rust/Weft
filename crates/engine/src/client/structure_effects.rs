@@ -29,8 +29,9 @@ impl Client {
         let kinds = Kinds { flame: kinds["core:thruster_exhaust"], smoke: kinds["core:thruster_smoke"] };
         let tick = self.anim_tick();
         let eye = self.cameras.shown.pos;
-        let cells = SeenCells { world: &self.world, air_if_missing: false };
+        let cells = SeenCells { world: &self.here.world, air_if_missing: false };
         let dry: Vec<DryVolume<'_>> = self
+            .here
             .entities
             .values()
             .filter(|e| !e.dry_boxes.is_empty())
@@ -41,9 +42,9 @@ impl Client {
         let phase = f64::from(self.rng.float());
         let world_frame = Transform::default();
         self.wake_render.advance(tick);
-        emit_exhaust(c, cells, &self.world, world_frame, world_frame, eye, &dry, &kinds, &mut self.particles, &mut exhaust);
+        emit_exhaust(c, cells, &self.here.world, world_frame, world_frame, eye, &dry, &kinds, &mut self.particles, &mut exhaust);
         let mine = (!self.dead && !self.mode.has(crate::tag_bits::game_mode::HIDDEN)).then_some((&self.player_id, &self.me));
-        for (&id, e) in mine.into_iter().chain(self.entities.iter()) {
+        for (&id, e) in mine.into_iter().chain(self.here.entities.iter()) {
             let pos = e.surface_pos;
             let body = e.structure.as_deref();
             let (bounds, place, previous, seconds) = if let Some(body) = body {
@@ -90,10 +91,10 @@ impl Client {
         }
         self.wake_render.spray(tick, phase, |kind, pos, velocity| {
             self.particles
-                .spawn(&burst(kind, pos, velocity, 0.055, 0.9, 1), &self.world);
+                .spawn(&burst(kind, pos, velocity, 0.055, 0.9, 1), &self.here.world);
         });
         self.me.surface_pos = self.me.pos;
-        for e in self.entities.values_mut() {
+        for e in self.here.entities.values_mut() {
             e.surface_pos = e.pos;
         }
     }

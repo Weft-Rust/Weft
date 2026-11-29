@@ -20,6 +20,10 @@ pub struct DimSet {
     pub id: u32,
     pub regions: Vec<Dim>,
     pub generating: FxHashSet<IVec3>,
+    /// Cubes light from an opening may reach: clients take their light from here, as they do
+    /// for changed cubes, rather than work out what crossed (Server::carry_light).
+    pub lit_through: FxHashSet<IVec3>,
+    pub(super) seams: Option<Arc<crate::world::seam::Seams>>,
     pub time: u64,
     pub day_offset: i64,
     /// `/time` moved the sky: players hear at once, not at the next second.
@@ -51,6 +55,8 @@ impl DimSet {
             id,
             regions: Vec::new(),
             generating: FxHashSet::default(),
+            lit_through: FxHashSet::default(),
+            seams: None,
             time: 1000,
             day_offset: 0,
             day_moved: false,
@@ -138,6 +144,24 @@ impl DimSet {
         self.owner.get(&section_of_cube(cube_of(pos))).copied()
     }
 
+    /// The regions that own any of the cubes from `lo` to `hi`, both counted in.
+    pub fn regions_between(&self, lo: IVec3, hi: IVec3) -> Vec<usize> {
+        let (lo, hi) = (section_of_cube(lo), section_of_cube(hi));
+        let mut found = Vec::new();
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    if let Some(&region) = self.owner.get(&IVec3::new(x, y, z))
+                        && !found.contains(&region)
+                    {
+                        found.push(region);
+                    }
+                }
+            }
+        }
+        found
+    }
+
     pub fn region_at(&mut self, pos: IVec3) -> Option<&mut Dim> {
         let r = self.region_index(pos)?;
         self.regions.get_mut(r)
@@ -157,6 +181,19 @@ impl DimSet {
 
     pub fn entity_region_ref(&self, id: u64) -> Option<&Dim> {
         self.regions.iter().find(|r| r.entities.get(id).is_some())
+    }
+
+    /// The region of whatever holds components under `id`: an entity or a block.
+    pub fn holder_region(&mut self, id: u64) -> Option<&mut Dim> {
+        self.regions
+            .iter_mut()
+            .find(|r| r.entities.get(id).is_some() || r.entities.blocks.contains_key(&id))
+    }
+
+    pub fn holder_region_ref(&self, id: u64) -> Option<&Dim> {
+        self.regions
+            .iter()
+            .find(|r| r.entities.get(id).is_some() || r.entities.blocks.contains_key(&id))
     }
 
     pub fn entity(&self, id: u64) -> Option<&super::entity::Entity> {
@@ -317,6 +354,7 @@ impl DimSet {
         self.regions
             .iter()
             .flat_map(|r| r.space.modified.iter().copied())
+            .chain(self.lit_through.iter().copied().filter(|&p| self.has(p)))
     }
 
     pub fn connectivity(&mut self, c: &Content, pos: IVec3) -> Option<u16> {

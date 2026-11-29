@@ -67,6 +67,15 @@ impl Default for Cameras {
     }
 }
 
+impl Cameras {
+    /// A camera-mode blend or collision body in the departing world cannot interpolate across a portal.
+    pub(super) fn transferred(&mut self, eyes: Camera) {
+        self.blend = None;
+        self.first = true;
+        self.shown = eyes;
+    }
+}
+
 /// `t` (0..1) eased by `kind` (`abi::easing`).
 pub fn ease(kind: u32, t: f32) -> f32 {
     use abi::easing::*;
@@ -195,7 +204,7 @@ impl Client {
     fn camera_back(&self) -> (u64, f32) {
         let c = content();
         let Some((id, _)) = self.me.vehicle else { return (0, BACK) };
-        let extra = self.entities.get(&id).map_or(0.0, |m| {
+        let extra = self.here.entities.get(&id).map_or(0.0, |m| {
             let k = &c.game.entities[m.kind as usize];
             if k.ride_camera.is_finite() {
                 k.ride_camera
@@ -304,7 +313,7 @@ impl Client {
         }
         (pose, anchor) = (args.out, args.anchor);
         let want = DVec3::new(pose.pos.x, pose.pos.y, pose.pos.z);
-        let world = &self.world;
+        let world = &self.here.world;
         let pos = if m.has(cf::SOLID) {
             let cells = super::world::SeenCells { world, air_if_missing: false };
             let from = cams.body;

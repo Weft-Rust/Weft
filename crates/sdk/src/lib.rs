@@ -1,5 +1,6 @@
 //! Safe Rust API for writing Weft mods. The base game uses exactly this crate.
 
+pub use abi::EntityTransfer;
 pub use weft_abi as abi;
 
 pub mod ai;
@@ -27,6 +28,7 @@ mod feature;
 mod game;
 mod generation;
 mod out;
+mod passage;
 mod show;
 pub mod terrain;
 mod ui;
@@ -37,7 +39,21 @@ pub use abi::{
     BlockPos, Blocking, EmbeddedProjectile, EntitySize, Holder, InventorySlot, ItemMove, ItemStack, MENU_CURSOR, OpenMenu, ProjectileCatch,
     Rect, UV_FROM_BOX, UV_NO_FACE, Vec3, Who, hitbox_part, hitbox_part_id, hud_anchor, tool_tier,
 };
+pub use abi::{Place, SceneInterest, SurfaceCrossed, SurfaceLink, SurfaceOutput, SurfaceVeil, SurfaceView, ViewPose, through};
 pub use camera::{CameraFrame, Shot, cameras, easing, shot};
+/// Attach to an entity to describe its planar scene display. The engine
+/// declares it with SAVE and SYNC_WATCHERS.
+pub static SURFACE_VIEW: Component<SurfaceView> = Component::named(SurfaceView::COMPONENT);
+/// Where the surface leads and what goes through it (`through`): crossing models drawn on both
+/// sides, block use and mining, light, word of what crosses. The engine declares it with
+/// SYNC_WATCHERS; it is not saved. `Passages` writes it with the rest of a way through.
+pub static SURFACE_LINK: Component<SurfaceLink> = Component::named(SurfaceLink::COMPONENT);
+/// How the surface looks while what it shows is closed off: the colors of its veil, how its mist
+/// drifts, the line along its edge as it closes and clears. The engine declares it with SAVE and
+/// SYNC_WATCHERS; a holder without it has the engine's own fog.
+pub static SURFACE_VEIL: Component<SurfaceVeil> = Component::named(SurfaceVeil::COMPONENT);
+/// Request bounded delivery of another scene near this entity.
+pub static SCENE_INTEREST: Component<SceneInterest> = Component::named(SceneInterest::COMPONENT);
 pub use client::{Channel, Client, DisplaySource, Hand, Packet, Payload, SoundStream, keys, launch_option, screens};
 pub use command::{ClientCommand, Command, CommandOptions, ServerCommand};
 pub use component::*;
@@ -50,6 +66,7 @@ pub use feature::*;
 pub use game::*;
 pub use generation::Generation;
 pub use out::{Drawing, Output};
+pub use passage::{Passage, Passages};
 pub use riding::{Exit, RiderRules, Seat, Steering, steer};
 pub use shape::{EntityFilter, Fill, Shape};
 pub use show::{ChatFormat, Show, TextPlaceBuilder, text_places};
@@ -78,6 +95,16 @@ pub fn host() -> &'static Host {
 
 pub fn mod_id() -> &'static str {
     MOD_ID.get().copied().unwrap_or("?")
+}
+
+/// Derive the same prediction token on the server and client from the calling
+/// mod's name and a per-player sequence. Zero is reserved for unpredicted transfers.
+pub fn transfer_token(sequence: u64) -> u64 {
+    let mut token = abi::fnv(mod_id().as_bytes());
+    for b in sequence.to_le_bytes() {
+        token = (token ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    token.max(1)
 }
 
 fn mod_handle() -> ModId {

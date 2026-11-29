@@ -16,6 +16,9 @@ struct VOut {
     @location(9) @interpolate(flat) sky: f32,
     @location(10) ambient: vec3<f32>,
     @location(11) @interpolate(flat) normal: vec3<f32>,
+    @location(12) section_distance: f32,
+    @location(13) world: vec3<f32>,
+    @location(14) @interpolate(flat) clip_range: vec4<u32>,
 }
 
 // A layer draws the parts of its roles, and those covering the bones it names.
@@ -97,6 +100,9 @@ fn vertex(vi: u32, ii: u32, shadow: bool) -> VOut {
         shade = normal_shade(n);
     }
     out.clip = select(scene.view_proj * vec4(world, 1.0), scene.sun_view * vec4(world, 1.0), shadow);
+    out.world = world;
+    out.clip_range = inst.clip_range;
+    out.section_distance=dot(inst.section,vec4(world,1.0));
     out.dist = length(world);
     out.rel = world;
     out.tex = inst.tex;
@@ -131,7 +137,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     }
     let p = EntityPixel(in.uv, albedo, light, scene.params.w);
     let c = entity_effect(in.effect, p, entity_shade(in.shader, p), in.strength);
-    if c.a < 0.5 {
+    if !section_visible(in.world, in.clip_range, in.section_distance) || c.a < 0.5 {
         discard;
     }
     let f = fog_amount(in.dist, scene.params.x, scene.params.y);

@@ -24,6 +24,7 @@ pub struct Entity {
     pub fall: f32,
     pub moved: f32,
     pub health: f32,
+    pub relocation: u64,
     pub age: u64,
     pub hurt_cooldown: u32,
     /// AI steering requested this tick.
@@ -72,6 +73,10 @@ pub struct Entity {
     pub(super) floater_driven: bool,
     /// Resolved world orientation, shared by all the operations that move a frame.
     pub frame_rotation: Option<Box<DQuat>>,
+    /// Its last step ended on the plane of a surface that tells of crossings, on neither side:
+    /// where the middle of its box was when that step began, and its `relocation` then. The step
+    /// that leaves the plane is measured from there (`server::opening::stepped`).
+    pub rested: Option<Box<(u64, DVec3)>>,
     pub(super) completion: Completion,
     /// Its own box (width, height, eye) and another kind it looks like, set by mods.
     pub size: Option<weft_abi::EntitySize>,
@@ -301,6 +306,7 @@ impl Entity {
             fall: 0.0,
             moved: 0.0,
             health,
+            relocation: 0,
             age: 0,
             hurt_cooldown: 0,
             blocking_disabled_until: 0,
@@ -329,6 +335,7 @@ impl Entity {
             ship: None,
             floater_driven: false,
             frame_rotation: None,
+            rested: None,
             grab: None,
             completion: Completion::Stay,
             size: None,
@@ -464,6 +471,7 @@ impl Entity {
             jumped: self.jumped as u32,
             health: self.health,
             max_health,
+            relocation: self.relocation,
             age: self.age,
             fall_distance: self.fall,
             fire: self.fire,
@@ -503,6 +511,9 @@ pub struct Entities {
     pub inventories: FxHashMap<u64, Vec<ItemStack>>,
     pub dirty_inv: FxHashSet<u64>,
     pub dirty_comp: FxHashSet<(u64, u32)>,
+    /// Populated while gathering component updates, so subscriptions only visit surface holders.
+    pub(super) surface_holders: FxHashSet<u64>,
+    pub(super) scene_observers: FxHashSet<u64>,
     /// Synced components as last sent, to find what changed (`find_changes`).
     sent: FxHashMap<(u64, u32), Box<[u8]>>,
     pub blocks: FxHashMap<u64, BlockData>,
@@ -887,10 +898,45 @@ impl Entities {
         }
     }
 
+    /// Where the grid of `frame` stands: the world's own as it is, a structure's by its entity.
+    /// `None` when the structure is not in this region.
+    pub fn frame_pose(&self, frame: u64) -> Option<physics::Transform> {
+        if frame == 0 {
+            return Some(physics::Transform::default());
+        }
+        self.get(frame).map(Entity::body_place)
+    }
+
+    /// The grid what a holder says of its surface is in, and where that grid stands: of the
+    /// structure a block is part of, the world's own for an entity and for a block of the world.
+    pub fn holder_place(&self, id: u64) -> Option<(u64, physics::Transform)> {
+        let frame = if self.get(id).is_some() { 0 } else { self.blocks.get(&id)?.frame };
+        Some((frame, self.frame_pose(frame)?))
+    }
+
+    /// Where something that holds components is in the world: an entity, or a block.
+    pub fn holder_pos(&self, id: u64) -> Option<DVec3> {
+        self.get(id).map(|e| e.pos).or_else(|| {
+            let block = self.blocks.get(&id)?;
+            Some(self.frame_pose(block.frame)?.to_world(block.center()))
+        })
+    }
+
     /// Marks synced components whose bytes differ from what was last sent, however they changed
     /// (mods write through pointers, systems like energy write directly).
     pub fn find_changes(&mut self, synced: &[bool]) {
+        let ids = crate::content::try_content().map(|c| &c.ids);
+        let surface = ids.and_then(|ids| ids.surface_view);
+        let interest = ids.and_then(|ids| ids.scene_interest);
+        self.surface_holders.clear();
+        self.scene_observers.clear();
         for (k, v) in &self.comps {
+            if Some(k.1) == interest {
+                self.scene_observers.insert(k.0);
+            }
+            if Some(k.1) == surface {
+                self.surface_holders.insert(k.0);
+            }
             if synced.get(k.1 as usize).copied().unwrap_or(false) && self.sent.get(k) != Some(v) {
                 self.dirty_comp.insert(*k);
                 self.sent.insert(*k, v.clone());

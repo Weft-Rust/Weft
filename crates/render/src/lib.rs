@@ -149,6 +149,9 @@ pub enum Format {
     Rgba8Unorm,
     R8Unorm,
     Rgba16Float,
+    /// Depth of 32 bits, with 8 of stencil beside it where the device has such a format
+    /// (`Backend::supports_stencil`). Every depth target is the one format, so that a pipeline
+    /// made once fits them all: a pass and its pipelines agree on formats.
     Depth32,
     /// Whatever the presentation surface uses.
     Surface,
@@ -214,6 +217,13 @@ pub struct PipelineDesc<'a> {
     pub topology: Topology,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StencilOp {
+    Keep,
+    Enter,
+    Leave,
+}
+
 pub struct ComputeDesc<'a> {
     pub label: &'a str,
     pub shader: &'a Shader,
@@ -228,6 +238,8 @@ pub enum Target {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
+    /// All depth-tested draws in this pass compare stencil against this value.
+    StencilReference(u32),
     BeginPass {
         color: Option<(Target, Option<[f32; 4]>)>,
         depth: Option<(TextureId, Option<f32>)>,
@@ -448,6 +460,13 @@ pub trait Backend: Send {
     fn destroy_texture(&mut self, texture: TextureId);
 
     fn create_pipeline(&mut self, desc: &PipelineDesc) -> Result<PipelineId, Error>;
+    fn supports_stencil(&self) -> bool {
+        false
+    }
+    /// Enter/Leave test depth, change stencil on success, and preserve attachment color.
+    fn create_stencil_pipeline(&mut self, _: &PipelineDesc, _: StencilOp) -> Result<PipelineId, Error> {
+        Err(Error("stencil pipelines unavailable".into()))
+    }
     fn create_compute(&mut self, desc: &ComputeDesc) -> Result<PipelineId, Error>;
     /// Compiles `desc` on another thread into the kept shaders (`BackendDesc::cache`), so that
     /// `create_compute` of it later takes no time: a phone's driver needs most of a minute over a

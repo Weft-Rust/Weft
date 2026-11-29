@@ -168,6 +168,39 @@ pub fn shader_pack() -> Option<String> {
 pub fn occlusion_culling() -> bool {
     number("core:occlusion_culling") != 0.0
 }
+/// The most views through surfaces drawn in a frame. With none, they all stand closed with fog.
+pub fn surface_views() -> usize {
+    number("core:surface_views") as usize
+}
+/// The farthest a surface shows anything of the place behind it, whatever is asked: what the
+/// world's `rule` says, and no farther than the server tells a client of what stands around a
+/// player, the simulation distance. Past that the client has no holder to draw the surface of.
+fn scene_limit(rule: &str) -> f64 {
+    number(rule).min(number("core:simulation_distance") * 16.)
+}
+/// How far from a surface the scene behind it is open, in blocks: what its holder asks
+/// (`abi::SceneInterest::reach`, the default of that for a holder that does not say), and no
+/// farther than the world lets one be (`core:scene_reach`, the simulation distance). The server
+/// and the client both ask here.
+pub fn scene_reach(asked: Option<f64>) -> f64 {
+    asked
+        .unwrap_or(weft_abi::SceneInterest::REACH)
+        .min(scene_limit("core:scene_reach"))
+}
+/// How far a surface whose holder asks for a horizon (`abi::SceneInterest::horizon`) stays open,
+/// showing the place behind it without the scene where it has none: what the holder asks, no
+/// farther than the world lets one be (`core:scene_horizon`, the simulation distance), and no
+/// nearer than `reach`, the reach of its scene (`scene_reach`). None for a holder that asks for
+/// none, or in a world that lets none be. The server and the client both ask here.
+pub fn scene_horizon(asked: f64, reach: f64) -> Option<f64> {
+    let horizon = asked.min(scene_limit("core:scene_horizon"));
+    (horizon > 0.).then(|| horizon.max(reach))
+}
+/// The player's own limit on both, in blocks: farther than this from a surface it stands closed,
+/// and the server sends nothing for it (`ToServer::SurfaceDistance`).
+pub fn surface_distance() -> f64 {
+    number("core:surface_distance")
+}
 pub fn frustum_culling() -> bool {
     number("core:frustum_culling") != 0.0
 }

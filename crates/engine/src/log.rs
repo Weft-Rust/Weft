@@ -29,6 +29,7 @@ pub const CHANNELS: &[(&str, &str)] = &[
     ("summary", "tick time, world size, memory and costliest mods every 10 seconds"),
     ("modifiers", "how value chains computed damage and other numbers"),
     ("bones", "trace: simulated bone pivots and tips every frame"),
+    ("surface_trace", "trace: each displayed scene, aperture side, clipping plane and transfer acknowledgement"),
 ];
 
 #[derive(Clone, Copy)]
@@ -43,9 +44,10 @@ pub enum Channel {
     Summary,
     Modifiers,
     Bones,
+    SurfaceTrace,
 }
 
-static CHANNEL_LEVEL: [AtomicU8; 10] = [const { AtomicU8::new(0) }; 10];
+static CHANNEL_LEVEL: [AtomicU8; CHANNELS.len()] = [const { AtomicU8::new(0) }; CHANNELS.len()];
 
 /// Hot paths ask this instead of the logger: one atomic load.
 #[inline]

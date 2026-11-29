@@ -491,6 +491,14 @@ impl World {
     pub fn gizmo_shown(&self, group: &GizmoGroup) -> bool {
         unsafe { (host().gizmo_shown)(self.raw(), Str::new(group.name())) != 0 }
     }
+    /// Enqueue a transfer of a mobile entity's position, velocity and look.
+    /// All fields are in destination world coordinates. Observe the final
+    /// decision with `actions::TRANSFER_RESULT`. A false return rejects the request immediately.
+    pub fn transfer(&self, id: u64, transfer: &abi::EntityTransfer) -> bool {
+        // SAFETY: the host reads this descriptor only during the call.
+        unsafe { (host().entity_transfer)(self.raw(), id, transfer) != 0 }
+    }
+
     /// Moves an entity (players included) at the end of the tick, to `dim` or the same dimension.
     pub fn teleport(&self, id: u64, dim: Option<&crate::Dimension>, pos: impl Into<Vec3>) {
         let pos = pos.into();
@@ -1041,6 +1049,20 @@ pub struct EntityBuilder<'a> {
 crate::entry::entry_builder!(Entity => EntityBuilder, entity, finish;);
 
 impl EntityBuilder<'_> {
+    /// Supply the camera for each frame this kind's surface is displayed. Return
+    /// None to hide it. The read-only client can inspect synced mod components.
+    pub fn surface_camera(
+        self,
+        f: impl Fn(&crate::ClientView, u64, &abi::SurfaceView, &abi::ViewPose) -> Option<abi::SurfaceOutput> + Send + Sync + 'static,
+    ) -> Self {
+        let cb = callback(move |a: &mut abi::SurfaceCameraArgs| {
+            if let Some(output) = f(&crate::ClientView::from_raw(a.client), a.holder, &a.surface, &a.viewer) {
+                a.output = output;
+                a.has_output = 1;
+            }
+        });
+        self.set(&comps::entity::SURFACE_CAMERA, cb)
+    }
     /// An attribute modifier its entities have, `.when(..)` while conditions hold (`Modifier`).
     pub fn modifier(self, m: crate::Modifier) -> Self {
         self.push(&crate::component::MODIFIERS, m.0)

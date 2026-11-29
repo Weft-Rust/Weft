@@ -1,6 +1,7 @@
 pub mod cube;
 pub mod light;
 pub mod placement;
+pub mod seam;
 pub mod view;
 
 use glam::{DVec3, IVec3};

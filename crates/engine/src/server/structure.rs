@@ -15,7 +15,7 @@ use super::signal::{Moved, RiderMeets};
 use super::space::{CubeCells, FloaterPath, Space};
 use crate::content::{AIR, Content};
 use crate::physics::{Aabb, Solid, Transform};
-use crate::world::{cube_of, local_index};
+use crate::world::cube_of;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// What has landed is there for circuits at once, and for clients this much later, once their view
@@ -1581,11 +1581,11 @@ impl Dim {
         let mut lights: FxHashMap<IVec3, u32> = FxHashMap::default();
         for &(at, _) in b.block_snapshot().iter() {
             let w = turned.map_or(at + cell, |t| t.cell_at(at));
+            // As anything that asks sees it: with a sky come through an opening beside it.
             let here = self
                 .space
-                .cubes
-                .get(&cube_of(w))
-                .map_or(crate::world::light::SKY_FULL as u32, |cube| cube.light(local_index(w)));
+                .light_seen(w)
+                .unwrap_or(crate::world::light::SKY_FULL as u32);
             let most = lights.entry(at >> 4).or_insert(0);
             *most = u32::from_le_bytes(std::array::from_fn(|i| here.to_le_bytes()[i].max(most.to_le_bytes()[i])));
         }
@@ -1631,6 +1631,24 @@ impl Dim {
         }
     }
 
+    /// A sky that comes here through an opening changed, or its hour did (`Server::carry_sky`):
+    /// that is no change to the light in the cubes, so bodies are told to look again.
+    pub(super) fn bodies_see_sky(&mut self) {
+        let ids: Vec<u64> = self
+            .bodies
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.entities
+                    .get(*id)
+                    .is_some_and(|e| e.motion != Motion::Parked)
+            })
+            .collect();
+        for id in ids {
+            self.see_world_light(id);
+        }
+    }
+
     /// The world's light from body `id`, which is `cell` from the world's cells now.
     fn light_from_body(&mut self, c: &'static Content, id: u64, cell: IVec3) {
         let turned = self.entities.get(id).and_then(|e| e.oriented_place());
@@ -1662,7 +1680,7 @@ impl Dim {
         if !lights.is_empty() {
             self.space.body_lights.insert(id, lights);
         }
-        let Space { cubes, body_light, body_lights, body_light_changes, light_dirty, .. } = &mut *self.space;
+        let Space { cubes, body_light, body_lights, body_light_changes, light_dirty, seams, light_out, .. } = &mut *self.space;
         let mut changed = Vec::new();
         for &cell in &touched {
             let all = body_lights
@@ -1682,10 +1700,13 @@ impl Dim {
         }
         let def = &c.dims[self.id as usize];
         let mut map = super::dim::Cubes(cubes);
-        let mut lighter = crate::world::light::Lighter::new(&mut map, c, def.sky_light).with_extra(body_light);
+        let mut lighter = crate::world::light::Lighter::new(&mut map, c, def.sky_light)
+            .with_extra(body_light)
+            .with_seams(seams.as_ref().map(|s| &*s.0), crate::world::seam::Grid::world(self.id));
         for cell in changed {
             lighter.source_changed(cell);
         }
+        light_out.append(&mut lighter.out);
         let changed = std::mem::take(&mut lighter.changed);
         light_dirty.extend(changed);
     }

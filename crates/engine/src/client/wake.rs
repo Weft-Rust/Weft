@@ -156,10 +156,24 @@ fn keep_outline(points: &mut Vec<Crest>) {
     *points = hull;
 }
 
+/// What `Wakes` keeps for one camera: the buffers a frame's strips are in, laid out about it.
+/// The trails and the crests are the world's, the same whatever the camera.
+#[derive(Default)]
+pub struct WakeView {
+    buffers: Vec<(BufferId, u32)>,
+}
+
+impl WakeView {
+    pub fn destroy(&mut self, gpu: &mut dyn Backend) {
+        for (buffer, _) in self.buffers.drain(..) {
+            gpu.destroy_buffer(buffer);
+        }
+    }
+}
+
 pub struct Wakes {
     trails: FxHashMap<u64, VecDeque<Point>>,
     pipe: Option<PipelineId>,
-    buffers: Vec<(BufferId, u32)>,
     strips: Vec<GpuWake>,
     bow: Vec<[Crest; 2]>,
     bow_tick: f64,
@@ -168,15 +182,8 @@ pub struct Wakes {
 
 impl Wakes {
     pub fn new(gpu: &mut dyn Backend, assets: &Assets) -> Self {
-        let mut this = Self {
-            trails: FxHashMap::default(),
-            pipe: None,
-            buffers: Vec::new(),
-            strips: Vec::new(),
-            bow: Vec::new(),
-            bow_tick: 0.0,
-            impacts: Vec::new(),
-        };
+        let mut this =
+            Self { trails: FxHashMap::default(), pipe: None, strips: Vec::new(), bow: Vec::new(), bow_tick: 0.0, impacts: Vec::new() };
         this.reload(gpu, assets);
         this
     }
@@ -211,9 +218,6 @@ impl Wakes {
     pub fn destroy(&mut self, gpu: &mut dyn Backend) {
         if let Some(pipe) = self.pipe.take() {
             gpu.destroy_pipeline(pipe);
-        }
-        for (buffer, _) in self.buffers.drain(..) {
-            gpu.destroy_buffer(buffer);
         }
     }
 
@@ -347,7 +351,16 @@ impl Wakes {
         trail.push_back(point);
     }
 
-    pub(super) fn draw(&mut self, gpu: &mut dyn Backend, list: &mut CommandList, slot: usize, camera: &Camera, scene: BufferId, now: f64) {
+    pub(super) fn draw(
+        &mut self,
+        view: &mut WakeView,
+        gpu: &mut dyn Backend,
+        list: &mut CommandList,
+        slot: usize,
+        camera: &Camera,
+        scene: BufferId,
+        now: f64,
+    ) {
         let Some(pipe) = self.pipe else { return };
         self.strips.clear();
         for trail in self.trails.values() {
@@ -386,7 +399,7 @@ impl Wakes {
         }
         let n = self.strips.len() as u32;
         let stride = size_of::<GpuWake>() as u64;
-        let buf = crate::gpu_layout::frame_buffer(gpu, &mut self.buffers, slot, n, stride, usage::STORAGE, "water wakes");
+        let buf = crate::gpu_layout::frame_buffer(gpu, &mut view.buffers, slot, n, stride, usage::STORAGE, "water wakes");
         gpu.mapped(buf)[..self.strips.len() * stride as usize].copy_from_slice(bytemuck::cast_slice(&self.strips));
         list.pipeline(pipe);
         list.bind(crate::gpu_layout::bind::wake::STRIPS, buf);

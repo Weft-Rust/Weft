@@ -99,6 +99,14 @@ pub struct FillStats {
     pub light_ms: f64,
 }
 
+/// The same edit of the same world: what `spec` writes is equal.
+impl PartialEq for AreaFill {
+    fn eq(&self, other: &Self) -> bool {
+        (self.id, self.state, &self.keep, &self.only) == (other.id, other.state, &other.keep, &other.only)
+            && self.shape.spec() == other.shape.spec()
+    }
+}
+
 impl AreaFill {
     /// The fill, its matchers compiled (an empty one: none).
     pub fn new(c: &Content, shape: Shape, state: u32, keep: &str, only: &str) -> Result<AreaFill, String> {
@@ -379,6 +387,7 @@ impl Dim {
         stats.apply_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = std::time::Instant::now();
         stats.relit = relight_after(c, self.id, fill.state, &mut self.space.cubes, &mut self.space.light_dirty, &relight, &lost_light);
+        self.mend_cubes(c, &relight);
         stats.light_ms = start.elapsed().as_secs_f64() * 1000.0;
         // Lit for good: they go out to players like any loaded cube.
         let mut fresh = fresh.to_vec();

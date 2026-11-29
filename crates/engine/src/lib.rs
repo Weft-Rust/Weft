@@ -3,6 +3,7 @@ pub mod assets;
 pub mod audio;
 pub mod gpu_layout;
 pub mod kv;
+pub mod opening;
 
 pub mod bench;
 pub mod block_model;

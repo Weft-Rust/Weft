@@ -94,7 +94,7 @@ impl Dim {
     /// it hits asked (`action::PROJECTILE_HIT`) and told; an entity hit takes the damage
     /// (`chain::PROJECTILE_DAMAGE`) and the projectile goes, a block stops it there, stuck or
     /// gone. Then drag and gravity, as vanilla's arrow.
-    pub(super) fn fly_projectiles(&mut self, c: &'static Content) {
+    pub(super) fn fly_projectiles(&mut self, c: &'static Content, sensors: &[crate::opening::Sensor]) {
         let flying: Vec<(u64, abi::Projectile)> = self
             .entities
             .list
@@ -140,11 +140,23 @@ impl Dim {
                 }
             }
             let mut to = pos + v;
+            // A surface that tells of crossings comes before what lies beyond it on this
+            // world's side: the flight is looked at only as far as the surface, and ends just
+            // past it, for whoever is told to say where it goes on.
+            let crossing = self.entities.get_mut(id).and_then(|e| {
+                let there = std::mem::replace(&mut e.pos, to);
+                let crossed = super::opening::stepped(c, sensors, e, there, None);
+                // It does not come to rest on a plane: it flies on or it is stuck.
+                (e.pos, e.rested) = (there, None);
+                crossed
+            });
+            let reach = crossing.map_or(speed, |crossed| speed * crossed.fraction);
+            let mut met = false;
             // What it goes on with: `None` stopped (stuck or gone), else its speed.
             let mut after = Some(v);
             for _ in 0..MAX_REFUSED {
                 let flags = abi::ray::BLOCKS | abi::ray::SOLID | abi::ray::ENTITIES;
-                let Some(h) = self.raycast(0, c, pos, v, speed, flags, &skip) else { break };
+                let Some(h) = self.raycast(0, c, pos, v, reach, flags, &skip) else { break };
                 let q = abi::Query {
                     entity: id,
                     other: h.entity,
@@ -161,6 +173,7 @@ impl Dim {
                     skip.push(h.entity);
                     continue;
                 }
+                met = true;
                 let point = DVec3::from_array(h.point.to_array());
                 let hit =
                     abi::ProjectileHit { projectile: id, target: h.entity, owner, pos: h.pos, face: h.face, part: h.part, point: h.point };
@@ -222,6 +235,10 @@ impl Dim {
                     after = None;
                 }
                 break;
+            }
+            if let Some(crossed) = crossing.filter(|_| !met) {
+                to = pos + v * crossed.fraction + v.normalize_or_zero() * 1e-3;
+                self.emit_engine(0, c, abi::event::SURFACE_CROSSED, &crossed);
             }
             let wet = crate::physics::Cells::liquid(&super::space::CubeCells(&self.space.cubes), c, to.floor().as_ivec3()).is_some();
             let Some(e) = self.entities.get_mut(id) else { continue };

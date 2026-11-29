@@ -8,6 +8,12 @@ Inside any callback you get a `World` (`w`). What it can do is grouped by what i
 |---|---|
 | [Blocks](details/world-blocks.md) | reading and changing blocks, `fill` with shapes |
 | [Entities](details/world-entities.md) | spawning, finding, walking, `entity_modify` |
+| [Entity transfer](details/entity-transfer.md) | destination pose and velocity, transfer results, local prediction |
+| [Scene interest](details/scene-interest.md) | delivering a bounded region of a dimension to nearby clients |
+| [Where a surface leads](details/surface-link.md) | the one link of a surface to another place, and what it lets through |
+| [Interaction through a surface](details/surface-interaction.md) | using, mining and striking through an opening, and who the rules see |
+| [Light through a surface](details/surface-light.md) | light and sky across paired openings |
+| [Surface terms](details/surface-terms.md) | what surface, aperture, opening, seam, scene, view and pass each name |
 | [Attributes](details/attributes.md) | speed, reach, fall damage and the rest, modifiers that come with things |
 | [Raycasts and hitboxes](details/hitboxes.md) | what a line hits first, parts of a body |
 | [Conditions](details/conditions.md) | the predicate language shared by music, loot, spawning, poses |
@@ -58,7 +64,7 @@ Inventories (`inventory(h).get/set/insert`, `inventory(h).group("fuel")`), where
 
 ## Game rules
 
-Game rules: settings of the world, `r.config(&HARD_MODE).bool(false).world()`, read with `HARD_MODE.get()`, changed with `/rule hard_mode 1` or in World Rules (when the world is made, and in game for whoever may `/rule`). What is the same for every player is a rule, what one player has apart is an attribute: `r.attribute(&THIRST_RATE, 1.0, 0.0, 10.0).rule()` makes the rule `mymod:thirst_rate` the base of it for players and every kind that doesn't set its own, and `/attribute mymod:thirst_rate 2` (a `Modifier::set`, at the end of the chain) sets one entity's. The engine's are `core:max_health`, `core:keep_inventory`, `core:mob_spawning`, `core:max_entity_cramming` (more than this many pushing on one hurt it, 24; 0 never), `core:lives` (deaths before going on as a spectator, 1 for hardcore), `core:rules_locked`, and a `core:damage.<cause>` for every damage cause, yours too (`core:damage.mymod.radiation`), to turn it off
+Game rules: settings of the world, `r.config(&HARD_MODE).bool(false).world()`, read with `HARD_MODE.get()`, changed with `/rule hard_mode 1` or in World Rules (when the world is made, and in game for whoever may `/rule`). What is the same for every player is a rule, what one player has apart is an attribute: `r.attribute(&THIRST_RATE, 1.0, 0.0, 10.0).rule()` makes the rule `mymod:thirst_rate` the base of it for players and every kind that doesn't set its own, and `/attribute mymod:thirst_rate 2` (a `Modifier::set`, at the end of the chain) sets one entity's. The engine's are `core:max_health`, `core:keep_inventory`, `core:mob_spawning`, `core:max_entity_cramming` (more than this many pushing on one hurt it, 24; 0 never), `core:lives` (deaths before going on as a spectator, 1 for hardcore), `core:scene_reach` (the farthest a surface opens the scene behind it, in blocks, whatever its `SceneInterest` asks; 128), `core:rules_locked`, and a `core:damage.<cause>` for every damage cause, yours too (`core:damage.mymod.radiation`), to turn it off
 
 ## Gizmos
 

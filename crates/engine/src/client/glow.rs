@@ -110,10 +110,27 @@ impl ClientWorld {
         self.relit(changed.into_iter().collect());
     }
 
+    /// `light_shown` for what stands at `p`: in a cell an opening cuts, the light of the half
+    /// it is in, not of whichever half the cell keeps.
+    pub fn light_shown_at(&self, p: glam::DVec3) -> u32 {
+        let cell = p.floor().as_ivec3();
+        if let Some(&(back, light)) = self.seam_halves.get(&cell) {
+            let out = crate::world::DIRS[back as usize].as_dvec3();
+            if (p - cell.as_dvec3() - glam::DVec3::splat(0.5)).dot(out) > 0. {
+                return light;
+            }
+        }
+        self.light_shown(cell)
+    }
+
     /// The world's light at `p` with the entities': what models drawn there are lit by.
     pub fn light_shown(&self, p: IVec3) -> u32 {
         let l = self.light(p);
-        self.glow.cells.get(&p).map_or(l, |g| with_glow(l, *g))
+        let l = self.glow.cells.get(&p).map_or(l, |g| with_glow(l, *g));
+        match self.surface_light.spill(p, l as u8) {
+            [0, 0, 0] => l,
+            spill => with_glow(l, spill),
+        }
     }
 
     /// Light `l` filled out from `at` as the world's own moves, channel by channel, into `lit`.

@@ -1,0 +1,18 @@
+[package]
+name = "wormhole"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+weft_sdk.workspace = true
+base_api.workspace = true
+
+[dev-dependencies]
+weft_engine.workspace = true
+weft_render.workspace = true
+crossbeam-channel.workspace = true
+glam.workspace = true

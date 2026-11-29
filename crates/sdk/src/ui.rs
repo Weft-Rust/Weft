@@ -99,6 +99,21 @@ impl ClientView {
         self.component(&GAME_MODE)
             .unwrap_or(abi::game_mode::SURVIVAL)
     }
+    /// Entities whose component is available to this client, including block entities.
+    pub fn holders_of<T: Value>(&self, component: &Component<T>) -> Vec<u64> {
+        let key = component.id();
+        let enumerate = host().client_component_holders;
+        // SAFETY: size query and fill occur within the same read-only callback.
+        let count = unsafe { enumerate(self.raw, key, std::ptr::null_mut(), 0) };
+        let mut ids = vec![0; count];
+        if count > 0 {
+            // SAFETY: the host writes at most ids.len() elements.
+            let written = unsafe { enumerate(self.raw, key, ids.as_mut_ptr(), ids.len()) };
+            ids.truncate(written);
+        }
+        ids
+    }
+
     /// A block or entity component the server shares with this client (`SYNC_WATCHERS`, or
     /// `SYNC_MENU` while its menu is open).
     pub fn component_of<T: Value>(&self, entity: u64, c: &Component<T>) -> Option<T> {

@@ -30,6 +30,12 @@ pub struct Neighborhood {
     pub biomes: [u16; 256],
     /// World position of the cube's first block.
     pub origin: [i32; 3],
+    /// Cells an opening cuts (`world::seam`), by padded index: the way out of the half whose
+    /// light is kept elsewhere, and that light. `light` has the other half's.
+    pub seams: rustc_hash::FxHashMap<usize, (u8, u32)>,
+    /// Cells another dimension's sky reaches through an opening, by padded index: its level
+    /// and the dimension.
+    pub guest: rustc_hash::FxHashMap<usize, (u8, u8)>,
 }
 
 #[derive(Default)]
@@ -118,6 +124,7 @@ pub fn build(c: &Content, n: &Neighborhood, ctm: &super::ctm::Ctm) -> Mesh {
                 let x = todo.trailing_zeros() as i32 - 1;
                 todo &= todo - 1;
                 let i = pidx(x, y, z);
+
                 if let Some(layout) = n.extras.get(&i) {
                     for part in layout.residents(states[i]) {
                         draw_block(c, n, ctm, &looks, &opaque, &mut mesh, x, y, z, part);
@@ -206,22 +213,63 @@ fn draw_block(
                 continue;
             }
             let (ao, light) = corner_data(c, n, ctm, opaque, x, y, z, dir);
+            // Another dimension's sky on this face: its level rides above each corner's light
+            // until the record is made.
+            let guest = if n.guest.is_empty() { None } else { corner_guest(n, opaque, x, y, z, dir) };
+            let whose = guest.map_or(0, |g| g.1);
+            let lit = |v: [u32; 4]| match guest {
+                Some(_) => std::array::from_fn(|i| crate::gpu_layout::guest_light(v[i] & 0xFFFF, v[i] >> 16, whose >> i)),
+                None => v,
+            };
+            let above = |k: usize| guest.map_or(0, |g| g.0[k] << 16);
+            let marked = |tint: u8| tint | if guest.is_some() { quad::GUEST as u8 } else { 0 };
+            // An opening cuts the cell before this face across it: each half its own light.
+            let cut = n
+                .seams
+                .get(&ni)
+                .map(|seam| seam.0 as usize / 2)
+                .filter(|&axis| axis != dir / 2);
             for (k, l) in face_layers(c, info, textures[dir] & face::TEX_MASK, dir)
                 .iter()
                 .enumerate()
             {
                 // Each layer connects by its own picture's rules.
                 let tex = ctm.resolve(c, n, x, y, z, dir, l.tex, [0; 3]);
+                if let Some(axis) = cut {
+                    let corners = CORNERS[dir].map(|k| [(x + k[0]) as f32, (y + k[1]) as f32, (z + k[2]) as f32]);
+                    let light: [u32; 4] = std::array::from_fn(|k| darker_by_ao(light[k], (ao >> (k * 2)) & 3) | above(k));
+                    let rotated = |i: usize| (i + cube.turn[dir] as usize) % 4;
+                    let p: [[f32; 3]; 4] = std::array::from_fn(|i| corners[rotated(i)]);
+                    let v: [u32; 4] = std::array::from_fn(|i| light[rotated(i)]);
+                    let mid = |a: usize, b: usize| std::array::from_fn(|i| (p[a][i] + p[b][i]) * 0.5);
+                    // Corners go round: 0-1 along the picture's width, 1-2 up its height.
+                    let halves = if p[0][axis] != p[1][axis] {
+                        [
+                            ([p[0], mid(0, 1), mid(3, 2), p[3]], [0., 0., 8., 16.], [v[0], v[0], v[3], v[3]]),
+                            ([mid(0, 1), p[1], p[2], mid(3, 2)], [8., 0., 16., 16.], [v[1], v[1], v[2], v[2]]),
+                        ]
+                    } else {
+                        [
+                            ([p[0], p[1], mid(1, 2), mid(0, 3)], [0., 8., 16., 16.], [v[0], v[1], v[1], v[0]]),
+                            ([mid(0, 3), mid(1, 2), p[2], p[3]], [0., 0., 16., 8.], [v[3], v[2], v[2], v[3]]),
+                        ]
+                    };
+                    let to = if k == 0 || info.layer == RenderLayer::Translucent { info.layer as usize } else { UPPER };
+                    for (corners, uv, light) in halves {
+                        mesh.quads[to].push(quad(corners, uv, tex, biome, marked(l.tint), lit(light)));
+                    }
+                    continue;
+                }
                 // All that is translucent is kept far to near as one list of quads.
                 if info.layer == RenderLayer::Translucent {
                     let corners = CORNERS[dir].map(|k| [(x + k[0]) as f32, (y + k[1]) as f32, (z + k[2]) as f32]);
-                    let light: [u32; 4] = std::array::from_fn(|k| darker_by_ao(light[k], (ao >> (k * 2)) & 3));
+                    let light: [u32; 4] = std::array::from_fn(|k| darker_by_ao(light[k], (ao >> (k * 2)) & 3) | above(k));
                     let rotated = |i: usize| (i + cube.turn[dir] as usize) % 4;
                     let corners = std::array::from_fn(|i| corners[rotated(i)]);
                     let light = std::array::from_fn(|i| light[rotated(i)]);
-                    mesh.quads[RenderLayer::Translucent as usize].push(quad(corners, WHOLE, tex, biome, l.tint, light));
+                    mesh.quads[RenderLayer::Translucent as usize].push(quad(corners, WHOLE, tex, biome, marked(l.tint), lit(light)));
                 } else {
-                    mesh.faces[if k == 0 { info.layer as usize } else { UPPER }].push(crate::gpu_layout::face_record(
+                    let mut record = crate::gpu_layout::face_record(
                         [x, y, z],
                         dir as u32,
                         ao,
@@ -229,8 +277,12 @@ fn draw_block(
                         cube.turn[dir] as u32,
                         tex,
                         biome,
-                        light,
-                    ));
+                        lit(std::array::from_fn(|k| light[k] | above(k))),
+                    );
+                    if guest.is_some() {
+                        record[0] |= face::GUEST;
+                    }
+                    mesh.faces[if k == 0 { info.layer as usize } else { UPPER }].push(record);
                 }
             }
         }
@@ -479,12 +531,25 @@ fn corner_data(
         let r3 = (t(i3).lets_into(t(i1), to_b) && r1) || (t(i3).lets_into(t(i2), to_a) && r2);
         let mut sum = [0u32; 4];
         let mut count = 0;
-        for (idx, solid) in [(i0, false), (i1, s1 || !r1), (i2, s2 || !r2), (i3, s3 || (s1 && s2) || !r3)] {
+        // Of a cell an opening cuts, the half this corner is in: which way the corner lies from
+        // the middle of a cell `(a, b)` steps along the face from the one before it.
+        let half = |idx: usize, a: i32, b: i32| match n.seams.get(&idx) {
+            Some(&(back, light)) => {
+                let toward = match back as usize / 2 {
+                    cut if cut == axis => dir ^ 1,
+                    cut if cut == ta => along(ta, if a == 0 { sa } else { -sa }),
+                    _ => along(tb, if b == 0 { sb } else { -sb }),
+                };
+                if toward == back as usize { light } else { n.light[idx] }
+            }
+            None => n.light[idx],
+        };
+        for (idx, solid, a, b) in [(i0, false, 0, 0), (i1, s1 || !r1, 1, 0), (i2, s2 || !r2, 0, 1), (i3, s3 || (s1 && s2) || !r3, 1, 1)] {
             // A block with holes is still opaque to light, there is none in it to go by.
             if solid || n.light[idx] == ABSENT || ctm.is_open(n.states[idx]) {
                 continue;
             }
-            let l = n.light[idx];
+            let l = if n.seams.is_empty() { n.light[idx] } else { half(idx, a, b) };
             for (ch, s) in sum.iter_mut().enumerate() {
                 *s += (l >> (ch * 8)) & 0xFF;
             }
@@ -493,6 +558,40 @@ fn corner_data(
         lights[k] = crate::gpu_layout::corner_light(sum.map(|v| (v + count / 2) / count.max(1)));
     }
     (ao_bits, lights)
+}
+
+/// Another dimension's sky at the corners of a face (0..15 each) and which dimension's, if any
+/// reaches it: the cells `corner_data` reads, the lit ones.
+fn corner_guest(n: &Neighborhood, opaque: &impl Fn(usize) -> bool, x: i32, y: i32, z: i32, dir: usize) -> Option<([u32; 4], u32)> {
+    let nrm = NORMALS[dir];
+    let (ta, tb) = match dir / 2 {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let base = [x + nrm[0], y + nrm[1], z + nrm[2]];
+    let mut levels = [0u32; 4];
+    let mut most = (0u8, 0u8);
+    for (k, corner) in CORNERS[dir].iter().enumerate() {
+        let (sa, sb) = (corner[ta] * 2 - 1, corner[tb] * 2 - 1);
+        let (mut sum, mut count) = (0u32, 0u32);
+        for (a, b) in [(0, 0), (sa, 0), (0, sb), (sa, sb)] {
+            let mut p = base;
+            p[ta] += a;
+            p[tb] += b;
+            let idx = pidx(p[0], p[1], p[2]);
+            if (a, b) != (0, 0) && opaque(idx) {
+                continue;
+            }
+            count += 1;
+            if let Some(&cell) = n.guest.get(&idx) {
+                sum += cell.0 as u32;
+                most = most.max(cell);
+            }
+        }
+        levels[k] = (sum + count / 2) / count.max(1);
+    }
+    (most.0 > 0).then_some((levels, most.1 as u32))
 }
 
 const FLAT: u8 = quad::FLAT as u8;

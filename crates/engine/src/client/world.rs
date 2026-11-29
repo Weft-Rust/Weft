@@ -55,6 +55,9 @@ struct Slot {
 
 pub struct ClientWorld {
     pub dim: u32,
+    /// Area edit history for this dimension, ready to seed primary generation at a handoff.
+    pub area_edits: Vec<String>,
+    pub(super) parsed_edits: Arc<Vec<crate::server::area::AreaFill>>,
     cubes: FxHashMap<IVec3, Slot>,
     exhaust: FxHashMap<IVec3, Vec<IVec3>>,
     pub time: u64,
@@ -84,15 +87,27 @@ pub struct ClientWorld {
     /// An opaque state standing in for hidden neighbors.
     filler: u32,
     columns: FxHashMap<IVec2, Column>,
+    pub coverage: super::chunk_coverage::ChunkCoverage,
     /// Columns whose blended biome colors are out of date.
     tints_dirty: FxHashSet<IVec2>,
     /// A moving structure's blocks: cubes that are not there are air (the server sends all of
     /// them), and the block bounds (inclusive), for collisions.
     pub bounded: bool,
+    /// The structure it is the blocks of, 0 for a dimension's own world: with `dim`, the grid
+    /// its cells are in (`grid`).
+    frame: u64,
     /// What moving bodies' lights give cells of the world, for working out light as the server does.
     body_glow: FxHashMap<IVec3, [u8; 3]>,
     /// Light that moves with entities, the client's own (`glow`).
     pub(super) glow: super::glow::Glow,
+    pub(super) surface_light: super::surface_light::SurfaceLight,
+    /// Where openings join this world to others (Client::carry_light).
+    pub(super) seams: Option<Arc<crate::world::seam::Seams>>,
+    /// Light on its way to cells of other worlds.
+    pub(super) light_out: Vec<crate::world::light::Cross>,
+    /// Of each cell an opening cuts: the way out of the half kept by its pair, and the pair's
+    /// light, for meshing (Client::carry_light).
+    pub(super) seam_halves: FxHashMap<IVec3, (u8, u32)>,
     pub bounds: Option<(IVec3, IVec3)>,
     /// Updates that came together, shown together once all their cubes are meshed: new meshes
     /// next to old ones open holes for a few frames otherwise (a crater showing the caves
@@ -100,15 +115,62 @@ pub struct ClientWorld {
     batches: Vec<Batch>,
     /// The batch being collected (`begin_batch` .. `end_batch`).
     open: Option<Batch>,
-    /// Heights the view spans (`terrain::Out::Range`), and columns whose cubes changed what
-    /// is shown since `take_changed_columns`.
+    /// Heights the view spans (`terrain::Out::Range`).
     range: (i32, i32),
     /// The camera's cube height: cubes above it still on their way do not hide a column's ground
     /// (`column_shown`), or rising made loaded ground flicker to distant terrain.
     eye: i32,
-    changed_columns: FxHashSet<IVec2>,
+    changed_columns: ColumnChanges,
+    pub(super) lod_columns: super::lod::WorldColumns,
 }
 
+/// Columns whose cubes changed what is shown, in the order they did. A reader (the distant
+/// terrain's mask) goes on from where it stopped, also after frames in which it did not read.
+pub(super) struct ColumnChanges {
+    /// Told apart from another world's, and from this one's before it was emptied.
+    id: u64,
+    /// Changed since `finish_frame`: a column is written down once a frame.
+    now: FxHashSet<IVec2>,
+    log: std::collections::VecDeque<IVec2>,
+    /// How many were dropped from the front of `log`.
+    dropped: u64,
+}
+
+impl Default for ColumnChanges {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), now: FxHashSet::default(), log: Default::default(), dropped: 0 }
+    }
+}
+
+impl ColumnChanges {
+    /// A reader that fell further behind than this has to do all of it over.
+    const KEPT: usize = 16384;
+
+    fn insert(&mut self, col: IVec2) {
+        if self.now.insert(col) {
+            self.log.push_back(col);
+        }
+    }
+
+    fn finish_frame(&mut self) {
+        self.now.clear();
+        let extra = self.log.len().saturating_sub(Self::KEPT);
+        self.log.drain(..extra);
+        self.dropped += extra as u64;
+    }
+
+    /// Where a reader that has seen everything stands.
+    pub(super) fn end(&self) -> (u64, u64) {
+        (self.id, self.dropped + self.log.len() as u64)
+    }
+
+    /// The columns changed after `seen` (an earlier `end`); `None` when some of them are gone.
+    pub(super) fn since(&self, seen: Option<(u64, u64)>) -> Option<impl Iterator<Item = IVec2> + '_> {
+        let (id, at) = seen?;
+        (id == self.id && at >= self.dropped && at <= self.end().1).then(|| self.log.range((at - self.dropped) as usize..).copied())
+    }
+}
 struct Batch {
     /// Cubes whose new mesh it still waits for.
     members: FxHashSet<IVec3>,
@@ -254,6 +316,8 @@ impl ClientWorld {
         let (tx, rx) = unbounded();
         ClientWorld {
             dim,
+            area_edits: Vec::new(),
+            parsed_edits: Default::default(),
             cubes: FxHashMap::default(),
             exhaust: FxHashMap::default(),
             time: 0,
@@ -277,22 +341,34 @@ impl ClientWorld {
                 .position(|s| s.flags & weft_abi::block_flags::OPAQUE != 0)
                 .unwrap_or(0) as u32,
             columns: FxHashMap::default(),
+            coverage: Default::default(),
             tints_dirty: FxHashSet::default(),
             bounded: false,
+            frame: 0,
             body_glow: FxHashMap::default(),
             glow: Default::default(),
+            surface_light: Default::default(),
+            seams: None,
+            light_out: Vec::new(),
+            seam_halves: FxHashMap::default(),
             bounds: None,
             batches: Vec::new(),
             open: None,
             range: (0, -1),
             eye: 0,
-            changed_columns: FxHashSet::default(),
+            changed_columns: ColumnChanges::default(),
+            lod_columns: Default::default(),
         }
     }
 
-    /// A moving structure's blocks (in its own coordinates).
-    pub fn structure(dim: u32) -> Self {
-        ClientWorld { bounded: true, ..ClientWorld::new(dim) }
+    /// The blocks of the moving structure `frame` (in its own coordinates).
+    pub fn structure(dim: u32, frame: u64) -> Self {
+        ClientWorld { bounded: true, frame, ..ClientWorld::new(dim) }
+    }
+
+    /// The grid its cells are in: what openings name them by.
+    pub fn grid(&self) -> crate::world::seam::Grid {
+        crate::world::seam::Grid { dim: self.dim, frame: self.frame }
     }
 
     pub(super) fn apply_update(&mut self, update: super::terrain::Out) {
@@ -321,24 +397,22 @@ impl ClientWorld {
 
     /// Heights the view spans now.
     pub fn set_range(&mut self, lo: i32, hi: i32) {
-        if (lo, hi) != self.range {
-            self.range = (lo, hi);
-            self.changed_columns.extend(self.columns.keys().copied());
-        }
+        self.range = (lo, hi);
     }
 
+    /// The cube height `column_shown` looks from. The distant terrain's mask follows its own
+    /// camera and is made again when that changes height.
     pub fn set_eye(&mut self, y: i32) {
-        if y != self.eye {
-            self.eye = y;
-            self.changed_columns.extend(self.columns.keys().copied());
-        }
+        self.eye = y;
     }
 
     /// A mesh of `pos` was drawn.
     pub fn mark_shown(&mut self, pos: IVec3) {
         if let Some(s) = self.cubes.get_mut(&pos).filter(|s| !s.shown) {
             s.shown = true;
-            self.changed_columns.insert(IVec2::new(pos.x, pos.z));
+            let col = IVec2::new(pos.x, pos.z);
+            self.coverage.publish(pos);
+            self.changed_columns.insert(col);
         }
     }
 
@@ -350,7 +424,11 @@ impl ClientWorld {
     /// `through`: what can be seen through (a sea, glass) counts as air, so a sea shows its ground
     /// only once its floor is drawn too, never when it is deeper than the view reaches.
     pub fn column_shown(&self, col: IVec2, seed: u64, through: bool) -> bool {
-        let lo = self.range.0;
+        self.column_shown_in(col, seed, through, self.range, self.eye)
+    }
+
+    pub(super) fn column_shown_in(&self, col: IVec2, seed: u64, through: bool, range: (i32, i32), eye: i32) -> bool {
+        let lo = range.0;
         let c = crate::content::content();
         let def = &c.dims[self.dim as usize];
         let land_below = || {
@@ -364,20 +442,29 @@ impl ClientWorld {
             Some(state) => see(state),
             None => through && s.cube.palette().iter().all(|&p| see(p)),
         };
-        shows_ground(self.range, self.eye, land_below, |y| {
+        shows_ground(range, eye, land_below, |y| {
             self.cubes
                 .get(&IVec3::new(col.x, y, col.y))
                 .map(|s| (s.shown, clear(s), s.sky & ABOVE != 0))
         })
     }
 
-    pub(super) fn lod_range(&self) -> (i32, i32) {
-        self.range
+    /// Whether nothing column `col` waits for can change what it shows: every cube from the
+    /// camera down is here and drawn. A sea deeper than the view reaches is like that without
+    /// ever showing its ground.
+    pub(super) fn column_settled_in(&self, col: IVec2, range: (i32, i32), eye: i32) -> bool {
+        settled(range, eye, |y| {
+            self.cubes
+                .get(&IVec3::new(col.x, y, col.y))
+                .map(|s| (s.shown, s.sky & ABOVE != 0))
+        })
     }
 
-    /// Columns whose `column_shown` may have changed since the last call.
-    pub fn take_changed_columns(&mut self) -> Vec<IVec2> {
-        self.changed_columns.drain().collect()
+    pub(super) fn changed_columns(&self) -> &ColumnChanges {
+        &self.changed_columns
+    }
+    pub(super) fn finish_lod_frame(&mut self) {
+        self.changed_columns.finish_frame();
     }
 
     pub fn len(&self) -> usize {
@@ -386,6 +473,21 @@ impl ClientWorld {
 
     pub fn cube(&self, p: IVec3) -> Option<&Arc<Cube>> {
         self.cubes.get(&p).map(|s| &s.cube)
+    }
+
+    pub(super) fn set_area_edits(&mut self, all: bool, specs: Vec<String>) -> Vec<crate::server::area::AreaFill> {
+        let edits: Vec<_> = specs
+            .iter()
+            .filter_map(|s| crate::server::area::AreaFill::parse(crate::content::content(), s))
+            .collect();
+        if all {
+            self.parsed_edits = Arc::new(edits.clone());
+            self.area_edits = specs;
+        } else {
+            Arc::make_mut(&mut self.parsed_edits).extend_from_slice(&edits);
+            self.area_edits.extend(specs);
+        }
+        edits
     }
 
     /// The biome of the column a block is in, if its cube is here.
@@ -454,16 +556,21 @@ impl ClientWorld {
     }
 
     pub fn clear(&mut self) {
+        self.area_edits.clear();
+        self.parsed_edits = Default::default();
+        self.lod_columns = Default::default();
         self.removed.extend(self.cubes.keys().copied());
         self.cubes.clear();
         self.exhaust.clear();
         self.ready.clear();
-        self.changed_columns.clear();
+        self.changed_columns = ColumnChanges::default();
         self.columns.clear();
+        self.coverage = Default::default();
         self.tints_dirty.clear();
         self.batches.clear();
         self.body_glow.clear();
         self.glow = Default::default();
+        self.surface_light = Default::default();
     }
 
     /// Starts collecting what arrives into one batch; `whole`: shown once all of it is meshed
@@ -569,6 +676,7 @@ impl ClientWorld {
     /// `around`: the cubes around it not to wait for.
     pub fn insert(&mut self, pos: IVec3, cube: Arc<Cube>, around: super::terrain::Around) {
         self.glow.changed(pos);
+        self.surface_light.changed(pos);
         self.index_exhaust(pos, &cube);
         let wired = self.has_wire(&cube);
         self.wire_seen |= wired;
@@ -610,8 +718,10 @@ impl ClientWorld {
                 s.stamp = self.next_rev;
                 if !s.cube.same_blocks(&old) {
                     s.rev = self.next_rev;
+                    self.changed_columns.insert(col);
                 }
                 if fresh_hidden {
+                    self.changed_columns.insert(col);
                     self.touch(pos, ALL_AROUND);
                 } else if let Some(b) = &mut self.open {
                     b.update = true;
@@ -672,11 +782,13 @@ impl ClientWorld {
     }
 
     pub fn remove(&mut self, pos: IVec3) {
+        self.surface_light.changed(pos);
         self.exhaust.remove(&pos);
         if self.wire_around(pos) {
             self.wire_dirty.insert(pos);
         }
         if let Some(slot) = self.cubes.remove(&pos) {
+            self.coverage.remove(pos);
             self.unloaded.push(slot);
             let col = IVec2::new(pos.x, pos.z);
             if let Some(c) = self.columns.get_mut(&col) {
@@ -700,6 +812,19 @@ impl ClientWorld {
         !self.wire_dirty.is_empty()
     }
 
+    pub(super) fn redraw_wires(&mut self) {
+        if self.wire_seen {
+            self.wire_dirty.extend(self.cubes.keys().copied());
+        }
+    }
+
+    /// Remote meshes use their vertices' biome colors, with no wire overlay or distant terrain.
+    pub(super) fn finish_remote_updates(&mut self) {
+        self.end_batch();
+        self.tints_dirty.clear();
+        self.wire_dirty.clear();
+    }
+
     pub fn take_wire_dirty(&mut self) -> Vec<IVec3> {
         self.wire_dirty.drain().collect()
     }
@@ -707,6 +832,7 @@ impl ClientWorld {
     pub fn set_block(&mut self, p: IVec3, state: u32) {
         let cp = cube_of(p);
         self.glow.changed(cp);
+        self.surface_light.changed(cp);
         let Some(slot) = self.cubes.get_mut(&cp) else { return };
         // The shape of wire near it may depend on it, if it is more than a gate going on or off.
         let c = crate::content::content();
@@ -731,6 +857,7 @@ impl ClientWorld {
         }
         let Some(slot) = self.cubes.get_mut(&cp) else { return };
         let was = Arc::make_mut(&mut slot.cube).set(local_index(p), state);
+        self.changed_columns.insert(IVec2::new(cp.x, cp.z));
         self.next_rev += 1;
         (slot.rev, slot.stamp) = (self.next_rev, self.next_rev);
         if let Some(b) = &mut self.open {
@@ -741,9 +868,16 @@ impl ClientWorld {
         self.relight_at(p, Some(was));
     }
 
+    pub(super) fn remesh_light(&mut self, changed: FxHashSet<IVec3>) {
+        for pos in changed {
+            self.touch(pos, ALL_AROUND);
+        }
+    }
+
     /// Cubes whose light the client changed, to draw again.
     pub(super) fn relit(&mut self, changed: Vec<IVec3>) {
         for n in changed {
+            self.surface_light.changed(n);
             self.next_rev += 1;
             if let Some(slot) = self.cubes.get_mut(&n) {
                 (slot.rev, slot.stamp) = (self.next_rev, self.next_rev);
@@ -767,6 +901,7 @@ impl ClientWorld {
     pub fn set_layout(&mut self, p: IVec3, layout: CellLayout) {
         let cp = cube_of(p);
         self.glow.changed(cp);
+        self.surface_light.changed(cp);
         let Some(slot) = self.cubes.get_mut(&cp) else { return };
         if slot.cube.layout(local_index(p)) == &layout {
             return;
@@ -803,7 +938,18 @@ impl ClientWorld {
         use crate::world::light::{self, Sky};
         let c = content();
         let sky = Sky::local(self.bounded, c.dims[self.dim as usize].sky_light);
-        let changed = light::relight(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, pos, old);
+        let seams = self.seams.as_deref().map(|s| (s, self.grid()));
+        let changed = light::relight(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, seams, &mut self.light_out, pos, old);
+        self.relit(changed);
+    }
+
+    /// Light other worlds sent here through openings.
+    pub(super) fn receive_light(&mut self, inbox: &[crate::world::light::Cross]) {
+        use crate::world::light::{self, Sky};
+        let c = content();
+        let sky = Sky::local(self.bounded, c.dims[self.dim as usize].sky_light);
+        let seams = self.seams.as_deref().map(|s| (s, self.grid()));
+        let changed = light::receive(&mut LitCubes(&mut self.cubes), c, sky, &self.body_glow, seams, &mut self.light_out, inbox);
         self.relit(changed);
     }
 
@@ -1001,7 +1147,7 @@ impl ClientWorld {
             self.order.clear();
             self.order.extend(self.ready.iter().copied());
             self.order
-                .par_sort_unstable_by_key(|p| std::cmp::Reverse((*p - center).length_squared()));
+                .par_sort_unstable_by_key(|p| std::cmp::Reverse((*p - center).as_i64vec3().length_squared()));
             (self.order_center, self.order_size) = (center, self.ready.len());
         }
         let mut take = max_in_flight - self.in_flight.len();
@@ -1027,20 +1173,27 @@ impl ClientWorld {
         }
         // What each job takes from the world, gathered on every core: thousands start a frame
         // while loading.
-        let (cubes, glow) = (&self.cubes, &self.glow);
-        let jobs: Vec<(IVec3, [Option<Arc<Cube>>; 27], u32, u32, Vec<(usize, [u8; 3])>)> = start
+        let (cubes, glow, surface, halves) = (&self.cubes, &self.glow, &self.surface_light, &self.seam_halves);
+        let jobs: Vec<_> = start
             .par_iter()
             .map(|&pos| {
-                let around = std::array::from_fn(|i| {
+                let around: [Option<Arc<Cube>>; 27] = std::array::from_fn(|i| {
                     cubes
                         .get(&(pos + crate::world::cube::around(i as i32)))
                         .map(|s| s.cube.clone())
                 });
                 let s = &cubes[&pos];
-                (pos, around, s.version, s.hidden, glow_around(glow, pos))
+                let seams: FxHashMap<usize, (u8, u32)> = halves
+                    .iter()
+                    .filter_map(|(&cell, &half)| {
+                        let at = cell - pos * 16;
+                        (at.cmpge(IVec3::splat(-1)).all() && at.cmple(IVec3::splat(16)).all()).then(|| (pidx(at.x, at.y, at.z), half))
+                    })
+                    .collect();
+                (pos, around, s.version, s.hidden, glow_around(glow, surface, pos), seams)
             })
             .collect();
-        for (pos, around, version, hidden, glow) in jobs {
+        for (pos, around, version, hidden, (glow, guest), seams) in jobs {
             let tx = self.tx.clone();
             let filler = self.filler;
             let ctm = super::ctm::current();
@@ -1054,7 +1207,10 @@ impl ClientWorld {
                 let mesh = if empty {
                     mesher::Mesh::default()
                 } else {
-                    mesher::build(content(), &neighborhood(&around, hidden, filler, pos, &glow), &ctm)
+                    let mut around = neighborhood(&around, hidden, filler, pos, &glow);
+                    around.seams = seams;
+                    around.guest = guest;
+                    mesher::build(content(), &around, &ctm)
                 };
                 crate::diag::MESHED.add(1);
                 crate::diag::MESH_NS.add(t.elapsed().as_nanos() as u64);
@@ -1143,21 +1299,34 @@ fn around(pos: IVec3, mask: u32) -> impl Iterator<Item = IVec3> {
 const BORDER_ROW: [i32; 18] = [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
 /// The entities' light (`glow`) in a cube and the blocks around it, by padded index.
-fn glow_around(glow: &super::glow::Glow, pos: IVec3) -> Vec<(usize, [u8; 3])> {
-    if !(0..27).any(|i| glow.cubes.contains(&(pos + crate::world::cube::around(i)))) {
-        return Vec::new();
+fn glow_around(
+    glow: &super::glow::Glow,
+    surface: &super::surface_light::SurfaceLight,
+    pos: IVec3,
+) -> (Vec<(usize, [u8; 3])>, FxHashMap<usize, (u8, u8)>) {
+    if !(0..27).any(|i| {
+        let cube = pos + crate::world::cube::around(i);
+        glow.cubes.contains(&cube) || surface.cubes.contains(&cube)
+    }) {
+        return Default::default();
     }
     let mut out = Vec::new();
+    let mut guests = FxHashMap::default();
     for y in -1..17 {
         for z in -1..17 {
             for x in -1..17 {
-                if let Some(l) = glow.cells.get(&(pos * 16 + IVec3::new(x, y, z))) {
-                    out.push((pidx(x, y, z), *l));
+                let p = pos * 16 + IVec3::new(x, y, z);
+                let rgb = glow.cells.get(&p).copied().unwrap_or_default();
+                if rgb != [0; 3] {
+                    out.push((pidx(x, y, z), rgb));
+                }
+                if let Some(&guest) = surface.cells.get(&p) {
+                    guests.insert(pidx(x, y, z), guest);
                 }
             }
         }
     }
-    out
+    (out, guests)
 }
 
 /// What meshing reads around a cube: its blocks and the border's, their light with the
@@ -1242,7 +1411,7 @@ fn neighborhood(around: &[Option<Arc<Cube>>; 27], hidden: u32, filler: u32, pos:
             light[i] = super::glow::with_glow(light[i], g);
         }
     }
-    Neighborhood { states, extras, light, biomes, origin: (pos * 16).to_array() }
+    Neighborhood { states, extras, light, biomes, origin: (pos * 16).to_array(), seams: FxHashMap::default(), guest: FxHashMap::default() }
 }
 
 /// A cube's bit for the cube above it, in `cube::around_mask` order.
@@ -1269,6 +1438,12 @@ fn shows_ground(range: (i32, i32), eye: i32, land_below: impl FnOnce() -> bool, 
         }
     }
     hi >= lo && !gap && !land_below()
+}
+
+/// `column_settled_in` over a column's cubes by height: (drawn, nothing but sky above it for
+/// now), `None` when not here.
+fn settled(range: (i32, i32), eye: i32, cube: impl Fn(i32) -> Option<(bool, bool)>) -> bool {
+    shows_ground(range, eye, || false, |y| cube(y).map(|(shown, sky)| (shown, true, sky)))
 }
 
 #[cfg(test)]
@@ -1302,6 +1477,17 @@ mod tests {
         let air = |_: i32| Some((true, true, true));
         assert!(!shows_ground((60, 70), 65, || true, air), "land under what the view reaches");
         assert!(shows_ground((60, 70), 65, || false, air), "dug out, or nothing there");
+    }
+
+    /// A sea whose floor lies under the view never shows its ground and waits for nothing; a
+    /// column whose cubes have not come, or are not drawn yet, does.
+    #[test]
+    fn column_settles_without_showing_ground() {
+        let sea = |y: i32| (0..=2).contains(&y).then_some((true, false));
+        assert!(!shows_ground((0, 4), 2, || true, |y| sea(y).map(|(shown, sky)| (shown, true, sky))), "its floor is not drawn");
+        assert!(settled((0, 4), 2, sea), "all of it under the camera is drawn");
+        assert!(!settled((0, 4), 2, |y| sea(y).filter(|_| y != 1)), "a cube under the camera has not come");
+        assert!(!settled((0, 4), 2, |y| sea(y).map(|(shown, sky)| (shown && y != 0, sky))), "a cube is not drawn yet");
     }
 
     /// The whole-cube copy gives what reading every block does.

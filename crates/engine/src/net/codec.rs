@@ -448,8 +448,8 @@ mod tests {
                 "chat.message",
                 vec![Arg::Text("me".into()), Arg::Int(-3), Arg::Msg(Msg::new("k", vec![Arg::Float(1.5, 2)]))],
             ))),
-            ToClient::Despawn(vec![(4, true)]),
-            ToClient::PlayAction(Vec::new()),
+            ToClient::Despawn { dim: 2, gone: vec![(4, true)] },
+            ToClient::PlayAction { dim: 0, list: Vec::new() },
         ] {
             let bytes = encode_client(&m);
             assert_eq!(bytes[0] as usize, m.kind());
@@ -457,6 +457,58 @@ mod tests {
             assert_eq!(encode_client(&decode_client(&bytes).unwrap()), bytes);
         }
         assert_eq!(encode_server(&ToServer::Leave)[0] as usize, ToServer::Leave.kind());
+    }
+
+    #[test]
+    fn messages_say_what_they_are_about() {
+        use crate::net::{ClientTag, Scope, ServerTag};
+        for (tag, scope) in [
+            (ClientTag::Cube, Scope::Dim),
+            (ClientTag::Clock, Scope::Dim),
+            (ClientTag::Lightning, Scope::Dim),
+            // Entities are told by dimension: the player's own or one seen through a surface.
+            (ClientTag::Spawn, Scope::Dim),
+            (ClientTag::Moves, Scope::Dim),
+            (ClientTag::Despawn, Scope::Dim),
+            (ClientTag::SharedComponents, Scope::Dim),
+            (ClientTag::BodyLight, Scope::Dim),
+            (ClientTag::Sounds, Scope::World),
+            (ClientTag::Particles, Scope::World),
+            (ClientTag::Knock, Scope::Body),
+            (ClientTag::Look, Scope::Body),
+            (ClientTag::Teleport, Scope::Session),
+            (ClientTag::Died, Scope::Session),
+            (ClientTag::Show, Scope::Global),
+            (ClientTag::MenuSlots, Scope::Global),
+        ] {
+            assert_eq!(tag.scope(), scope, "{tag:?}");
+        }
+        assert_eq!(ToClient::Despawn { dim: 1, gone: vec![(4, true)] }.scope(), Scope::Dim);
+        assert_eq!(ToClient::Particles(Vec::new()).scope(), Scope::World);
+        assert_eq!(ToClient::Unload { dim: 1, pos: IVec3::ZERO }.scope(), Scope::Dim);
+        // A command is at the world its client showed, or at none.
+        for &tag in ServerTag::ALL {
+            assert!(matches!(tag.scope(), Scope::World | Scope::Global), "{tag:?}");
+        }
+        for (tag, scope) in [
+            (ServerTag::Move, Scope::World),
+            (ServerTag::Break, Scope::World),
+            (ServerTag::Attack, Scope::World),
+            (ServerTag::Drop, Scope::World),
+            (ServerTag::Chat, Scope::Global),
+            (ServerTag::Click, Scope::Global),
+            (ServerTag::View, Scope::Global),
+        ] {
+            assert_eq!(tag.scope(), scope, "{tag:?}");
+        }
+        // Decided by reading what the server does with them (`Server::allowed`).
+        for (tag, scope) in
+            [(ServerTag::Keys, Scope::Global), (ServerTag::TransferExpected, Scope::World), (ServerTag::TransferAck, Scope::Global)]
+        {
+            assert_eq!(tag.scope(), scope, "{tag:?}");
+        }
+        assert_eq!(ToServer::Interact(3).scope(), Scope::World);
+        assert_eq!(ToServer::Leave.scope(), Scope::Global);
     }
 
     #[test]

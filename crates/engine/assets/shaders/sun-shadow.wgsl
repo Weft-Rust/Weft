@@ -27,7 +27,8 @@ fn sun_visibility(view: Scene, relative: vec3<f32>, sky: f32, normal: vec3<f32>)
         let fade = 1.0 - smoothstep(0.8, 1.0, max(abs(point.x), abs(point.y)));
         return unoccluded - near * fade * strength;
     }
-    if distance2 < 11664.0 {
+    // A camera that borrows another's maps has no detailed one around itself (sun_far_blend.y).
+    if distance2 < 11664.0 && view.sun_far_blend.y == 0.0 {
         let point = near_sun_point(view, relative, normal);
         let edge = sun_camera_edge(view.sun_view, point);
         let depth = point.z - view.sun_view[3].z + 40.0 / f32(SUN_SHADOW_NEAR_DEPTH);

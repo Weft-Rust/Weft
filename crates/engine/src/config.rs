@@ -417,6 +417,10 @@ pub fn engine_configs(keys: &[(String, String)]) -> Vec<RawEntry> {
         number("core:lod_distance", ck::INT, if phone { 32.0 } else { 256.0 }, 0.0, 1_048_576.0, 16.0).tag("config.logarithmic"),
         // Quality maps to a target cell size of 24 / quality render pixels.
         number("core:lod_detail", ck::FLOAT, if phone { 2.0 } else { 4.0 }, 1.0, 4.0, 0.5),
+        // Blocks from a surface past which it stands closed for this player, however far the
+        // world and its holder let it open: the server sends nothing for it past that
+        // (`ToServer::SurfaceDistance`). The most is no limit of the player's own.
+        number("core:surface_distance", ck::INT, 512.0, 0.0, 512.0, 16.0),
         number("core:sun_shadows", ck::BOOL, if phone { 0.0 } else { 1.0 }, 0.0, 1.0, 0.0),
         // Blocks clouds float above where their dimension puts them.
         number("core:cloud_height", ck::INT, 0.0, 0.0, 512.0, 16.0),
@@ -467,6 +471,20 @@ pub fn engine_configs(keys: &[(String, String)]) -> Vec<RawEntry> {
         number("core:show_avatars", ck::BOOL, 1.0, 0.0, 1.0, 0.0),
         number("core:skin_model", ck::CHOICE, 0.0, 0.0, 1.0, 0.0).set(c::CHOICES, ["classic", "slim"].map(String::from).to_vec()),
         number("core:occlusion_culling", ck::BOOL, 1.0, 0.0, 1.0, 0.0),
+        // Views through surfaces drawn in a frame at most (client::surface_plan): fog closes
+        // the smaller ones past that, and with 0 every one of them.
+        number("core:surface_views", ck::INT, 12.0, 0.0, 32.0, 1.0),
+        // The farthest a surface opens the scene behind it, in blocks, whatever its holder asks
+        // (`abi::SceneInterest::reach`). A rule: the server that sends the scene and the client
+        // that shows it go by the same number. 128 is as far as entities are told at the
+        // simulation distance a world starts with (8 cubes), and a holder not told is not drawn:
+        // a world with a shorter simulation distance opens no scene past that either
+        // (`settings::scene_reach`).
+        rule("core:scene_reach", ck::INT, 128.0, 16.0, 512.0),
+        // The farthest a surface stays open past the reach of its scene, showing the place
+        // behind it without the scene (`abi::SceneInterest::horizon`). A rule, and 128, for the
+        // same reasons; with 0 no surface does.
+        rule("core:scene_horizon", ck::INT, 128.0, 0.0, 512.0),
         // Off, what is behind the camera is drawn too: for shaders that bend the world around.
         number("core:frustum_culling", ck::BOOL, 1.0, 0.0, 1.0, 0.0),
         number("core:allow_avatars", ck::BOOL, 1.0, 0.0, 1.0, 0.0).set(c::SCOPE, scope::WORLD),
@@ -496,6 +514,7 @@ pub fn engine_configs(keys: &[(String, String)]) -> Vec<RawEntry> {
                 "brightness",
                 "lod_distance",
                 "lod_detail",
+                "surface_distance",
                 "sun_shadows",
                 "cloud_height",
                 "cloud_distance",

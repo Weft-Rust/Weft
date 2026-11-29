@@ -94,8 +94,9 @@ pub mod question {
     /// Player `entity` turning on a camera mode with conditions (`.when(..)`), which one
     /// `Ask::is_camera` tells. `Allow` lets it where they wouldn't.
     pub static CAMERA: Question = Question::named(crate::abi::action::CAMERA);
-    /// Cubes kept loaded (`World::keep_loaded`) from block `pos`, `amount` the mode
-    /// (`force_load::*`), `other` the ticket's key: deny one in someone else's claim.
+    /// Asked in the caller's world and frame. `query().dim` identifies the target dimension
+    /// and `pos` is the first block endpoint in its root space. `other` is the ticket key and
+    /// `amount` is the loading mode. Denial preserves the prior ticket. Release skips this question.
     pub static FORCE_LOAD: Question = Question::named(crate::abi::action::FORCE_LOAD);
     /// Whether a melee hit (`entity` on `other` with `item`, swing `charge`) is a critical one;
     /// vanilla's test is the step `core:vanilla_crit`.
@@ -289,13 +290,15 @@ schema_values!(
     abi::ShipCollision,
     abi::MusicSource,
     abi::DimensionChange,
+    abi::TransferResult,
     abi::WeatherTick,
     abi::Spawned,
     abi::Removed,
     abi::ProjectileHit,
     abi::KeyChange,
     abi::EffectChange,
-    abi::FeaturePlaced
+    abi::FeaturePlaced,
+    abi::SurfaceCrossed
 );
 
 /// The engine's events with no question before them; the others are `actions`.
@@ -318,6 +321,10 @@ pub static ENTITY_REMOVED: Event<abi::Removed> = Event::named(abi::event::ENTITY
 pub static FEATURE_PLACED: Event<abi::FeaturePlaced> = Event::named(abi::event::FEATURE_PLACED);
 /// An effect ran out or was taken off.
 pub static EFFECT_ENDED: Event<abi::EffectChange> = Event::named(abi::event::EFFECT_ENDED);
+/// An entity's move took the middle of its box through a surface whose `SURFACE_LINK` has
+/// `through::SENSOR`: which side it came from, where across the rectangle and how far into the
+/// move. A player's is told right after the move its client sent, anything else's in the tick.
+pub static SURFACE_CROSSED: Event<abi::SurfaceCrossed> = Event::named(abi::event::SURFACE_CROSSED);
 /// The strongest applied collision impulse with each obstacle during a ship's tick.
 pub static SHIP_COLLISION: Event<abi::ShipCollision> = Event::named(abi::event::SHIP_COLLISION);
 
@@ -392,6 +399,7 @@ pub mod actions {
     pub static HURT: Action<abi::Hurt> = Action::named(a::HURT);
     pub static DIE: Action<abi::Death> = Action::named(a::DIE);
     pub static PICKUP_ITEM: Action<abi::Pickup> = Action::named(a::PICKUP_ITEM);
+    pub static TRANSFER_RESULT: Action<abi::TransferResult> = Action::named(a::TRANSFER_RESULT);
     pub static ENTER_DIMENSION: Action<abi::DimensionChange> = Action::named(a::ENTER_DIMENSION);
     pub static CHAT: Action<abi::ChatMessage> = Action::named(a::CHAT);
     /// Asked with `entity` the rider, `other` the mount, `amount` the seat.

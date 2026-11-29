@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn restore_cave_biomes(c: &Content, dim: u32, seed: u64, pos: IVec3, cube: &mut Cube) {
+pub(super) fn restore_cave_biomes(c: &Content, dim: u32, seed: u64, pos: IVec3, cube: &mut Cube) {
     if let (Some(terrain), Some(biomes)) = (&c.dims[dim as usize].terrain, &mut cube.biomes) {
         terrain.backfill_cave_biomes(seed, pos, biomes);
     }
@@ -335,18 +335,33 @@ impl Server {
                     .collect();
                 let children =
                     if removed.iter().any(|entry| !entry.2.is_empty()) { r.entities.structure_children() } else { Default::default() };
+                let mut keys = Vec::new();
                 for ((pos, cube, inside), around) in removed.into_iter().zip(around) {
                     let inside = super::entity::Entities::indexed_structure_tree(&inside, &children);
-                    if let Some(s) = &storage {
-                        // Written in the background; loads queue behind it there.
-                        let (s, mut bytes, dim) = (s.clone(), super::serialize_tree(c, r, &inside), r.id);
-                        persist::append_timers(&mut bytes, c, &r.take_timers(pos));
-                        crate::background().spawn(move || s.lock().save(c, dim, pos, &cube, &around, &bytes));
+                    if let Some(index) = &self.unload_index {
+                        let timers = r.take_timers(pos);
+                        if def.saved {
+                            let mut bytes = super::serialize_tree(c, r, &inside);
+                            persist::append_timers(&mut bytes, c, &timers);
+                            index.write().publish(r.id, pos, cube, around, bytes);
+                            keys.push(pos);
+                        }
                     }
                     for id in inside {
                         r.entities.remove(id, weft_abi::removal::UNLOADED);
                         r.bodies.remove(&id);
                     }
+                }
+                if !keys.is_empty()
+                    && let Some(s) = &storage
+                {
+                    let dim = r.id;
+                    let s = s.clone();
+                    crate::background().spawn(move || {
+                        for pos in keys {
+                            s.lock().write_pending(c, dim, pos);
+                        }
+                    });
                 }
                 r.compact(0, c);
             }
@@ -423,7 +438,7 @@ impl Server {
             for p in self
                 .players
                 .iter_mut()
-                .filter(|p| p.streams_world() && p.dim == dim)
+                .filter(|p| p.streams_world() && (p.dim == dim || p.remote_sent.contains_key(&dim)))
             {
                 p.conn
                     .send(ToClient::Edits { dim, specs: vec![spec.clone()], all: false });
@@ -440,6 +455,7 @@ pub(super) fn send_far(
     p: &mut Player,
     dim: &mut DimSet,
     storage: Option<&Arc<Mutex<Storage>>>,
+    index: Option<&parking_lot::RwLock<crate::saves::CubeIndex>>,
     view: View,
     tick: u64,
 ) {
@@ -452,10 +468,11 @@ pub(super) fn send_far(
             .modified()
             .filter(|&q| in_view(q) && !p.announced.contains(&q))
             .collect();
-        if let Some(s) = storage {
+        if let Some(index) = index {
             new.extend(
-                s.lock()
-                    .saved(p.dim)
+                index
+                    .read()
+                    .saved_positions(p.dim)
                     .iter()
                     .copied()
                     .filter(|&q| in_view(q) && !p.announced.contains(&q)),
@@ -469,7 +486,7 @@ pub(super) fn send_far(
                 .send(ToClient::Saved { dim: p.dim, cubes: new.clone() });
             p.to_send_far.extend(new);
             p.to_send_far
-                .sort_unstable_by_key(|q| std::cmp::Reverse((*q - center).length_squared()));
+                .sort_unstable_by_key(|q| std::cmp::Reverse((*q - center).as_i64vec3().length_squared()));
         }
     }
     let mut n = 0;
@@ -482,7 +499,13 @@ pub(super) fn send_far(
             Some(cube) => cube,
             None => {
                 n += 1;
-                let Some((mut cube, _)) = storage.and_then(|s| s.lock().load(p.dim, pos)) else { continue };
+                let Some(storage) = storage else { continue };
+                let Some(mut disk) = storage.try_lock() else {
+                    p.to_send_far.push(pos);
+                    break;
+                };
+                let Some((mut cube, _)) = disk.load(p.dim, pos) else { continue };
+                drop(disk);
                 restore_cave_biomes(c, p.dim, dim.seed(), pos, &mut cube);
                 dim.catch_up_edits(pos, &mut cube);
                 Arc::new(cube)

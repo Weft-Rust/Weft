@@ -5450,13 +5450,17 @@ dependencies = [
 name = "weft"
 version = "26.11.8"
 dependencies = [
+ "bytemuck",
+ "glam 0.34.1",
  "log",
  "png",
  "rustc-hash 2.1.3",
+ "weft_abi",
  "weft_engine",
  "weft_render",
  "weft_vulkan",
  "weft_wgpu",
+ "winit",
  "winresource",
 ]
 
@@ -6149,6 +6153,18 @@ dependencies = [
  "thiserror 2.0.21",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "wormhole"
+version = "26.11.8"
+dependencies = [
+ "base_api",
+ "crossbeam-channel",
+ "glam 0.34.1",
+ "weft_engine",
+ "weft_render",
+ "weft_sdk",
 ]
 
 [[package]]

@@ -121,8 +121,25 @@ fn texture_frame(name: u32) -> Frame {
     return Frame(base, base, 0.0, size);
 }
 
-// A body's blocks have their own light and are lit as under open sky; where it is, the world has
-// its say.
+// A shared rim sample carries the same sky, emitters and environment on both meshes.
+
+// A corner's light where another dimension's sky comes through an opening: five levels of
+// 3 bits, and whose sky it is from a bit of each corner. That dimension's own daylight weighs
+// its sky; the brighter of the two skies shows. On a moving structure (`k`) its own light is
+// what the world's leaves of it there, as on any of its faces.
+fn guest_lit(lo: u32, hi: u32, c: u32, k: i32) -> vec4<f32> {
+    let l = (select(lo, hi, c >= 2u) >> ((c & 1u) * FACE_CORNER_SHIFT)) & 65535u;
+    let b = FACE_GUEST_BITS;
+    let own = on_body(vec4<f32>(vec4<u32>(l, l >> b, l >> (2u * b), l >> (3u * b)) & vec4(FACE_GUEST_MASK)) / f32(FACE_GUEST_MASK), k);
+    let level = f32((l >> (4u * b)) & FACE_GUEST_MASK) / f32(FACE_GUEST_MASK);
+    let whose = ((lo >> 15u) & 1u) | ((lo >> 31u) & 1u) << 1u | ((hi >> 15u) & 1u) << 2u | (hi >> 31u) << 3u;
+    let theirs = scene.guest[whose];
+    let here = lightmap(own, scene.params.z, scene.light.x, scene.light.y, scene.light.w, scene.environment.x);
+    let there = lightmap(vec4(level, own.yzw), theirs.x, scene.light.x, scene.light.y, 0.0, theirs.z);
+    return vec4(-1.0, max(here, there));
+}
+
+// A moving structure also receives the world's light.
 fn on_body(l: vec4<f32>, k: i32) -> vec4<f32> {
     if k == 0 {
         return l;
@@ -170,6 +187,9 @@ fn face_vertex(vi: u32, ii: u32) -> VOut {
     out.blend = fr.blend;
     out.glow = glow_of(fr.a);
     out.light = on_body(corner_light(w2, w3, c), origins[ii].w);
+    if (w0 & FACE_GUEST) != 0u {
+        out.light = guest_lit(w2, w3, c, origins[ii].w);
+    }
     let o = origins[ii] + g.cam_cube;
     out.slot = shader_of(tex_id);
     out.pos = pos.xyz + vec3<f32>(g.cam_cube.xyz * 16) + g.cam_frac.xyz;
@@ -238,6 +258,9 @@ fn quad_vertex(vi: u32, ii: u32) -> VOut {
     out.blend = fr.blend;
     out.glow = glow_of(fr.a);
     out.light = on_body(corner_light(light0, light1, c), origins[ii].w);
+    if ((uvw >> QUAD_TINT_SHIFT) & QUAD_GUEST) != 0u {
+        out.light = guest_lit(light0, light1, c, origins[ii].w);
+    }
     let o = origins[ii] + g.cam_cube;
     out.slot = shader_of(tex_id);
     out.pos = pos.xyz + vec3<f32>(g.cam_cube.xyz * 16) + g.cam_frac.xyz;
@@ -307,10 +330,14 @@ fn fs_sun_cutout(in: SunOut) {
 
 fn shade(in: VOut, albedo: vec4<f32>) -> vec4<f32> {
     if any(abs(in.clip_cube) > vec3(0.5)) { discard; }
-    let normal = unpack4x8snorm(in.flags >> 8u).xyz;
-    let sunlight = scene.environment.x * sun_visibility(scene, in.rel, in.light.x, normal);
-    let lit_color = lightmap(in.light, scene.params.z, scene.light.x, scene.light.y, scene.light.w, sunlight);
-    var light = in.color * min(vec3(1.0), lit_color + lightning_ground(scene, in.rel, in.light.x));
+    var illumination = in.light.yzw;
+    if in.light.x >= 0.0 {
+        let normal = unpack4x8snorm(in.flags >> 8u).xyz;
+        let sunlight = scene.environment.x * sun_visibility(scene, in.rel, in.light.x, normal);
+        let lit = lightmap(in.light, scene.params.z, scene.light.x, scene.light.y, scene.light.w, sunlight);
+        illumination = min(vec3(1.0), lit + lightning_ground(scene, in.rel, in.light.x));
+    }
+    var light = in.color * illumination;
     // Glowing texels are lifted towards full brightness by their mask: lit = albedo * max(light,
     // emission), so they stay their own (tinted, unshaded) color in the dark.
     if in.glow != 0xffffffffu && (in.flags & COVER_WALL) == 0u {
@@ -613,24 +640,47 @@ fn shown_by_cubes(pos: vec3<f32>, part: u32) -> bool {
     let half = i32(g.extra.w);
     let col = vec2<i32>(floor(pos.xz / 16.0));
     let d = col - g.cam_cube.xz;
-    if abs(d.x) > half || abs(d.y) > half {
+    let distance = max(abs(d.x), abs(d.y));
+    if distance <= half {
+        let w = 2 * half + 1;
+        let i = u32(((col.y % w) + w) % w * w + ((col.x % w) + w) % w);
+        let words = (u32(w * w) + 31u) / 32u;
+        if (lod_mask[part * words + i / 32u] & (1u << (i % 32u))) != 0u {
+            let header = 2u * words;
+            let layer = i32(floor(pos.y / 16.0)) - bitcast<i32>(lod_mask[header]);
+            let stride = lod_mask[header + 1u];
+            if layer >= 0 && u32(layer) / 32u < stride {
+                let bit = u32(layer);
+                if ((lod_mask[header + 2u + i * stride + bit / 32u] >> (bit % 32u)) & 1u) != 0u {
+                    return true;
+                }
+            }
+        }
+    }
+    // A partial column can contain both missing terrain and finished chunks.
+    // Only suppress the proxy where this pass can actually draw the full-detail cube.
+    if g.extra.x != 0u && distance >= i32(g.extra.x) {
         return false;
     }
-    let w = 2 * half + 1;
-    let i = u32(((col.y % w) + w) % w * w + ((col.x % w) + w) % w);
-    let words = (u32(w * w) + 31u) / 32u;
-    let shown = ((lod_mask[i / 32u + part * words] >> (i % 32u)) & 1u) != 0u;
-    if !shown {
+    let y = i32(floor(pos.y / 16.0));
+    let group = vec3<i32>(col.x, y >> 5u, col.y);
+    if arrayLength(&ready_chunks) < 3u || any(group < bitcast<vec3<i32>>(ready_chunks[0].xyz)) || any(group > bitcast<vec3<i32>>(ready_chunks[1].xyz)) {
         return false;
     }
-    let mask_header = 2u * words;
-    let layer = i32(floor(pos.y / 16.0)) - bitcast<i32>(lod_mask[mask_header]);
-    let stride = lod_mask[mask_header + 1u];
-    if layer < 0 || u32(layer) / 32u >= stride {
-        return false;
+    let key = bitcast<vec3<u32>>(group);
+    let last = arrayLength(&ready_chunks) - 3u;
+    var i = ((key.x * 73856093u) ^ (key.y * 19349663u) ^ (key.z * 83492791u)) & last;
+    loop {
+        let slot = ready_chunks[2u + i];
+        if slot.w == 0u {
+            return false;
+        }
+        if all(slot.xyz == key) {
+            return (slot.w & (1u << (u32(y) & 31u))) != 0u;
+        }
+        i = (i + 1u) & last;
     }
-    let bit = u32(layer);
-    return ((lod_mask[mask_header + 2u + i * stride + bit / 32u] >> (bit % 32u)) & 1u) != 0u;
+    return false;
 }
 
 fn lod_fade_visible(fade: f32, pixel: vec2<f32>) -> bool {

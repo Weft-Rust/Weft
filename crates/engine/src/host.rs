@@ -108,6 +108,7 @@ pub static HOST: Host = Host {
     client_use_ticks_left: crate::client::modui::client_using,
     client_day_time: crate::client::modui::client_day_time,
     client_weather: crate::client::modui::client_weather,
+    client_component_holders: crate::client::modui::client_component_holders,
     client_component: crate::client::modui::client_component,
     client_entity: crate::client::modui::client_entity,
     client_target: crate::client::modui::client_target,
@@ -123,6 +124,8 @@ pub static HOST: Host = Host {
     gizmo,
     gizmo_text,
     reg_client_frame,
+    reg_client_after_move,
+    reg_client_surface_crossed,
     reg_camera_frame,
     client_pose_bone: crate::app::api::client_pose_bone,
     client_bone_position: crate::app::api::client_bone_position,
@@ -137,6 +140,7 @@ pub static HOST: Host = Host {
     launch_option: crate::app::api::launch_option,
     send_packet,
     entity_teleport,
+    entity_transfer,
     set_day_time,
     day_time,
     skip_ticks,
@@ -149,6 +153,7 @@ pub static HOST: Host = Host {
     client_key_state: crate::app::api::client_pressed,
     keys_state: crate::input::keys_state,
     client_control: crate::app::api::client_set_player,
+    client_predict_transfer: crate::app::api::client_predict_transfer,
     client_op: crate::app::api::client_command,
     client_text: crate::app::api::client_text,
     client_sound_stream_open: crate::app::api::client_sound_stream_open,
@@ -265,6 +270,7 @@ pub static HOST: Host = Host {
     dim_column,
     ease,
     force_load,
+    force_load_in,
     asset_exists,
     player_camera,
 };
@@ -1053,6 +1059,7 @@ unsafe extern "C" fn entity_set(w: *mut abi::WorldCtx, id: u64, set: u32, s: *co
         let pos = crate::world::dvec(s.pos);
         let teleport = set & es::POS != 0 && pos.is_finite();
         if teleport && !player {
+            e.relocation = e.relocation.wrapping_add(1);
             e.pos = place.to_world(pos);
         }
         let vel = crate::world::dvec(s.vel);
@@ -1461,6 +1468,19 @@ unsafe extern "C" fn skip_ticks(w: *mut abi::WorldCtx, ticks: u64) {
     }
 }
 
+unsafe extern "C" fn entity_transfer(w: *mut abi::WorldCtx, id: u64, transfer: *const abi::EntityTransfer) -> u32 {
+    // SAFETY: SDK callbacks supply a live world context and a readable descriptor.
+    let d = unsafe { dim(w) };
+    let Some(transfer) = (unsafe { transfer.as_ref() }) else { return 0 };
+    let Some(e) = d.entities.get(id).filter(|e| e.in_world()) else { return 0 };
+    if !transfer.valid() || transfer.dimension as usize >= content().dims.len() {
+        return 0;
+    }
+    d.events
+        .push(crate::server::DimEvent::Transfer { from: d.id, origin: e.pos, id, transfer: *transfer });
+    1
+}
+
 unsafe extern "C" fn entity_teleport(w: *mut abi::WorldCtx, id: u64, to: u32, pos: *const abi::Vec3) {
     unsafe {
         let d = dim(w);
@@ -1530,35 +1550,58 @@ unsafe extern "C" fn force_load(
     mode: u32,
     ticks: u32,
 ) -> u32 {
-    unsafe {
-        let d = dim(w);
-        let (a, b) = (crate::world::ivec(*from), crate::world::ivec(*to));
-        if mode != abi::force_load::OFF {
-            let mut q = abi::Query { other: key, pos: *from, amount: mode as f64, ..abi::Query::DEFAULT };
-            if !d.ask(space_id(w), content(), abi::action::FORCE_LOAD, &mut q) {
-                return 0;
-            }
+    // SAFETY: the caller supplies a live callback world and two readable endpoints.
+    unsafe { queue_chunk_ticket(dim(w), space_id(w), content(), None, key, [ip(from), ip(to)], mode, ticks) as u32 }
+}
+
+unsafe extern "C" fn force_load_in(
+    w: *mut abi::WorldCtx,
+    dimension: u32,
+    key: u64,
+    from: *const abi::BlockPos,
+    to: *const abi::BlockPos,
+    mode: u32,
+    ticks: u32,
+) -> u32 {
+    // SAFETY: the caller supplies a live callback world and two readable endpoints.
+    unsafe { queue_chunk_ticket(dim(w), space_id(w), content(), Some(dimension), key, [ip(from), ip(to)], mode, ticks) as u32 }
+}
+
+/// The body of `keep_loaded` and `keep_loaded_in`: asks whether the ticket may be had and
+/// queues it for the dimension it is for.
+pub fn queue_chunk_ticket(
+    d: &mut Dim,
+    frame: u64,
+    c: &'static crate::content::Content,
+    target: Option<u32>,
+    key: u64,
+    endpoints: [IVec3; 2],
+    mode: u32,
+    ticks: u32,
+) -> bool {
+    let (dimension, [from, to]) = match target {
+        Some(id) if (id as usize) < c.dims.len() => (id, endpoints),
+        Some(_) => return false,
+        None => {
+            let pose = d.space_pose(frame);
+            (d.id, endpoints.map(|p| pose.to_world(p.as_dvec3()).floor().as_ivec3()))
         }
-        let (a, b) = (
-            d.space_pose(space_id(w))
-                .to_world(a.as_dvec3())
-                .floor()
-                .as_ivec3(),
-            d.space_pose(space_id(w))
-                .to_world(b.as_dvec3())
-                .floor()
-                .as_ivec3(),
-        );
-        d.events.push(crate::server::DimEvent::ForceLoad {
-            dim: d.id,
-            key,
-            min: crate::world::cube_of(a.min(b)),
-            max: crate::world::cube_of(a.max(b)),
-            mode,
-            ticks,
-        });
-        1
+    };
+    if mode != abi::force_load::OFF {
+        let q = abi::Query { dim: dimension, pos: from.to_array().into(), other: key, amount: mode as f64, ..abi::Query::DEFAULT };
+        if !d.ask(frame, c, abi::action::FORCE_LOAD, &q) {
+            return false;
+        }
     }
+    d.events.push(crate::server::DimEvent::ForceLoad {
+        dim: dimension,
+        key,
+        min: crate::world::cube_of(from.min(to)),
+        max: crate::world::cube_of(from.max(to)),
+        mode,
+        ticks,
+    });
+    true
 }
 
 unsafe extern "C" fn asset_exists(name: Str, kind: Str, ext: Str) -> u32 {
@@ -1836,7 +1879,7 @@ unsafe extern "C" fn gizmo_text(
 
 // ---------------------------------------------------------------- menus
 
-unsafe fn menu<'a>(m: *mut abi::MenuCtx) -> &'a mut MenuCall {
+unsafe fn menu<'a>(m: *mut abi::MenuCtx) -> &'a mut MenuCall<'a> {
     unsafe { &mut *(m as *mut MenuCall) }
 }
 
@@ -2586,6 +2629,18 @@ unsafe extern "C" fn reg_client_frame(r: *mut abi::Registrar, cb: Callback) {
         let r = reg(r);
         r.game.client_frames.push((r.owner, cb));
     }
+}
+
+unsafe extern "C" fn reg_client_after_move(r: *mut abi::Registrar, cb: Callback) {
+    // SAFETY: Registration callbacks receive the live registrar for this mod.
+    let r = unsafe { reg(r) };
+    r.game.client_after_moves.push((r.owner, cb));
+}
+
+unsafe extern "C" fn reg_client_surface_crossed(r: *mut abi::Registrar, cb: Callback) {
+    // SAFETY: Registration callbacks receive the live registrar for this mod.
+    let r = unsafe { reg(r) };
+    r.game.client_crossings.push((r.owner, cb));
 }
 
 unsafe extern "C" fn reg_camera_frame(r: *mut abi::Registrar, cb: Callback) {

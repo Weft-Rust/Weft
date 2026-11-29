@@ -15,6 +15,7 @@ use winit::keyboard::{KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::assets::Assets;
+use crate::client::record::{self, Picture, Recorded, ViewTarget};
 use crate::client::textures::GameTextures;
 use crate::client::{Client, DragPreview};
 use crate::content::content;
@@ -253,10 +254,8 @@ pub(crate) struct Running {
     list: CommandList,
     /// The button clicked last and when, for double clicks.
     last_button: Option<(String, Instant)>,
-    /// What goes in the world's pass this frame, while it is being made.
-    world_list: CommandList,
-    /// What is drawn over the world after its depth was taken (`Client::render`).
-    after_list: CommandList,
+    /// The world as recorded this frame (`Client::render`), until it is put in its passes.
+    recorded: Recorded,
     input: Input,
     touches: crate::touch::Touches,
     /// The phone's keyboard is up (`soft_keyboard`).
@@ -323,7 +322,8 @@ pub(crate) struct Running {
     previews: Vec<ModelPreview>,
     /// Texture holding the rendered inventory figure, drawn by the UI.
     preview_tex: Option<u32>,
-    menu_entities: Option<crate::client::entity_render::EntityRenderer>,
+    /// The menu figure's renderer, and what it keeps for the figure's camera.
+    menu_entities: Option<(crate::client::entity_render::EntityRenderer, crate::client::entity_render::ActorView)>,
     menu_preview_failed: bool,
     shot_path: Option<PathBuf>,
     /// Image id the pending screenshot is stored under for mods.
@@ -399,6 +399,7 @@ struct Applied {
     vsync: bool,
     frame_interval: Option<Duration>,
     view: i32,
+    surface_distance: f64,
     language: String,
     gui_scale: u32,
     advanced_tooltips: bool,
@@ -535,8 +536,7 @@ impl App {
             depth,
             list: CommandList::default(),
             last_button: None,
-            world_list: CommandList::default(),
-            after_list: CommandList::default(),
+            recorded: Recorded::default(),
             input,
             touches: Default::default(),
             keyboard: false,
@@ -1626,11 +1626,9 @@ impl Running {
     }
 
     /// Runs the mods' client hooks of one kind with a view that may drive the client.
-    fn client_frames(&mut self) {
-        for &(owner, cb) in &content().game.client_frames {
-            let mut v = self.frame_view();
-            let mut a = abi::ClientFrameArgs { client: v.raw() };
-            crate::host::invoke(owner, cb, &mut a);
+    fn client_frames(&mut self, hooks: &[(abi::ModId, abi::Callback)]) {
+        for &(owner, cb) in hooks {
+            self.frame_view().invoke_frame(owner, cb);
         }
     }
 
@@ -1645,6 +1643,7 @@ impl Running {
         let mine = g.client.me.args(g.client.player_id, dt);
         let all: Vec<abi::ClientEntityArgs> = g
             .client
+            .here
             .entities
             .iter()
             .filter(|(_, e)| e.item.is_empty() && e.structure.is_none())
@@ -1662,6 +1661,7 @@ impl Running {
         }
         if let Some(g) = &mut self.game {
             g.client
+                .here
                 .entities
                 .retain(|_, e| !e.dying.is_some_and(|d| d >= 1.0));
         }
@@ -1676,6 +1676,7 @@ impl Running {
             vsync: s::vsync(),
             frame_interval: (fps_limit > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(fps_limit))),
             view: s::view_distance(),
+            surface_distance: s::surface_distance(),
             language: s::language(),
             gui_scale: s::gui_scale(),
             advanced_tooltips: s::advanced_tooltips(),
@@ -1689,6 +1690,11 @@ impl Running {
                 g.client.set_view_distance(now.view);
             }
         }
+        if now.surface_distance != self.applied.surface_distance {
+            if let Some(g) = &mut self.game {
+                g.client.set_surface_distance(now.surface_distance);
+            }
+        }
         let relang = now.language != self.applied.language;
         if relang {
             self.lang = Lang::load(&self.assets, &now.language, self.lang.dev);
@@ -1698,7 +1704,7 @@ impl Running {
         if let Some(g) = &mut self.game {
             g.client.set_skin_model(s::slim_skin());
         }
-        if let Some(entities) = &mut self.menu_entities {
+        if let Some((entities, _)) = &mut self.menu_entities {
             entities.set_preview_model(s::slim_skin());
         }
         if relang || now.gui_scale != self.applied.gui_scale || now.advanced_tooltips != self.applied.advanced_tooltips {
@@ -2159,6 +2165,10 @@ fn frame(r: &mut Running, opts: &Options, now: Instant) -> bool {
     soft_keyboard(r);
     r.finish_world_open();
     update_game(r, dt, now);
+    r.client_frames(&content().game.client_after_moves);
+    if let Some(game) = &mut r.game {
+        game.client.send_move(dt);
+    }
     r.entity_ticks(dt as f32);
     r.client_packets();
     if let Some(g) = &mut r.game {
@@ -2189,6 +2199,7 @@ fn frame(r: &mut Running, opts: &Options, now: Instant) -> bool {
     // Block items in slots take the colors of the biome the player is in.
     let biome = r.game.as_ref().and_then(|g| {
         g.client
+            .here
             .world
             .biome_at(g.client.player.pos.floor().as_ivec3())
     });
@@ -2255,7 +2266,7 @@ fn start_frame(r: &mut Running, opts: &Options, dt: f64) {
     r.release_mod_keys();
     r.mod_gizmos.clear();
     r.mod_screen_text.clear();
-    r.client_frames();
+    r.client_frames(&content().game.client_frames);
 }
 
 /// Keys the top screen wants first (chat: completion, history; controls: the key to bind).
@@ -2354,8 +2365,9 @@ fn toggle_keys(r: &mut Running) {
 
 fn reload_assets(r: &mut Running, opts: &Options) {
     r.menu_preview_failed = false;
-    if let Some(mut entities) = r.menu_entities.take() {
+    if let Some((mut entities, mut view)) = r.menu_entities.take() {
         entities.destroy(&mut *r.gpu);
+        view.destroy(&mut *r.gpu);
         r.preview_tex = None;
     }
     r.assets
@@ -2381,17 +2393,23 @@ fn reload_assets(r: &mut Running, opts: &Options) {
             .render
             .reload_shaders(&mut *r.gpu, &r.textures, &r.assets);
         g.client.render.set_textures(&mut *r.gpu, &r.textures);
-        g.client.entity_render.reload(&mut *r.gpu, &r.assets);
+        g.client
+            .entity_render
+            .reload(&mut g.client.view.actors, &mut *r.gpu, &r.assets);
+        g.client.reload_surface_assets(&mut *r.gpu, &r.assets);
         // Slots may show pictures that are gone now.
         r.quads_dirty = true;
         g.client.particles.reload(&mut *r.gpu, &r.assets);
         g.client.wires.reload(&mut *r.gpu, &r.assets);
         g.client.weather_render.reload(&mut *r.gpu, &r.assets);
         g.client.wake_render.reload(&mut *r.gpu, &r.assets);
-        g.client.sky.reload(&mut *r.gpu, &r.assets);
-        g.client.world.remesh_all();
+        g.client
+            .sky
+            .reload(&mut g.client.view.sky, &mut *r.gpu, &r.assets);
+        g.client.here.world.remesh_all();
         g.client.lod.reload();
         g.client
+            .here
             .entities
             .values_mut()
             .filter_map(|e| e.structure.as_mut())
@@ -2432,10 +2450,11 @@ fn update_game(r: &mut Running, dt: f64, frame_start: Instant) {
         g.client.render.occlusion.on = crate::settings::occlusion_culling();
         let t = Instant::now();
         if world_input && g.client.joined {
-            g.client.update(&mut *r.gpu, &r.textures, &mut r.input, dt);
+            g.client
+                .update_before_send(&mut *r.gpu, &r.textures, &mut r.input, dt);
         } else {
             g.client
-                .update(&mut *r.gpu, &r.textures, &mut Input::default(), dt);
+                .update_before_send(&mut *r.gpu, &r.textures, &mut Input::default(), dt);
         }
         r.prof[0] = t.elapsed().as_secs_f32() * 1000.0;
         r.prof[1] = Instant::now().duration_since(frame_start).as_secs_f32() * 1000.0;
@@ -2899,19 +2918,18 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         r.menu_preview_failed = false;
     }
     if (r.game.is_some() || r.previews.is_empty())
-        && let Some(mut entities) = r.menu_entities.take()
+        && let Some((mut entities, mut view)) = r.menu_entities.take()
     {
         entities.destroy(&mut *r.gpu);
+        view.destroy(&mut *r.gpu);
         r.preview_tex = None;
         r.quads_dirty = true;
     }
     if let Some(g) = &mut r.game {
-        g.client
-            .entity_render
-            .preload(&mut *r.gpu, &r.assets, &g.client.entities, &g.client.me);
+        g.client.preload_actors(&mut *r.gpu, &r.assets);
         if g.client
             .entity_render
-            .draw_icons(&mut *r.gpu, &mut r.list, info)
+            .draw_icons(&mut g.client.view.actors, &mut *r.gpu, &mut r.list, info)
         {
             r.quads_dirty = true;
         }
@@ -2928,7 +2946,7 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
                             read_skin(&r.settings.run_dir).as_ref(),
                             read_avatar(&r.settings.run_dir),
                         );
-                        r.menu_entities = Some(entities);
+                        r.menu_entities = Some((entities, Default::default()));
                     }
                     Err(e) => {
                         log::error!("player preview: {e}");
@@ -2937,15 +2955,15 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
                 }
             }
             let renderer = match (&mut r.game, &mut r.menu_entities) {
-                (Some(g), _) => Some((&mut g.client.entity_render, g.client.me.worn.as_slice())),
-                (_, Some(entities)) => Some((entities, &[][..])),
+                (Some(g), _) => Some((&mut g.client.entity_render, &mut g.client.view.actors, g.client.me.worn.as_slice())),
+                (_, Some((entities, view))) => Some((entities, view, &[][..])),
                 _ => None,
             };
-            if let Some((entities, worn)) = renderer {
+            if let Some((entities, view, worn)) = renderer {
                 let size = [w.round() as u32, h.round() as u32];
                 let tex = match preview.kind {
                     PreviewKind::Player => {
-                        entities.draw_preview(&mut *r.gpu, &mut r.list, info, size, r.input.cursor - Vec2::new(x, y), worn)
+                        entities.draw_preview(view, &mut *r.gpu, &mut r.list, info, size, r.input.cursor - Vec2::new(x, y), worn)
                     }
                     PreviewKind::Block(index) => {
                         crate::editor::render_block_preview(entities, &mut *r.gpu, &mut r.list, info, size, &r.textures, index)
@@ -2958,10 +2976,6 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
             }
         }
     }
-    let clear = r
-        .game
-        .as_ref()
-        .map_or([0.02, 0.02, 0.03, 1.0], |g| g.client.fog_color());
     // Screen effects need the world in an image they can read, and so does stretching it.
     r.post.active = r
         .game
@@ -2970,7 +2984,15 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         .map_or(Vec::new(), |g| g.client.environment.post.clone());
     let world = world_frame(r, info);
     let post = r.game.is_some() && (r.post.on() || (world.width, world.height) != (info.width, info.height));
-    let world_target = if post { Target::Texture(r.post.scene_target(&mut *r.gpu, world.width, world.height)) } else { Target::Surface };
+    let world_target = ViewTarget {
+        picture: Picture::Own {
+            color: if post { Target::Texture(r.post.scene_target(&mut *r.gpu, world.width, world.height)) } else { Target::Surface },
+            depth: r.depth.0,
+        },
+        size: [r.depth.1, r.depth.2],
+        scissor: None,
+        timed: true,
+    };
     if let Some(g) = &mut r.game {
         g.client
             .gpu_terrain
@@ -2978,42 +3000,22 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         let cam = g.client.render_camera();
         g.client
             .particles
-            .simulate(&mut *r.gpu, &mut r.list, info.slot, &r.textures, &g.client.world, &cam);
+            .simulate(&mut *r.gpu, &mut r.list, info.slot, &r.textures, &g.client.here.world, &cam);
         g.client.update_wires(&mut *r.gpu, &r.textures);
     }
     // What the world's draws go by has to be done before its pass, and is known only making them.
-    let (mut world_list, mut after) = (std::mem::take(&mut r.world_list), std::mem::take(&mut r.after_list));
-    world_list.clear();
-    after.clear();
-    let atmosphere = if let Some(g) = &mut r.game {
+    if let Some(g) = &mut r.game {
         let signs = crate::sign_text::boxes(&g.client, &mut r.ui, &mut *r.gpu, &r.assets, &r.lang, &r.textures);
         g.client
-            .render(&mut *r.gpu, &mut world_list, &mut after, &mut r.list, &world, &r.textures, &signs, r.entering.is_none())
+            .render(&mut *r.gpu, &mut r.list, &world, &r.textures, &signs, r.entering.is_none(), &mut r.recorded);
     } else {
-        false
-    };
-    r.list
-        .push(Cmd::BeginPass { color: Some((world_target, Some(clear))), depth: Some((r.depth.0, Some(0.0))) });
-    r.list.append(&mut world_list);
-    r.list.push(Cmd::EndPass);
-    // Between passes: a tiled GPU (phones) draws a pass all at once, so a mark inside one tells
-    // nothing there.
-    r.list.push(Cmd::Mark);
-    // The solid world's depth: clouds and the hand would hide chunks behind them in the next frame.
-    if let Some(g) = &mut r.game {
-        g.client
-            .render
-            .occlusion
-            .take_depth(&mut *r.gpu, &mut r.list, r.depth.0, [r.depth.1, r.depth.2], atmosphere);
-        g.client.sample_atmosphere(&mut r.list);
+        r.recorded.clear = [0.02, 0.02, 0.03, 1.0];
     }
-    if !after.cmds.is_empty() {
-        r.list
-            .push(Cmd::BeginPass { color: Some((world_target, None)), depth: Some((r.depth.0, None)) });
-        r.list.append(&mut after);
-        r.list.push(Cmd::EndPass);
-    }
-    (r.world_list, r.after_list) = (world_list, after);
+    let occlusion = r
+        .game
+        .as_mut()
+        .map(|g| (&g.client.render.occlusion, &mut g.client.view.terrain));
+    record::play(&mut r.list, &mut *r.gpu, occlusion, &world_target, &mut r.recorded);
     if post {
         r.post.apply(&mut *r.gpu, &mut r.list, info);
     } else {
@@ -3032,8 +3034,8 @@ fn report_frame(r: &mut Running, dt: f64) {
             frame_ms: dt as f32 * 1000.0,
             cpu: &r.prof,
             gpu: r.gpu.gpu_times(),
-            client_cubes: g.client.world.len(),
-            client_entities: g.client.entities.len(),
+            client_cubes: g.client.here.world.len(),
+            client_entities: g.client.here.entities.len(),
             pending_meshes: if crate::log::on(crate::log::Channel::Mesh, log::Level::Debug) { g.client.pending_meshes() } else { 0 },
             server: g.server.as_ref().map(|s| &*s.shared),
         });
@@ -3049,13 +3051,13 @@ fn report_frame(r: &mut Running, dt: f64) {
                     g.client.player.pos.x,
                     g.client.player.pos.y,
                     g.client.player.pos.z,
-                    g.client.world.len(),
-                    g.client.render.drawn,
-                    g.client.render.faces_drawn / 1000,
+                    g.client.here.world.len(),
+                    g.client.view.terrain.drawn,
+                    g.client.view.terrain.faces_drawn / 1000,
                     g.client.lod_stats().0,
                     g.client.lod_stats().2 / 1000,
-                    g.client.render.lod_drawn / 1000,
-                    g.client.entities.len(),
+                    g.client.view.terrain.lod_drawn / 1000,
+                    g.client.here.entities.len(),
                     g.server.as_ref().map_or(0, |s| s.regions())
                 ),
                 None => String::new(),

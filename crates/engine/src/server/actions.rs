@@ -20,7 +20,7 @@ impl Server {
     }
 
     /// The hands to try, in order, for the player's right click.
-    fn hands(&mut self, c: &'static Content, pi: usize) -> Vec<u32> {
+    pub(super) fn hands(&mut self, c: &'static Content, pi: usize) -> Vec<u32> {
         self.region(pi).map_or(Vec::new(), |(r, id)| {
             let Some(e) = r.entities.get(id) else { return Vec::new() };
             r.entities
@@ -32,11 +32,12 @@ impl Server {
 
     /// A click on a block with the item in `slot`: places it if it is a block, uses it if not.
     #[allow(clippy::too_many_arguments)]
-    fn place_or_use(
+    pub(super) fn place_or_use(
         &mut self,
         c: &'static Content,
         pi: usize,
         slot: u32,
+        destination: Option<(u32, crate::opening::Opening)>,
         frame: u64,
         pos: IVec3,
         surface: Part,
@@ -45,6 +46,8 @@ impl Server {
         hit: [f32; 3],
         by_face: bool,
     ) -> bool {
+        // What is not placed is used in the player's own world, whatever grid was clicked beyond.
+        let own = if destination.is_some() { 0 } else { frame };
         let Some((r, entity)) = self.region(pi) else { return false };
         let Some(e) = r.entities.get(entity) else { return false };
         let off_hand = c.game.entities[e.kind as usize].off == Some(slot);
@@ -57,28 +60,38 @@ impl Server {
             .and_then(|i| i.block)
             .filter(|_| !held.is_empty() && !no_place)
         else {
-            return self.use_in_hand(c, pi, slot, frame, Some((pos, face)));
+            return self.use_in_hand(c, pi, slot, own, destination.is_none().then_some((pos, face)));
         };
-        let placed = r.with_space(c, frame, |d, space_id, o| {
-            let look = o
-                .vector_to_local(glam::Vec3::from_array(look).as_dvec3())
-                .as_vec3()
-                .to_array();
-            let (target, part) = d.place_clicked(space_id, c, pos, surface, face, state, look, hit, entity, held.item, by_face)?;
-            // What the stack carries goes onto the placed block (a renamed chest).
-            if let Some(id) = d.as_placed(space_id, target, part, |d| d.anchored_part(space_id, c, target, part.state)) {
-                for &comp in &c.game.carried {
-                    if let Some(v) = crate::stack::value(held.data, comp) {
-                        d.entities.comps.insert((id, comp), v.into());
+        let place = |r: &mut Dim| {
+            r.with_space(c, frame, |d, space_id, o| {
+                let look = o
+                    .vector_to_local(glam::Vec3::from_array(look).as_dvec3())
+                    .as_vec3()
+                    .to_array();
+                let (target, part) = d.place_clicked(space_id, c, pos, surface, face, state, look, hit, entity, held.item, by_face)?;
+                // What the stack carries goes onto the placed block (a renamed chest).
+                if let Some(id) = d.as_placed(space_id, target, part, |d| d.anchored_part(space_id, c, target, part.state)) {
+                    for &comp in &c.game.carried {
+                        if let Some(v) = crate::stack::value(held.data, comp) {
+                            d.entities.comps.insert((id, comp), v.into());
+                        }
                     }
                 }
-            }
-            Some(())
-        });
+                Some(())
+            })
+        };
+        let placed = match destination {
+            // Through an opening: the one who places is there for the rules that ask about them.
+            Some((dim, opening)) => self
+                .as_guest(c, pi, dim, frame, pos, opening, place)
+                .flatten(),
+            None => place(r),
+        };
         // Where it can't be placed, it is used like any item (a seed's own use, a bucket of it).
         if !matches!(placed, Some(Some(()))) {
-            return self.use_in_hand(c, pi, slot, frame, Some((pos, face)));
+            return self.use_in_hand(c, pi, slot, own, destination.is_none().then_some((pos, face)));
         }
+        let Some((r, _)) = self.region(pi) else { return false };
         if !creative {
             r.entities
                 .set_slot(entity, slot, ItemStack { count: held.count - 1, ..held });
@@ -122,9 +135,14 @@ impl Server {
             return !p.streams_world();
         }
         if p.arrival.is_some() {
-            return matches!(msg, M::Ready | M::View(_) | M::Skin(_) | M::Avatar(_));
+            return matches!(msg, M::Ready | M::View(_) | M::SurfaceDistance(_) | M::Skin(_) | M::Avatar(_));
         }
         if matches!(msg, M::Ready) {
+            return false;
+        }
+        // A command at the world its client showed when it sent it: the player is in another
+        // now, and the client has not said it knows (`ToServer::TransferAck`).
+        if p.pending_transfer.is_some() && msg.scope() == crate::net::Scope::World {
             return false;
         }
         let Some(e) = self.dims[p.dim as usize]
@@ -137,9 +155,16 @@ impl Server {
             // Sent by a modified client only; they would index out of bounds.
             M::Use { face, .. } if *face >= 6 => false,
             M::Respawn => !e.alive(),
-            M::Break { .. } | M::Use { .. } | M::UseItem | M::Attack(_) | M::Swing | M::Interact(_) | M::Drop { .. } => {
-                e.alive() && !e.mode.has(crate::tag_bits::game_mode::NO_INTERACT)
-            }
+            M::MineThrough { .. }
+            | M::AttackThrough { .. }
+            | M::UseThrough { .. }
+            | M::Break { .. }
+            | M::Use { .. }
+            | M::UseItem
+            | M::Attack(_)
+            | M::Swing
+            | M::Interact(_)
+            | M::Drop { .. } => e.alive() && !e.mode.has(crate::tag_bits::game_mode::NO_INTERACT),
             M::ControllerSave { .. } | M::HelmHeld { .. } => e.alive() && !e.mode.has(crate::tag_bits::game_mode::NO_INTERACT),
             M::GrabBody | M::TurnGrab(_) => e.alive() && !e.mode.has(crate::tag_bits::game_mode::NO_INTERACT),
             M::MenuMove { .. } | M::WriteSign { .. } => e.alive() && !e.mode.has(crate::tag_bits::game_mode::NO_INTERACT),
@@ -153,7 +178,23 @@ impl Server {
             log::debug!(target: "net", "refused {} from {}", crate::net::Message::kind(&msg), self.players[pi].identity.name);
             return;
         }
+        if self.players[pi]
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.route.is_some())
+            && matches!(msg, ToServer::Click { .. } | ToServer::Drag { .. } | ToServer::CreativeTake { .. })
+            && !self.validate_opening_menu(c, pi)
+        {
+            return;
+        }
         match msg {
+            ToServer::UseThrough { via, dim, frame, pos, part, sneak, by_face } => {
+                self.use_opening(c, pi, crate::opening::Target { via, dim, frame, pos, part }, sneak, by_face)
+            }
+            ToServer::AttackThrough { via, dim, target } => self.attack_opening(c, pi, via, dim, target),
+            ToServer::MineThrough { via, dim, frame, pos, part } => {
+                self.mine_opening(c, pi, crate::opening::Target { via, dim, frame, pos, part })
+            }
             ToServer::Join { name, key } => self.prepare_join(c, pi, name, key),
             ToServer::Ready => {
                 if let Some(arrival) = &mut self.players[pi].arrival {
@@ -161,6 +202,7 @@ impl Server {
                 }
             }
             ToServer::StartBreak { pos, part, frame } => {
+                self.players[pi].opening_mining = None;
                 let Some((r, entity)) = self.region(pi) else { return };
                 let request = ToClient::BreakRefused { frame, pos };
                 let Some((frame, pos, part, _)) = r.landed_as(c, frame, pos, part) else {
@@ -172,6 +214,7 @@ impl Server {
                 }
             }
             ToServer::StopBreak => {
+                self.players[pi].opening_mining = None;
                 if let Some((r, id)) = self.region(pi) {
                     r.stop_mining(id);
                 }
@@ -262,6 +305,17 @@ impl Server {
                     r.entities.set_slot(entity, off, main);
                 }
             }
+            ToServer::TransferExpected { token } => {
+                self.players[pi].expected_transfer = Some((token, self.tick));
+            }
+            ToServer::TransferAck { serial } => {
+                let p = &mut self.players[pi];
+                if p.pending_transfer == Some(serial) {
+                    p.pending_transfer = None;
+                    // Movement after the ack is already in destination coordinates.
+                    p.teleported = None;
+                }
+            }
             ToServer::Move { pos, vel, yaw, pitch, on_ground, pose, sprint, flying, jumped, frame } => {
                 if !pos.is_finite() || !vel.is_finite() {
                     return;
@@ -271,7 +325,7 @@ impl Server {
                 let on = frame.filter(|f| f.1.is_finite()).and_then(|(b, rel)| {
                     dim.entity_region_ref(b)
                         .and_then(|r| r.entities.get(b))
-                        .map(|e| (b, e.body_place().to_world(rel), rel))
+                        .map(|e| (b, e.body_place().to_world(rel), rel, e.body_place()))
                 });
                 let pos = on.map_or(pos, |o| o.1);
                 let place = on.map_or((None, pos), |o| (Some(o.0), o.2));
@@ -286,7 +340,12 @@ impl Server {
                 // Measured on what it rides, like a mob's: a lift going down under a jump isn't a
                 // fall. Getting on or off isn't a step.
                 let walked = if p.last_place.0 == place.0 { place.1 - p.last_place.1 } else { DVec3::ZERO };
+                // On the same body as at its last move: where it stood on it then is carried along.
+                let carried = on
+                    .filter(|o| p.last_place.0 == Some(o.0))
+                    .map(|o| (o.0, o.3.to_world(p.last_place.1)));
                 p.last_place = place;
+                let since_tick = std::mem::replace(&mut p.sensed, self.tick) != self.tick;
                 let Some((r, entity)) = self.region(pi) else { return };
                 let Some(e) = r.entities.get_mut(entity) else { return };
                 // On a mount it is where its seat is; only where it looks is its own.
@@ -301,6 +360,7 @@ impl Server {
                 let seen = crate::physics::ObservedCells { cells: super::space::CubeCells(&r.space.cubes), dry: &dry, bodies: &bodies };
                 let here = crate::physics::around(c, &seen, pos, dims.height, dims.half_width);
                 let Some(e) = r.entities.get_mut(entity) else { return };
+                let old = e.pos;
                 let splash = entity::splashes(e.in_liquid, here.in_liquid, -walked.y).then_some(e.pos);
                 let fell = entity::track_fall(&mut e.fall, walked.y, on_ground, here.in_liquid || here.climbing);
                 e.sprinting = sprint;
@@ -318,6 +378,9 @@ impl Server {
                 if let Some(amount) = fell.and_then(|f| r.fall_damage(0, c, entity, f)) {
                     r.damage(0, c, entity, &abi::Damage::new(amount, abi::damage_cause::FALL));
                 }
+                // Told now, and its events delivered before the next message is taken: what a mod
+                // makes of a crossing (a transfer) is done before the move after this one.
+                r.tell_step(c, entity, old, carried, since_tick);
             }
 
             ToServer::MountMove { pos, yaw, vel, on_ground } => {
@@ -415,7 +478,7 @@ impl Server {
                     }
                     Some(Some(false)) => {
                         for slot in self.hands(c, pi) {
-                            if self.place_or_use(c, pi, slot, frame, pos, part, face, look, hit, by_face) {
+                            if self.place_or_use(c, pi, slot, None, frame, pos, part, face, look, hit, by_face) {
                                 break;
                             }
                         }
@@ -536,10 +599,11 @@ impl Server {
             ToServer::Click { slot, button, shift } => {
                 let Server { players, dims, .. } = self;
                 let p = &mut players[pi];
-                if let (Some(m), Some(r)) = (&mut p.menu, dims[p.dim as usize].entity_region(p.entity))
-                    && !menu::out_of_reach(m, r, p.entity)
+                if let Some(m) = &mut p.menu
+                    && let Some(mut r) = menu::MenuRegions::resolve(dims, p.dim, p.entity, m.route)
+                    && (m.route.is_some() || !menu::out_of_reach(m, &r, p.entity))
                 {
-                    menu::click(m, r, c, p.entity, slot, button, shift);
+                    menu::click(m, &mut r, c, p.entity, slot, button, shift);
                 }
             }
             ToServer::MenuMove { window, moves } => {
@@ -547,10 +611,12 @@ impl Server {
                 let p = &mut players[pi];
                 if p.window == window
                     && moves.len() <= weft_abi::MAX_ITEM_MOVES
-                    && let (Some(m), Some(r)) = (&mut p.menu, dims[p.dim as usize].entity_region(p.entity))
-                    && !menu::out_of_reach(m, r, p.entity)
+                    && let Some(m) = &mut p.menu
+                    && let Some(mut r) = menu::MenuRegions::resolve(dims, p.dim, p.entity, m.route)
+                    // A menu reached through a surface has its block in another region.
+                    && !(m.route.is_none() && menu::out_of_reach(m, &r, p.entity))
                 {
-                    menu::move_items(m, r, c, p.entity, &moves);
+                    menu::move_items(m, &mut r, c, p.entity, &moves);
                 }
             }
             ToServer::CreativeTake { item, button } => {
@@ -561,8 +627,8 @@ impl Server {
                     .is_some_and(|e| e.mode.has(crate::tag_bits::game_mode::CREATIVE_INVENTORY));
                 let hot = button.wrapping_sub(menu::HOTBAR_SWAP);
                 if let (true, Some(m), true, true) = (creative, &mut p.menu, item != 0 && (item as usize) < c.items.len(), hot < 9) {
-                    if let Some(r) = dims[p.dim as usize].entity_region(p.entity) {
-                        menu::creative_to_hotbar(m, r, c, p.entity, hot as u32, item);
+                    if let Some(mut r) = menu::MenuRegions::resolve(dims, p.dim, p.entity, m.route) {
+                        menu::creative_to_hotbar(m, &mut r, c, p.entity, hot as u32, item);
                     }
                 } else if let (true, Some(m), true) = (creative, &mut p.menu, item != 0 && (item as usize) < c.items.len()) {
                     // Like vanilla: the same item adds one, anything else held is thrown away
@@ -580,10 +646,11 @@ impl Server {
             ToServer::Drag { slots, button } => {
                 let Server { players, dims, .. } = self;
                 let p = &mut players[pi];
-                if let (Some(m), Some(r)) = (&mut p.menu, dims[p.dim as usize].entity_region(p.entity))
-                    && !menu::out_of_reach(m, r, p.entity)
+                if let Some(m) = &mut p.menu
+                    && let Some(mut r) = menu::MenuRegions::resolve(dims, p.dim, p.entity, m.route)
+                    && (m.route.is_some() || !menu::out_of_reach(m, &r, p.entity))
                 {
-                    menu::drag(m, r, c, p.entity, &slots, button);
+                    menu::drag(m, &mut r, c, p.entity, &slots, button);
                 }
             }
             ToServer::WriteSign { window, lines } => {
@@ -736,6 +803,11 @@ impl Server {
                 let c = content();
                 let def = crate::config::by_name("core:view_distance").map(|id| &c.game.configs[id as usize]);
                 self.players[pi].view_radius = def.map_or(r as f64, |d| d.fit(r as f64)) as i32;
+            }
+            ToServer::SurfaceDistance(blocks) => {
+                self.players[pi].surface_distance = f64::from(blocks);
+                // What it is subscribed to follows at once, not at the next step it takes.
+                self.players[pi].sync_range = None;
             }
             ToServer::Gizmos(mut names) => {
                 names.retain(|n| n.len() <= 64);

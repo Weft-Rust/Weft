@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BinaryHeap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -21,6 +21,7 @@ use glam::{DVec3, IVec2, IVec3, Mat4};
 use rustc_hash::{FxHashMap, FxHashSet};
 use weft_abi::{BlockModel, FACE_DIRS, entry_kind as ek};
 
+use super::world_render::far_lod::FarTerrain;
 use crate::background;
 use crate::config;
 use crate::content::{Content, StateInfo, content};
@@ -43,6 +44,52 @@ enum BuiltTile {
 
 type TileResult = Result<BuiltTile, TileKey>;
 type SavedColumns = BTreeMap<(i32, i32), Arc<LodColumn>>;
+
+/// Saved column overrides travel with their world, shared by all its cameras and tile jobs.
+#[derive(Default)]
+pub(super) struct WorldColumns(Arc<SavedColumns>);
+
+impl WorldColumns {
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn apply(&mut self, all: bool, cols: &[LodColumn]) -> Vec<(i32, i32)> {
+        let mut changed = Vec::new();
+        if all && !self.0.is_empty() {
+            let retained: FxHashSet<_> = cols
+                .iter()
+                .filter(|c| c.top != u32::MAX)
+                .map(|c| (c.z, c.x))
+                .collect();
+            if self.0.keys().any(|k| !retained.contains(k)) {
+                Arc::make_mut(&mut self.0).retain(|&(z, x), _| {
+                    if retained.contains(&(z, x)) {
+                        true
+                    } else {
+                        changed.push((x, z));
+                        false
+                    }
+                });
+            }
+        }
+        for col in cols {
+            let key = (col.z, col.x);
+            let value = (col.top != u32::MAX).then_some(col);
+            if self.0.get(&key).map(Arc::as_ref) == value {
+                continue;
+            }
+            let map = Arc::make_mut(&mut self.0);
+            if let Some(value) = value {
+                map.insert(key, Arc::new(value.clone()));
+            } else {
+                map.remove(&key);
+            }
+            changed.push((col.x, col.z));
+        }
+        changed
+    }
+}
 
 /// Cells a tile side.
 pub const CELLS: i32 = 32;
@@ -68,6 +115,14 @@ const MAX_QUADS: usize = 48_000;
 const MAX_MODEL_BOXES: usize = 6;
 /// Time taken to dither between a parent tile and its four children.
 const LOD_FADE: Duration = Duration::from_millis(250);
+/// The finest level of the tiles that stand in for cubes yet to come (`LodView::fill`): a rough
+/// shape of the ground, soon replaced. At full detail they are the densest tiles there are, wanted
+/// all at once and for a moment.
+const FILL_LEVEL: u32 = 2;
+/// How long detail stays reduced after memory ran short before a finer level is tried again. It
+/// doubles each time memory runs short, up to the second value, and halves again while it holds:
+/// a machine that cannot hold more is asked seldom, and a passing shortage is over in seconds.
+const MEMORY_WAIT: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(64));
 /// Extra face records kept on the GPU when a tile leaves the selected tree (32 MiB).
 const SPARE_QUADS: usize = (32 << 20) / 16;
 /// After this far below the cave mouth the diffuse sky is gone.
@@ -136,6 +191,7 @@ impl LodJob {
 }
 
 struct TileTerrain {
+    far: OnceLock<FarTerrain>,
     forest: forest::Forest,
     cover: Option<cover::Cover>,
     description: Vec<i32>,
@@ -196,7 +252,10 @@ impl TileTerrain {
             .map(|f| f.reach[0] + 1)
             .max()
             .unwrap_or(1);
-        Some((Self { forest, cover, description, faces, ctm, signature: hash.finish(), stone, detail_margin }, atlases))
+        Some((
+            Self { far: OnceLock::new(), forest, cover, description, faces, ctm, signature: hash.finish(), stone, detail_margin },
+            atlases,
+        ))
     }
 
     fn far_description(&self, c: &Content, dim: u32, textures: &super::textures::GameTextures) -> Vec<i32> {
@@ -1260,12 +1319,16 @@ struct LodView {
     projection: Mat4,
     tiles_per_screen: f64,
     hide: i32,
+    /// How far the cubes reach once they have all come. Nearer than `hide` nothing is picked;
+    /// between the two the tiles stand in for cubes on their way, no finer than `FILL_LEVEL`.
+    fill: i32,
     reach: i32,
 }
 
 impl LodView {
     fn similar(self, other: Self) -> bool {
         self.hide == other.hide
+            && self.fill == other.fill
             && self.reach == other.reach
             && self.pos.distance_squared(other.pos) < 2.0 * 2.0
             && (self.tiles_per_screen - other.tiles_per_screen).abs() <= self.tiles_per_screen * 0.02
@@ -1311,8 +1374,9 @@ impl LodView {
 
 /// The client's distant terrain: which tiles to show, asking for missing ones, taking made ones.
 pub struct Lod {
-    /// The land's height at the camera's column, kept while it stays in it.
-    ground: Option<((u32, IVec2), i32)>,
+    /// The land's height at the camera's column and at that of where its view begins
+    /// (`Lod::update`), each kept while it stays in it.
+    ground: [Option<((u32, IVec2), i32)>; 2],
     jobs: Sender<LodJob>,
     done: (Sender<TileResult>, Receiver<TileResult>),
     dim: u32,
@@ -1327,6 +1391,10 @@ pub struct Lod {
     cache_misses: FxHashSet<TileKey>,
     memory_min_level: u32,
     memory_retry: Option<Instant>,
+    /// When the next finer level is let back in, or the wait is shortened, and the wait itself
+    /// (`MEMORY_WAIT`).
+    memory_ease: Option<Instant>,
+    memory_wait: Duration,
     generation: u64,
     pending: FxHashSet<TileKey>,
     /// Tiles wanted, coarse first then nearest, and the view that selected them.
@@ -1334,6 +1402,8 @@ pub struct Lod {
     wanted_at: Option<LodView>,
     // Ordinary-view tiles protected from eviction, and where they were last seen.
     remembered: FxHashMap<TileKey, DVec3>,
+    /// What the last selection needed: the rest of what is held is kept for other directions.
+    needed: FxHashSet<TileKey>,
     /// Ready or pending tiles requested exclusively for a magnified view.
     zoom_only: FxHashSet<TileKey>,
     zooming: bool,
@@ -1346,17 +1416,22 @@ pub struct Lod {
     half: i32,
     center: IVec2,
     mask_changed: bool,
-    /// What the server said of columns of `columns_dim`.
-    columns: Arc<SavedColumns>,
-    columns_dim: u32,
     edits: Arc<Vec<crate::server::area::AreaFill>>,
     edits_dim: u32,
+    covered_radius: i32,
+    mask_bounds: Option<((i32, i32), i32)>,
+    /// A bit per column of the mask: no cube of it is still to come or to be drawn.
+    settled: Vec<u32>,
+    /// How far the mask has followed the world's changed columns.
+    columns_seen: Option<(u64, u64)>,
     /// Made tiles to make again for columns that changed, shown as they are till then.
     stale: FxHashSet<TileKey>,
     /// A coarse tile and the complete finer cover sharing its dither.
     transitions: FxHashMap<TileKey, Fade>,
     solid: Vec<TileKey>,
     frontier: FxHashSet<TileKey>,
+    /// Whether the tiles shown cover all the last selection asked for, however coarsely.
+    whole: bool,
     hidden: bool,
 }
 
@@ -1380,7 +1455,7 @@ const MASK_MARGIN: i32 = 3;
 impl Lod {
     pub fn new(jobs: Sender<LodJob>, cache_dir: PathBuf, shader: Option<u64>) -> Lod {
         Lod {
-            ground: None,
+            ground: [None; 2],
             jobs,
             done: unbounded(),
             dim: u32::MAX,
@@ -1394,11 +1469,14 @@ impl Lod {
             cache_misses: FxHashSet::default(),
             memory_min_level: 0,
             memory_retry: None,
+            memory_ease: None,
+            memory_wait: MEMORY_WAIT.0,
             generation: 0,
             pending: FxHashSet::default(),
             wanted: Vec::new(),
             wanted_at: None,
             remembered: FxHashMap::default(),
+            needed: FxHashSet::default(),
             zoom_only: FxHashSet::default(),
             zooming: false,
             dirty: false,
@@ -1407,42 +1485,27 @@ impl Lod {
             half: 0,
             center: IVec2::ZERO,
             mask_changed: false,
-            columns: Arc::default(),
-            columns_dim: u32::MAX,
             edits: Arc::default(),
             edits_dim: u32::MAX,
+            covered_radius: 0,
+            mask_bounds: None,
+            settled: Vec::new(),
+            columns_seen: None,
             stale: FxHashSet::default(),
             transitions: FxHashMap::default(),
             solid: Vec::new(),
             frontier: FxHashSet::default(),
+            whole: false,
             hidden: false,
         }
     }
 
-    /// `ToClient::LodColumns`: tiles with those columns are made again.
-    pub fn set_columns(&mut self, dim: u32, all: bool, cols: &[LodColumn]) {
-        if all || dim != self.columns_dim {
-            self.columns = Arc::default();
-            self.columns_dim = dim;
-            // One still being made has the columns from before this, so it is made again too.
-            self.stale.extend(self.ready.keys().copied());
-            self.stale.extend(self.pending.iter().copied());
+    /// Rebuild tiles sampled from changed world columns, retaining their old mesh until ready.
+    pub(super) fn invalidate_columns(&mut self, changes: &[(i32, i32)]) {
+        if self.ready.is_empty() && self.pending.is_empty() {
+            return;
         }
-        let map = Arc::make_mut(&mut self.columns);
-        for col in cols {
-            let (x, z) = (col.x, col.z);
-            let new = (col.top != u32::MAX).then_some(col);
-            if map.get(&(z, x)).map(Arc::as_ref) == new {
-                continue;
-            }
-            if let Some(col) = new {
-                map.insert((z, x), Arc::new(col.clone()));
-            } else {
-                map.remove(&(z, x));
-            }
-            if all || self.ready.is_empty() && self.pending.is_empty() {
-                continue;
-            }
+        for &(x, z) in changes {
             for level in 0..=MAX_LEVEL {
                 let side = (CELLS as i64) << level;
                 let border = i64::from(sample_margin(level, self.terrain.as_deref().map_or(1, |t| t.detail_margin)));
@@ -1485,6 +1548,18 @@ impl Lod {
         Arc::make_mut(&mut self.edits).extend_from_slice(edits);
     }
 
+    /// Take the world's edits. Appending one copies the shared list, so a new pointer alone
+    /// does not mean that the tiles made with the edits before it are out of date.
+    fn follow_edits(&mut self, dim: u32, edits: &Arc<Vec<crate::server::area::AreaFill>>) {
+        if Arc::ptr_eq(edits, &self.edits) {
+            return;
+        }
+        let appended = dim == self.edits_dim && edits.starts_with(&self.edits);
+        let known = if appended { self.edits.len() } else { 0 };
+        self.set_edits(dim, !appended, &edits[known..]);
+        self.edits = edits.clone();
+    }
+
     pub fn reload(&mut self) {
         self.save_view();
         self.dim = u32::MAX;
@@ -1513,8 +1588,89 @@ impl Lod {
         cache::write_heights(&self.cache_dir, self.dim, self.seed, terrain.signature, ordinary.into_iter().chain(previous));
     }
 
-    pub fn columns_len(&self) -> usize {
-        self.columns.len()
+    pub(super) fn alignment(&self, look: DVec3) -> f64 {
+        self.wanted_at
+            .map_or(-1., |v| v.projection.row(3).truncate().as_dvec3().dot(look))
+    }
+
+    pub(super) fn dimension(&self) -> u32 {
+        self.dim
+    }
+
+    /// Whether the pictures of its forests are still being made: it shows no tiles until then.
+    pub(super) fn is_baking(&self) -> bool {
+        self.baking.is_some()
+    }
+
+    pub(super) fn eye(&self) -> Option<DVec3> {
+        self.wanted_at.map(|v| v.pos)
+    }
+
+    /// Whether it has the land its camera looks at to show: the dimension has distant terrain,
+    /// the view does not begin under the land, and tiles cover all it asks for.
+    pub(super) fn shows(&self) -> bool {
+        self.terrain.is_some() && self.baking.is_none() && self.wanted_at.is_some() && self.whole && !self.hidden
+    }
+
+    pub(super) fn another_view(&self) -> Self {
+        let mut view = Self::new(self.jobs.clone(), self.cache_dir.clone(), self.shader);
+        if self.baking.is_none() {
+            view.dim = self.dim;
+            view.seed = self.seed;
+            view.terrain = self.terrain.clone();
+            view.edits = self.edits.clone();
+            view.edits_dim = self.edits_dim;
+        }
+        view
+    }
+
+    /// Reuse finished geometry within the arriving camera's range. Selection, fades,
+    /// the full-resolution mask and pending jobs still belong to each observer.
+    pub(super) fn reuse_terrain(
+        &mut self,
+        gpu: &mut super::world_render::LodGpu,
+        other: &Self,
+        other_gpu: &super::world_render::LodGpu,
+        pos: DVec3,
+    ) {
+        if (self.dim, self.seed) != (other.dim, other.seed) {
+            return;
+        }
+        let center = glam::DVec2::new(pos.x, pos.z);
+        let reach = Self::distance() as f64;
+        for (&key, tile) in &other.ready {
+            if other.stale.contains(&key) || other.pending.contains(&key) || key.distance(center).0 > reach {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.ready.entry(key) {
+                if tile.far {
+                    let Some(shared) = other_gpu.far.get(&key) else { continue };
+                    let compatible = self
+                        .terrain
+                        .as_ref()
+                        .zip(other.terrain.as_ref())
+                        .is_some_and(|(target, source)| {
+                            Arc::ptr_eq(target, source)
+                                || target
+                                    .far
+                                    .get()
+                                    .is_some_and(|data| data.key == shared.terrain)
+                        });
+                    if !compatible {
+                        continue;
+                    }
+                    gpu.far.insert(key, shared.clone());
+                } else if !gpu.reuse_tile(key, other_gpu) {
+                    continue;
+                }
+                entry.insert(ReadyTile { last_used: self.generation, ..*tile });
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn invalidate_mask(&mut self) {
+        self.mask.clear();
     }
 
     /// Tiles asked for and not back yet.
@@ -1541,24 +1697,33 @@ impl Lod {
             * 16
     }
 
-    /// Picks, asks for and hands the renderer this frame's tiles. `view`: the view radius in
-    /// cubes (inside it the real cubes are drawn).
+    /// Picks, asks for and hands the renderer this frame's tiles, into `gpu_lod`, what the
+    /// camera's view holds of them. `view`: the view radius in cubes (inside it the real cubes
+    /// are drawn). `cubes_coming`: the cubes are loaded around this camera, so those within
+    /// `view` that have not come are on their way (`LodView::fill`); around another camera the
+    /// tiles are all there will be where the cubes end. `from`: where what the camera shows
+    /// begins, the camera itself unless it looks through an opening that is far before it: under
+    /// the land there, the tiles are left out.
     pub fn update(
         &mut self,
         gpu: &mut dyn weft_render::Backend,
         render: &mut super::world_render::WorldRenderer,
-        world: &mut super::world::ClientWorld,
+        gpu_lod: &mut super::world_render::LodGpu,
+        world: &super::world::ClientWorld,
         textures: &super::textures::GameTextures,
         seed: u64,
         camera: &super::world_render::Camera,
+        from: DVec3,
         frame: &weft_render::FrameInfo,
         early: &mut weft_render::CommandList,
         far_compute: Option<weft_render::PipelineId>,
         normal_fov: f32,
         view: i32,
+        cubes_coming: bool,
         upload_budget: Duration,
         animate: bool,
     ) {
+        self.follow_edits(world.dim, &world.parsed_edits);
         let cam = camera.pos;
         let c = content();
         let dim = world.dim;
@@ -1570,10 +1735,11 @@ impl Lod {
             self.cache_misses.clear();
             self.memory_min_level = 0;
             self.memory_retry = None;
+            self.memory_ease = None;
+            self.memory_wait = MEMORY_WAIT.0;
             for (key, _) in self.ready.drain() {
-                render.remove_lod(key);
+                render.remove_lod(gpu_lod, key);
             }
-            render.far_lod.invalidate_description(gpu);
             self.pending.clear();
             self.done = unbounded();
             self.stale.clear();
@@ -1585,19 +1751,18 @@ impl Lod {
             self.remembered.clear();
             self.zoom_only.clear();
             self.zooming = false;
-            self.ground = None;
+            self.ground = [None; 2];
+            self.whole = false;
             self.mask.clear();
-            render.lod_draw.clear();
-            render.lod_shadow_tiles.clear();
-            render.invalidate_lod_sun();
-            render.set_forest(gpu, Vec::new());
+            gpu_lod.draw.clear();
+            gpu_lod.shadow_tiles.clear();
+            gpu_lod.sun_stale = true;
+            render.set_forest(gpu, gpu_lod, Vec::new());
         }
-        render.far_lod.collect(gpu);
         if reach == 0 {
             self.dim = u32::MAX;
             self.terrain = None;
             self.baking = None;
-            world.take_changed_columns();
             return;
         }
         if world_changed {
@@ -1612,29 +1777,40 @@ impl Lod {
             }
         }
         if let Some(images) = self.baking.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            render.set_forest(gpu, images);
+            render.set_forest(gpu, gpu_lod, images);
             self.baking = None;
         }
         if self.terrain.is_none() {
-            world.take_changed_columns();
             return;
         }
 
-        self.update_mask(gpu, render, world, seed, cam, view);
-        let land = self.land_height(c, cam);
-        let hidden = land.is_some_and(|h| cam.y < (h - UNDERGROUND) as f64);
+        self.update_mask(gpu, render, gpu_lod, world, seed, cam, view);
+        let land = self.land_height(c, cam, 0);
+        // A view through an opening shows nothing nearer than the opening: its camera may stand
+        // far behind that, in the hill the opening looks out of.
+        let hidden = self
+            .land_height(c, from, 1)
+            .is_some_and(|h| from.y < (h - UNDERGROUND) as f64);
         // Above the loaded cubes the tiles also fill the middle of the view.
         let spill = self
             .terrain
             .as_deref()
             .map_or(0, |t| t.detail_margin.min(lod_face::DETAIL_PAD as i32));
-        let hide = if land.is_some_and(|h| cam.y > (h + view * 8) as f64) { 0 } else { (view / 2 * 16 - spill).max(0) };
-        render.lod_shadow_hole = hide;
+        // High above the land the tiles are the picture there, at full detail.
+        let above = land.is_some_and(|h| cam.y > (h + view * 8) as f64);
+        let hide = if above { 0 } else { (self.covered_radius - spill).max(0) };
+        let fill = match (above, cubes_coming) {
+            (true, _) => 0,
+            (false, true) => (view / 2 * 16 - spill).max(0),
+            (false, false) => hide,
+        };
+        gpu_lod.shadow_hole = hide;
         let upload_start = Instant::now();
         // An eased FOV can settle a few float steps below its target at high frame rates.
         let zooming = camera.fov < normal_fov - 0.01;
         let released = self.zooming && !zooming;
         self.zooming = zooming;
+        let far_compute = far_compute.filter(|_| render.far_lod.enabled());
         let mut far_built = 0;
         while self.baking.is_none()
             && let Ok(result) = self.done.1.try_recv()
@@ -1657,17 +1833,32 @@ impl Lod {
             }
             let tile = match result {
                 Ok(BuiltTile::Meshed(m)) => {
-                    if !render.upload_lod(gpu, textures, m.key, &m.quads, m.counts, m.y) {
+                    if !render.upload_lod(gpu, gpu_lod, textures, m.key, &m.quads, m.counts, m.y)
+                        && !(self.make_room(render, gpu_lod) && render.upload_lod(gpu, gpu_lod, textures, m.key, &m.quads, m.counts, m.y))
+                    {
                         self.memory_pressure(key);
                         break;
                     }
                     ReadyTile { y: m.y, quads: m.quads.len(), last_used: self.generation, far: false }
                 }
                 Ok(BuiltTile::Far(key)) => {
-                    far_built += 1;
-                    if !render.upload_far_lod(gpu, key) {
-                        self.memory_pressure(key);
-                        break;
+                    let (Some(compute), Some(terrain)) = (far_compute, self.terrain.clone()) else { continue };
+                    let data = terrain.far.get_or_init(|| {
+                        FarTerrain::new(dim, seed, terrain.signature, terrain.description.len(), terrain.far_description(c, dim, textures))
+                    });
+                    let acquired = render
+                        .acquire_far_tile(gpu, gpu_lod, early, compute, data, key)
+                        .or_else(|| {
+                            self.make_room(render, gpu_lod)
+                                .then(|| render.acquire_far_tile(gpu, gpu_lod, early, compute, data, key))
+                                .flatten()
+                        });
+                    match acquired {
+                        Some(created) => far_built += usize::from(created),
+                        None => {
+                            self.memory_pressure(key);
+                            break;
+                        }
                     }
                     // The height envelope is only a priority hint. Geometry stays on the GPU.
                     let y = land.unwrap_or(0);
@@ -1685,8 +1876,10 @@ impl Lod {
                 break;
             }
         }
+        if far_built != 0 {
+            early.push(weft_render::Cmd::Barrier);
+        }
         let viewport = (frame.width, frame.height);
-        let far_compute = far_compute.filter(|_| render.far_lod.enabled());
         let quality = config::by_name("core:lod_detail").map_or(4.0, config::get);
         let aspect = viewport.0.max(1) as f32 / viewport.1.max(1) as f32;
         let guard = super::world_render::Camera { fov: (camera.fov * 1.1).min(175.0), ..*camera };
@@ -1695,12 +1888,14 @@ impl Lod {
             projection: guard.proj(aspect) * guard.view(),
             tiles_per_screen: viewport.0.max(1) as f64 * viewport.1.max(1) as f64 / (CELLS as f64 * 24.0 / quality).powi(2),
             hide,
+            fill,
             reach,
         };
         if self.memory_retry.is_some_and(|t| t <= Instant::now()) {
             self.memory_retry = None;
             self.dirty = true;
         }
+        self.ease_memory(Instant::now());
         let changed = self.dirty
             || released
             || self
@@ -1736,12 +1931,14 @@ impl Lod {
             }
             let mut needed = self.pick(selection, heights, normal);
             if released {
-                self.release_zoom(|key| render.remove_lod(key));
+                self.release_zoom(|key| render.remove_lod(gpu_lod, key));
             }
             let mut next = Vec::new();
+            let mut whole = true;
             for &root in needed.iter().filter(|k| k.level == self.max_level) {
-                self.cover(root, &needed, &mut next);
+                whole &= self.cover(root, &needed, &mut next);
             }
+            self.whole = whole;
             if cut {
                 self.frontier.clear();
                 self.transitions.clear();
@@ -1758,19 +1955,20 @@ impl Lod {
                 needed.insert(parent);
                 needed.extend(&fade.fine);
             }
-            self.trim(&needed, render);
-            self.request(far_compute.is_some());
-            log::debug!(target: "load", "lod fov {:.2}, range {}, tiles {}, levels {}..{}, shown {} (finest {:?}), zoom-only resident {}, far GPU {}",
-                camera.fov, reach, self.wanted.len(), self.wanted.iter().map(|k| k.level).min().unwrap_or(0), self.max_level,
+            self.trim(&needed, render, gpu_lod);
+            self.needed = needed;
+            self.request(&world.lod_columns.0, far_compute.is_some());
+            log::debug!(target: "load", "lod fov {:.2}, range {}, hole {} of {}, tiles {}, levels {}..{}, shown {} (finest {:?}), zoom-only resident {}, far GPU {}",
+                camera.fov, reach, hide, view / 2 * 16, self.wanted.len(), self.wanted.iter().map(|k| k.level).min().unwrap_or(0), self.max_level,
                 self.frontier.len(), self.frontier.iter().map(|k| k.level).min(), self.zoom_only.iter().filter(|k| self.ready.contains_key(k)).count(),
                 self.frontier.iter().filter(|key| self.ready.get(key).is_some_and(|t| t.far)).count());
         }
         if changed || self.hidden != hidden {
-            render.invalidate_lod_sun();
-            render.lod_shadow_tiles.clear();
+            gpu_lod.sun_stale = true;
+            gpu_lod.shadow_tiles.clear();
             if !hidden {
-                render
-                    .lod_shadow_tiles
+                gpu_lod
+                    .shadow_tiles
                     .extend(self.frontier.iter().map(|&tile| (tile, 1.0)));
             }
         }
@@ -1779,17 +1977,44 @@ impl Lod {
             if self.transitions.values().all(|f| now - f.start >= LOD_FADE) {
                 self.transitions.clear();
             }
-            render.lod_draw.clear();
+            gpu_lod.draw.clear();
             if !hidden {
-                self.draw_frontier(now, &mut render.lod_draw);
+                self.draw_frontier(now, &mut gpu_lod.draw);
             }
         }
-        if let (Some(compute), Some(terrain)) = (far_compute, &self.terrain) {
-            render
-                .far_lod
-                .prepare(gpu, early, frame.slot, compute, terrain.description.len(), || terrain.far_description(c, dim, textures));
-        }
         render.release_empty_pages(gpu);
+    }
+
+    /// The tiles held that `needed` has no use for: kept for when the camera turns back. Half of
+    /// them, the longest unused first.
+    fn spare_tiles(&self, needed: &FxHashSet<TileKey>) -> Vec<TileKey> {
+        let mut spare: Vec<_> = self
+            .ready
+            .iter()
+            .filter(|(key, _)| !needed.contains(key))
+            .map(|(&key, tile)| (tile.last_used, key))
+            .collect();
+        spare.sort_unstable();
+        spare.truncate(spare.len().div_ceil(2));
+        spare.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Lets go of tiles kept for other directions so that one the view shows now can be held.
+    /// Turning gathers them from all around, and they count against the same memory: without
+    /// this the tile that did not fit was taken for memory run short (`memory_pressure`) while
+    /// most of what was held was not on screen. False when there was nothing to let go.
+    fn make_room(&mut self, render: &mut super::world_render::WorldRenderer, gpu_lod: &mut super::world_render::LodGpu) -> bool {
+        let spare = self.spare_tiles(&self.needed);
+        log::debug!(target: "alloc", "LOD memory is full: letting go of {} tiles kept for other directions", spare.len());
+        for &key in &spare {
+            self.ready.remove(&key);
+            self.remembered.remove(&key);
+            if !self.pending.contains(&key) {
+                self.zoom_only.remove(&key);
+            }
+            render.remove_lod(gpu_lod, key);
+        }
+        !spare.is_empty()
     }
 
     fn memory_pressure(&mut self, key: TileKey) {
@@ -1797,9 +2022,30 @@ impl Lod {
         self.memory_min_level = self
             .memory_min_level
             .max((key.level + 1).min(self.max_level));
-        self.memory_retry = Some(Instant::now() + Duration::from_secs(1));
+        let now = Instant::now();
+        self.memory_retry = Some(now + Duration::from_secs(1));
+        self.memory_ease = Some(now + self.memory_wait);
+        self.memory_wait = (self.memory_wait * 2).min(MEMORY_WAIT.1);
         self.remembered.clear();
         self.dirty = true;
+    }
+
+    /// Lets detail come back after memory ran short: a level finer each time the wait has passed
+    /// with nothing refused. What ran short may have been a moment's worth (the tiles of every
+    /// direction kept while cubes were slow to come), and nothing else would lower the level
+    /// again short of leaving the world.
+    fn ease_memory(&mut self, now: Instant) {
+        if self.memory_retry.is_some() || self.memory_ease.is_none_or(|t| t > now) {
+            return;
+        }
+        if self.memory_min_level > 0 {
+            self.memory_min_level -= 1;
+            self.memory_ease = Some(now + self.memory_wait);
+            self.dirty = true;
+        } else {
+            self.memory_wait = (self.memory_wait / 2).max(MEMORY_WAIT.0);
+            self.memory_ease = (self.memory_wait > MEMORY_WAIT.0).then(|| now + self.memory_wait);
+        }
     }
 
     fn change_frontier(&mut self, next: FxHashSet<TileKey>, now: Instant) {
@@ -1904,7 +2150,12 @@ impl Lod {
         }
     }
 
-    fn trim(&mut self, needed: &FxHashSet<TileKey>, render: &mut super::world_render::WorldRenderer) {
+    fn trim(
+        &mut self,
+        needed: &FxHashSet<TileKey>,
+        render: &mut super::world_render::WorldRenderer,
+        gpu_lod: &mut super::world_render::LodGpu,
+    ) {
         self.generation += 1;
         let mut spare = Vec::new();
         let mut quads = 0;
@@ -1928,7 +2179,7 @@ impl Lod {
             if !self.pending.contains(&key) {
                 self.zoom_only.remove(&key);
             }
-            render.remove_lod(key);
+            render.remove_lod(gpu_lod, key);
             quads -= size;
             count -= 1;
             if count <= limit && quads <= SPARE_QUADS {
@@ -1947,16 +2198,16 @@ impl Lod {
         });
     }
 
-    /// How high the land is at the camera's column.
-    fn land_height(&mut self, c: &Content, cam: DVec3) -> Option<i32> {
-        let at = IVec2::new(cam.x.floor() as i32, cam.z.floor() as i32);
-        if self.ground.is_none_or(|g| g.0 != (self.dim, at)) {
+    /// How high the land is at the column of `pos`, kept in `slot` of `ground`.
+    fn land_height(&mut self, c: &Content, pos: DVec3, slot: usize) -> Option<i32> {
+        let at = IVec2::new(pos.x.floor() as i32, pos.z.floor() as i32);
+        if self.ground[slot].is_none_or(|g| g.0 != (self.dim, at)) {
             let height = c.dims[self.dim as usize]
                 .column(self.seed, at.x, at.y)
                 .map_or(i32::MIN, |col| col.height);
-            self.ground = Some(((self.dim, at), height));
+            self.ground[slot] = Some(((self.dim, at), height));
         }
-        self.ground.map(|g| g.1).filter(|&h| h != i32::MIN)
+        self.ground[slot].map(|g| g.1).filter(|&h| h != i32::MIN)
     }
 
     /// Every possible ground-mask lookup for this tile, including the neighbor across a wall,
@@ -2027,27 +2278,40 @@ impl Lod {
         &mut self,
         gpu: &mut dyn weft_render::Backend,
         render: &mut super::world_render::WorldRenderer,
-        world: &mut super::world::ClientWorld,
+        gpu_lod: &mut super::world_render::LodGpu,
+        world: &super::world::ClientWorld,
         seed: u64,
         cam: DVec3,
         view: i32,
     ) {
         let half = view + MASK_MARGIN;
         let w = 2 * half + 1;
-        let center = IVec2::new((cam.x / 16.0).floor() as i32, (cam.z / 16.0).floor() as i32);
+        let cube = crate::world::cube_of(cam.floor().as_ivec3());
+        let center = IVec2::new(cube.x, cube.z);
         let slot = |col: IVec2| (col.y.rem_euclid(w) * w + col.x.rem_euclid(w)) as usize;
         let words = ((w * w) as usize).div_ceil(32);
-        let (low, high) = world.lod_range();
+        // The terrain worker's view moves a little after the camera does. The mask follows the
+        // camera itself and the cubes that are here now.
+        let observer = crate::world::View::over_terrain(cube, view, |p| {
+            world
+                .cube(p)
+                .is_some_and(|c| c.uniform_state() == Some(crate::content::AIR))
+        });
+        let range = observer.loaded_y(&content().dims[world.dim as usize]);
+        let (low, high) = range;
         let layers = (high.saturating_sub(low).saturating_add(1).max(0) as usize).div_ceil(32);
         let header = 2 * words;
         let info = [low as u32, layers as u32];
-        let changed = world.take_changed_columns();
-        let world = &*world;
-        let set = |mask: &mut Vec<u32>, col: IVec2| {
+        let resettled = std::cell::Cell::new(false);
+        let set = |mask: &mut Vec<u32>, settled: &mut Vec<u32>, col: IVec2| {
             let i = slot(col);
             let bit = 1u32 << (i % 32);
-            let ground = world.column_shown(col, seed, true);
-            let surface = world.column_shown(col, seed, false);
+            let ground = world.column_shown_in(col, seed, true, range, cube.y);
+            let surface = world.column_shown_in(col, seed, false, range, cube.y);
+            let waits = !(ground && surface) && !world.column_settled_in(col, range, cube.y);
+            let old = settled[i / 32];
+            settled[i / 32] = if waits { old & !bit } else { old | bit };
+            resettled.set(resettled.get() || old != settled[i / 32]);
             let mut changed = false;
             for (part, shown) in [(0, ground), (1, surface)] {
                 let word = part * words + i / 32;
@@ -2072,15 +2336,24 @@ impl Lod {
             changed
         };
         let inside = |col: IVec2, at: IVec2| (col - at).abs().max_element() <= half;
-        if half != self.half || self.mask.get(header..header + info.len()) != Some(&info) {
+        let moved = center != self.center;
+        let changes = world.changed_columns();
+        let behind = changes.since(self.columns_seen);
+        if behind.is_none()
+            || half != self.half
+            || self.mask.get(header..header + info.len()) != Some(&info)
+            || self.mask_bounds != Some((range, cube.y))
+        {
+            self.mask_bounds = Some((range, cube.y));
             self.half = half;
             self.mask = vec![0; header + info.len() + (w * w) as usize * layers];
             self.mask[header..header + info.len()].copy_from_slice(&info);
+            self.settled = vec![0; words];
             self.center = center;
             for z in -half..=half {
                 for x in -half..=half {
                     let col = center + IVec2::new(x, z);
-                    set(&mut self.mask, col);
+                    set(&mut self.mask, &mut self.settled, col);
                 }
             }
             self.mask_changed = true;
@@ -2091,20 +2364,32 @@ impl Lod {
                 for x in -half..=half {
                     let col = center + IVec2::new(x, z);
                     if !inside(col, old) {
-                        self.mask_changed |= set(&mut self.mask, col);
+                        self.mask_changed |= set(&mut self.mask, &mut self.settled, col);
                     }
                 }
             }
         }
-        for col in changed {
+        for col in behind.into_iter().flatten() {
             if inside(col, center) {
-                self.mask_changed |= set(&mut self.mask, col);
+                self.mask_changed |= set(&mut self.mask, &mut self.settled, col);
             }
         }
-        render.lod_half = half as u32;
+        if moved || self.mask_changed || resettled.get() {
+            // The view radius can greatly exceed the cubes that have come so far (on entering a
+            // world, or flying fast). Drop inner LOD tiles only as far as the columns have their
+            // cubes (`covered_rings`): one that shows all it ever will (a deep sea) does not hold
+            // them.
+            let full = |x, z| {
+                let i = slot(center + IVec2::new(x, z));
+                self.settled[i / 32] & (1 << (i % 32)) != 0
+            };
+            self.covered_radius = covered_rings(view / 2, full) * 16;
+        }
+        self.columns_seen = Some(changes.end());
+        gpu_lod.half = half as u32;
         if self.mask_changed {
             self.mask_changed = false;
-            render.set_lod_mask(gpu, &self.mask);
+            render.set_lod_mask(gpu, gpu_lod, &self.mask);
         }
     }
 
@@ -2123,7 +2408,7 @@ impl Lod {
             near <= reach && far >= view.hide as f64
         };
         let priority = |key: TileKey| {
-            if key.level <= self.memory_min_level {
+            if key.level <= self.memory_min_level || key.level <= FILL_LEVEL && key.distance(p).1 <= view.fill as f64 {
                 return None;
             }
             let (low, high) = self
@@ -2286,12 +2571,11 @@ impl Lod {
     }
 
     /// Asks for the nearest wanted tiles not made yet, or made before columns changed.
-    fn request(&mut self, far: bool) {
+    fn request(&mut self, columns: &Arc<SavedColumns>, far: bool) {
         if self.memory_retry.is_some() {
             return;
         }
         let Some(terrain) = &self.terrain else { return };
-        let columns = (self.columns_dim == self.dim).then_some(&self.columns);
         let edits = (self.edits_dim == self.dim).then_some(&self.edits);
         // Released zoom jobs may finish, but no longer occupy ordinary request slots.
         let retired = if self.zooming { 0 } else { self.zoom_only.len() };
@@ -2312,13 +2596,13 @@ impl Lod {
                 self.zoom_only.insert(key);
             }
             let (dim, seed) = (self.dim, self.seed);
-            let (done, terrain, columns) = (self.done.0.clone(), terrain.clone(), columns.cloned());
+            let (done, terrain, columns) = (self.done.0.clone(), terrain.clone(), columns.clone());
             let edits = edits.cloned();
             let dir = self.cache_dir.clone();
             let jobs = self.jobs.clone();
             let probe = !again && key.level < self.max_level && self.cached_heights.contains_key(&key) && !self.cache_misses.contains(&key);
             background().spawn(move || {
-                let (columns, column_hash) = tile_columns(key, columns.as_deref(), terrain.detail_margin);
+                let (columns, column_hash) = tile_columns(key, Some(&columns), terrain.detail_margin);
                 let edits: Vec<_> = edits
                     .iter()
                     .flat_map(|edits| edits.iter())
@@ -2382,6 +2666,25 @@ fn tile_columns(key: TileKey, saved: Option<&SavedColumns>, detail_margin: i32) 
     (columns, hash.finish())
 }
 
+/// How many rings of columns around the middle one have their cubes, out of `rings`, `full`
+/// telling it of a column by its place from the middle. A few that wait do not end it: one column
+/// slow to come would otherwise bring the tiles of the whole middle back for the moment it takes,
+/// and the cubes around it hide the gap it leaves. The middle column itself has to be there.
+fn covered_rings(rings: i32, full: impl Fn(i32, i32) -> bool) -> i32 {
+    let mut waiting = 0;
+    (0..=rings)
+        .take_while(|&r| {
+            // The sides of the ring without its corners twice.
+            let ring = (-r..=r)
+                .flat_map(|i| [(i, -r), (i, r)])
+                .chain((1 - r..r).flat_map(|i| [(-r, i), (r, i)]));
+            waiting += ring.filter(|&(x, z)| !full(x, z)).count() / if r == 0 { 2 } else { 1 };
+            waiting <= ((2 * r + 1) * (2 * r + 1) / 32) as usize
+        })
+        .last()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2399,6 +2702,7 @@ mod tests {
             projection: camera.proj(16.0 / 9.0) * camera.view(),
             tiles_per_screen: height as f64 * height as f64 * (16.0 / 9.0) / (CELLS as f64 * 6.0).powi(2),
             hide: 64,
+            fill: 64,
             reach,
         }
     }
@@ -2521,6 +2825,108 @@ mod tests {
         let mut shown = Vec::new();
         assert!(lod.cover(fine.parent(), &needed, &mut shown));
         assert_eq!(shown, [fine.parent()]);
+    }
+
+    #[test]
+    fn detail_comes_back_after_memory_ran_short() {
+        let view = selection(70.0, 1080, 4096);
+        let heights = (0.0, 256.0);
+        let mut lod = Lod::new(unbounded().0, PathBuf::new(), None);
+        settle(&mut lod, view, heights);
+        let fine = lod.wanted.iter().find(|k| k.level == 0).copied().unwrap();
+        lod.memory_pressure(fine);
+        lod.memory_pressure(fine.parent());
+        assert_eq!(lod.memory_min_level, 2);
+        let later = |seconds| Instant::now() + Duration::from_secs(seconds);
+        // Not while requests are held back, and not before the wait has passed.
+        lod.ease_memory(later(3600));
+        assert_eq!(lod.memory_min_level, 2);
+        lod.memory_retry = None;
+        lod.ease_memory(later(1));
+        assert_eq!(lod.memory_min_level, 2);
+        // A level at a time, each after the wait, which two shortages have made longer.
+        lod.ease_memory(later(100));
+        assert_eq!(lod.memory_min_level, 1);
+        lod.ease_memory(later(101));
+        assert_eq!(lod.memory_min_level, 1);
+        lod.ease_memory(later(200));
+        assert_eq!(lod.memory_min_level, 0);
+        lod.pick(view, heights, None);
+        assert!(lod.wanted.contains(&fine));
+        // And the wait shortens again while memory holds.
+        assert_eq!(lod.memory_wait, MEMORY_WAIT.0 * 4);
+        lod.ease_memory(later(300));
+        lod.ease_memory(later(400));
+        assert_eq!((lod.memory_wait, lod.memory_ease), (MEMORY_WAIT.0, None));
+    }
+
+    #[test]
+    fn tiles_standing_in_for_cubes_stay_coarse() {
+        let heights = (0.0, 256.0);
+        let usual = selection(70.0, 1080, 4096);
+        let p = glam::DVec2::new(usual.pos.x, usual.pos.z);
+        let within = |key: &TileKey, radius: f64| key.distance(p).1 <= radius;
+
+        // The cubes have not come: the tiles reach to the camera, and stay coarse as far as the
+        // cubes will reach.
+        let mut lod = Lod::new(unbounded().0, PathBuf::new(), None);
+        let waiting = LodView { hide: 0, fill: 512, ..usual };
+        settle(&mut lod, waiting, heights);
+        assert!(lod.wanted.iter().any(|key| within(key, 512.0)));
+        // Finer ones only where a tile reaching past the cubes was split: at the rim.
+        let fine = lod
+            .wanted
+            .iter()
+            .filter(|key| within(key, 512.0) && key.level < FILL_LEVEL);
+        assert!(fine.clone().all(|key| !within(&key.parent(), 512.0)));
+        assert!(fine.count() * 4 < lod.wanted.len());
+        assert!(lod.wanted.iter().any(|key| key.level == 0));
+        let filled = lod.wanted.len();
+
+        // And they take no more tiles than the view does with its cubes there.
+        let mut lod = Lod::new(unbounded().0, PathBuf::new(), None);
+        settle(&mut lod, LodView { hide: 512, fill: 512, ..usual }, heights);
+        assert!(filled <= lod.wanted.len() * 5 / 4, "{filled} tiles against {}", lod.wanted.len());
+    }
+
+    #[test]
+    fn a_few_columns_slow_to_come_do_not_bring_the_middle_tiles_back() {
+        assert_eq!(covered_rings(16, |_, _| true), 16);
+        assert_eq!(covered_rings(16, |_, _| false), 0);
+        // One straggler well out, and one beside the camera.
+        assert_eq!(covered_rings(16, |x, z| (x, z) != (9, -3)), 16);
+        assert_eq!(covered_rings(16, |x, z| (x, z) != (1, 0)), 0);
+        // The camera's own column.
+        assert_eq!(covered_rings(16, |x, z| (x, z) != (0, 0)), 0);
+        // A side of the view not come yet stops it there.
+        assert_eq!(covered_rings(16, |x, _| x < 8), 7);
+    }
+
+    #[test]
+    fn tiles_kept_for_other_directions_are_the_ones_let_go() {
+        let mut lod = Lod::new(unbounded().0, PathBuf::new(), None);
+        let view = selection(70.0, 1080, 4096);
+        let heights = (0.0, 256.0);
+        settle(&mut lod, view, heights);
+        let ahead = lod.pick(view, heights, None);
+        let back = LodView { projection: view.projection * Mat4::from_rotation_y(std::f32::consts::PI), ..view };
+        settle(&mut lod, back, heights);
+        let behind = lod.pick(back, heights, None);
+        let kept: FxHashSet<_> = lod
+            .ready
+            .keys()
+            .filter(|key| !behind.contains(key))
+            .copied()
+            .collect();
+        assert!(ahead.iter().any(|key| kept.contains(key)));
+        // None of what the view needs now, and half of the rest at a time.
+        let spare = lod.spare_tiles(&behind);
+        assert!(spare.iter().all(|key| kept.contains(key)));
+        assert_eq!(spare.len(), kept.len().div_ceil(2));
+        assert!(
+            lod.spare_tiles(&lod.ready.keys().copied().collect())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2681,5 +3087,33 @@ mod tests {
             assert_eq!((r[0] >> lod_face::EXTRUDE_SHIFT) & 1, 0);
             assert_eq!((r[2] >> lod_face::HALF_SHIFT) & lod_face::EDGE_MASK, 3);
         }
+    }
+
+    #[test]
+    fn appended_edit_remakes_only_the_tiles_it_meets() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let c = crate::content::freeze(vec![], vec![], "", &assets).unwrap();
+        let edit = |id: u32, x: i32| crate::server::area::AreaFill::parse(&c, &format!("{id} core:air ball:{x},30,8,1||")).unwrap();
+        let near = TileKey { level: 0, x: 0, z: 0 };
+        let far = TileKey { level: 0, x: 40, z: 0 };
+        let mut lod = Lod::new(unbounded().0, PathBuf::new(), None);
+        lod.ready.insert(near, ReadyTile::default());
+        lod.pending.insert(far);
+
+        // The world keeps the list behind an `Arc` this view also holds, as `ClientWorld` does.
+        let mut world = Arc::new(vec![edit(1, far.origin().x + 8)]);
+        lod.follow_edits(0, &world);
+        lod.stale.clear();
+        Arc::make_mut(&mut world).push(edit(2, 8));
+        lod.follow_edits(0, &world);
+        assert_eq!(lod.stale, FxHashSet::from_iter([near]), "an appended edit reaches the tiles it meets and no others");
+        assert!(Arc::ptr_eq(&lod.edits, &world));
+
+        lod.stale.clear();
+        lod.follow_edits(0, &Arc::new(vec![edit(1, 8)]));
+        assert_eq!(lod.stale, FxHashSet::from_iter([near, far]), "a replaced list makes every tile again");
+        lod.stale.clear();
+        lod.follow_edits(1, &Arc::new(vec![edit(1, 8)]));
+        assert_eq!(lod.stale.len(), 2, "so does the same list in another dimension");
     }
 }

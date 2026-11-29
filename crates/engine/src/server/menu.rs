@@ -37,7 +37,55 @@ pub struct SlotRef {
     pub group: &'static GroupDef,
 }
 
+/// The player and the container can reside in different simulation regions.
+pub struct MenuRegions<'a> {
+    player: &'a mut Dim,
+    remote: Option<&'a mut Dim>,
+}
+
+impl<'a> MenuRegions<'a> {
+    pub(super) fn resolve(dims: &'a mut [super::DimSet], source: u32, player: u64, route: Option<super::opening::Route>) -> Option<Self> {
+        let src = source as usize;
+        let a = dims
+            .get(src)?
+            .regions
+            .iter()
+            .position(|r| r.entities.get(player).is_some())?;
+        if let Some(route) = route {
+            let dst = route.target.dim as usize;
+            let b = super::opening::region_of(dims.get(dst)?, route.target.frame, route.target.pos)?;
+            if dst != src {
+                let [s, t] = dims.get_disjoint_mut([src, dst]).ok()?;
+                return Some(Self { player: &mut s.regions[a], remote: Some(&mut t.regions[b]) });
+            }
+            if a != b {
+                let [s, t] = dims[src].regions.get_disjoint_mut([a, b]).ok()?;
+                return Some(Self { player: s, remote: Some(t) });
+            }
+        }
+        Some(Self { player: &mut dims[src].regions[a], remote: None })
+    }
+    pub(super) fn owner(&self) -> &Dim {
+        self.remote.as_deref().unwrap_or(self.player)
+    }
+    fn owner_mut(&mut self) -> &mut Dim {
+        self.remote.as_deref_mut().unwrap_or(self.player)
+    }
+}
+impl std::ops::Deref for MenuRegions<'_> {
+    type Target = Dim;
+    fn deref(&self) -> &Dim {
+        self.player
+    }
+}
+impl std::ops::DerefMut for MenuRegions<'_> {
+    fn deref_mut(&mut self) -> &mut Dim {
+        self.player
+    }
+}
+
 pub struct OpenMenu {
+    pub(super) route: Option<super::opening::Route>,
     /// Opened by using a block, so it closes when the player walks away. A mod opening it from
     /// code (a remote terminal) means it to work from anywhere.
     pub on_block: bool,
@@ -55,18 +103,18 @@ pub struct OpenMenu {
 }
 
 /// What `MenuCtx` pointers handed to mods point at.
-pub struct MenuCall {
+pub struct MenuCall<'a> {
     pub menu: *mut OpenMenu,
-    pub dim: *mut Dim,
+    dim: *mut MenuRegions<'a>,
     pub player: u64,
 }
 
-impl MenuCall {
+impl<'a> MenuCall<'a> {
     fn m(&self) -> &mut OpenMenu {
         unsafe { &mut *self.menu }
     }
 
-    fn d(&self) -> &mut Dim {
+    fn d(&self) -> &mut MenuRegions<'a> {
         unsafe { &mut *self.dim }
     }
 
@@ -98,7 +146,7 @@ impl OpenMenu {
     }
 }
 
-fn get(m: &OpenMenu, dim: &Dim, player: u64, slot: u32) -> ItemStack {
+fn get(m: &OpenMenu, dim: &MenuRegions, player: u64, slot: u32) -> ItemStack {
     if slot == abi::MENU_CURSOR {
         return m.cursor;
     }
@@ -108,11 +156,11 @@ fn get(m: &OpenMenu, dim: &Dim, player: u64, slot: u32) -> ItemStack {
         Owner::Temp => m.temp.get(r.index as usize).copied().unwrap_or_default(),
         Owner::Trash => trash(dim, c, player),
         Owner::Player => holder::get(dim, c, Inv::own(At::Entity(player)), r.index),
-        Owner::On(inv) => holder::get(dim, c, inv, r.index),
+        Owner::On(inv) => holder::get(dim.owner(), c, inv, r.index),
     }
 }
 
-fn set(m: &mut OpenMenu, dim: &mut Dim, player: u64, slot: u32, stack: ItemStack) {
+fn set(m: &mut OpenMenu, dim: &mut MenuRegions, player: u64, slot: u32, stack: ItemStack) {
     let stack = if stack.count == 0 { ItemStack::EMPTY } else { stack };
     if slot == abi::MENU_CURSOR {
         let c = crate::content::content();
@@ -128,7 +176,7 @@ fn set(m: &mut OpenMenu, dim: &mut Dim, player: u64, slot: u32, stack: ItemStack
         }
         Owner::Trash => set_trash(dim, crate::content::content(), player, stack),
         Owner::Player => dim.entities.set_slot(player, r.index, stack),
-        Owner::On(inv) => holder::set(dim, crate::content::content(), inv, r.index, stack),
+        Owner::On(inv) => holder::set(dim.owner_mut(), crate::content::content(), inv, r.index, stack),
     }
 }
 
@@ -158,7 +206,7 @@ fn trash(dim: &Dim, c: &Content, player: u64) -> ItemStack {
 
 fn call(
     m: &mut OpenMenu,
-    dim: &mut Dim,
+    dim: &mut MenuRegions,
     c: &Content,
     player: u64,
     slot: u32,
@@ -170,7 +218,7 @@ fn call(
 /// `call` telling `times` (`abi::MenuArgs::times`).
 fn call_times(
     m: &mut OpenMenu,
-    dim: &mut Dim,
+    dim: &mut MenuRegions,
     c: &Content,
     player: u64,
     slot: u32,
@@ -185,23 +233,23 @@ fn call_times(
         Some(Inv { at: At::Block(id), storage }) => abi::Holder { storage, ..abi::Holder::block_id(id) },
         Some(Inv { at: At::Stack { entity, slot }, storage }) => abi::Holder { storage, ..abi::Holder::held(entity, slot) },
     };
-    let mut call = MenuCall { menu: m as *mut OpenMenu, dim: dim as *mut Dim, player };
-    let frame = dim.entities.owner_frame(m.owner());
-    let mut ctx = abi::WorldCtx { region: (dim as *mut Dim).cast(), frame };
+    let mut call = MenuCall { menu: m as *mut OpenMenu, dim: dim as *mut MenuRegions, player };
+    let frame = dim.owner().entities.owner_frame(m.owner());
+    let mut ctx = abi::WorldCtx { region: (dim.owner_mut() as *mut Dim).cast(), frame };
     let mut args = abi::MenuArgs { world: &mut ctx, menu: &mut call as *mut MenuCall as *mut abi::MenuCtx, player, owner, slot, times };
     host::invoke(by, cb, &mut args);
 }
 
 /// Resolves each group against the inventories shown in this menu.
-fn slots(dim: &Dim, c: &'static Content, kind: u32, on: Option<Inv>, player: u64) -> Vec<SlotRef> {
+fn slots(dim: &MenuRegions, c: &'static Content, kind: u32, on: Option<Inv>, player: u64) -> Vec<SlotRef> {
     use abi::slot_owner as so;
     let def = &c.game.menus[kind as usize];
     let layout = &c.game.player_layout;
     let mut out = Vec::new();
     let holder = Owner::On(on.unwrap_or(Inv::own(At::Entity(0))));
-    let holder_len = on.map_or(0, |inv| holder::len(dim, c, inv));
+    let holder_len = on.map_or(0, |inv| holder::len(dim.owner(), c, inv));
     let player_len = holder::len(dim, c, Inv::own(At::Entity(player)));
-    let worn = worn_on(dim, c, on);
+    let worn = worn_on(dim.owner(), c, on);
     let mut add = |g: &'static GroupDef| {
         let (owner, first) = match (g.owner, worn) {
             _ if g.flags & sf::TRASH != 0 => (Owner::Trash, 0),
@@ -244,13 +292,14 @@ fn worn_on(dim: &Dim, c: &Content, on: Option<Inv>) -> Option<u32> {
     (!w.is_empty()).then_some(w.start)
 }
 
-pub fn open(dim: &mut Dim, c: &'static Content, player: u64, kind: u32, on: Option<Inv>) -> OpenMenu {
+pub fn open(dim: &mut MenuRegions, c: &'static Content, player: u64, kind: u32, on: Option<Inv>) -> OpenMenu {
     let def = &c.game.menus[kind as usize];
     let held_item = match on.map(|inv| inv.at) {
-        Some(At::Stack { entity, slot }) => holder::get(dim, c, Inv::own(At::Entity(entity)), slot).item,
+        Some(At::Stack { entity, slot }) => holder::get(dim.owner(), c, Inv::own(At::Entity(entity)), slot).item,
         _ => 0,
     };
     let mut m = OpenMenu {
+        route: None,
         on_block: false,
         kind,
         on,
@@ -289,7 +338,7 @@ pub fn out_of_reach(m: &OpenMenu, dim: &Dim, player: u64) -> bool {
     false
 }
 
-pub fn tick(m: &mut OpenMenu, dim: &mut Dim, c: &Content, player: u64) {
+pub fn tick(m: &mut OpenMenu, dim: &mut MenuRegions, c: &Content, player: u64) {
     call(m, dim, c, player, 0, |d| d.on_tick);
 }
 
@@ -334,17 +383,17 @@ fn takeable(s: &SlotRef) -> bool {
     holder::takeable(s.flags)
 }
 
-fn live_slot(m: &OpenMenu, dim: &Dim, c: &Content, player: u64, slot: &SlotRef) -> bool {
+fn live_slot(m: &OpenMenu, dim: &MenuRegions, c: &Content, player: u64, slot: &SlotRef) -> bool {
     let len = match slot.owner {
         Owner::Temp => m.temp.len() as u32,
         Owner::Player => holder::len(dim, c, Inv::own(At::Entity(player))),
-        Owner::On(inv) => holder::len(dim, c, inv),
+        Owner::On(inv) => holder::len(dim.owner(), c, inv),
         Owner::Trash => 0,
     };
     slot.index < len
 }
 
-pub fn move_items(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, moves: &[abi::ItemMove<u32>]) -> bool {
+pub fn move_items(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, moves: &[abi::ItemMove<u32>]) -> bool {
     let crafting_result = grid_of(c, m).map(|g| g.out);
     let mut aliases = rustc_hash::FxHashMap::default();
     let mut outputs = Vec::new();
@@ -399,7 +448,7 @@ pub fn move_items(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: 
 
 fn apply_slot_changes(
     m: &mut OpenMenu,
-    dim: &mut Dim,
+    dim: &mut MenuRegions,
     c: &'static Content,
     player: u64,
     mut changes: Vec<(u32, ItemStack)>,
@@ -432,7 +481,7 @@ const CONTAINER_MB: u32 = 1000;
 
 /// A click on a liquid slot with a container on the cursor: a full one pours into it, an empty
 /// one fills from it, a bucket at a time.
-fn liquid_click(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slot: u32) {
+fn liquid_click(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slot: u32) {
     let (Some(s), cursor) = (m.slots.get(slot as usize).copied(), m.cursor) else { return };
     if cursor.is_empty() || s.flags & sf::LOCKED != 0 {
         return;
@@ -501,7 +550,7 @@ pub const WHEEL_UP: u8 = 19;
 pub const WHEEL_DOWN: u8 = 20;
 
 /// Sorts each selected storage group independently, skipping locked slots inside it.
-fn sort(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slot: u32) {
+fn sort(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slot: u32) {
     let sortable = |s: &SlotRef| s.flags & sf::ALLOW_SORTING != 0;
     let on = m
         .slots
@@ -531,7 +580,7 @@ fn sort(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slot:
     }
 }
 
-fn sort_group(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slots: Vec<u32>) {
+fn sort_group(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slots: Vec<u32>) {
     let Some(&first) = slots.first() else { return };
     if !slots
         .iter()
@@ -576,7 +625,7 @@ fn sort_group(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64,
 
 /// A creative player's number key over an entry: a full stack of `item` in that hotbar slot,
 /// whatever was there gone (vanilla's).
-pub fn creative_to_hotbar(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, hot: u32, item: u32) {
+pub fn creative_to_hotbar(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, hot: u32, item: u32) {
     if hot >= c.game.player_layout.hotbar {
         return;
     }
@@ -606,7 +655,7 @@ pub const OFF_HAND_SWAP: u8 = 18;
 /// opened on, else the player's main inventory.
 pub const SORT: u8 = 16;
 
-fn gather(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64) -> bool {
+fn gather(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64) -> bool {
     let want = m.cursor;
     if want.is_empty() {
         return false;
@@ -642,7 +691,7 @@ fn pickup_count(button: u8, count: u32) -> u32 {
 /// `button`: 0 left, 1 right, or `HOTBAR_SWAP + n`, `GATHER`, `CLONE`, `THROW`, `THROW_ALL`,
 /// `PICK_SAME`, `SORT`, `WHEEL_UP`, `WHEEL_DOWN`. `slot == u32::MAX` means outside the window
 /// (drop the cursor).
-pub fn click(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slot: u32, button: u8, shift: bool) {
+pub fn click(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slot: u32, button: u8, shift: bool) {
     let button = if button == GATHER {
         let Some(r) = m.slots.get(slot as usize) else { return };
         if !shift && r.flags & sf::OUTPUT == 0 && r.owner != Owner::Trash && takeable(r) {
@@ -941,7 +990,7 @@ fn other_side(m: &OpenMenu, c: &Content, player: u64, slot: u32, stack: Option<I
 }
 
 /// Fills matching stacks, then empty slots, at each priority before trying a lower one.
-fn move_out(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slot: u32, n: u32) {
+fn move_out(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slot: u32, n: u32) {
     let cur = get(m, dim, player, slot);
     let going = n.min(cur.count);
     let targets = other_side(m, c, player, slot, Some(cur));
@@ -961,7 +1010,7 @@ fn move_out(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, s
 
 /// Up to `n` items into `slot` from `other_side`, the last slots first (Mouse Tweaks'): of what
 /// it holds, or when empty of the first item that fits (the wheel up).
-fn pull_in(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slot: u32, n: u32) {
+fn pull_in(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slot: u32, n: u32) {
     let r = m.slots[slot as usize];
     let mut left = n;
     for target in other_side(m, c, player, slot, None).into_iter().rev() {
@@ -988,14 +1037,14 @@ fn pull_in(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, sl
 }
 
 /// A slot changed: the crafting grid's result shown again, then the menu's `on_change`.
-fn changed(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slot: u32) {
+fn changed(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slot: u32) {
     show_craft(m, dim, c, player);
     call(m, dim, c, player, slot, |d| d.on_change);
 }
 
 /// A result taken: from a crafting grid, `times` runs of its recipe use the grid up; then the
 /// menu's `on_take`.
-fn took(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slot: u32, times: u32) {
+fn took(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slot: u32, times: u32) {
     if let Some(g) = grid_of(c, m).filter(|g| g.out == slot)
         && let Some((r, cells, _)) = craft_runs(m, dim, c, player, &g)
     {
@@ -1028,7 +1077,7 @@ fn grid_of(c: &'static Content, m: &OpenMenu) -> Option<Grid> {
 }
 
 /// What the grid makes, in its result slot.
-fn show_craft(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64) {
+fn show_craft(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64) {
     let Some(g) = grid_of(c, m) else { return };
     let made = craft_runs(m, dim, c, player, &g).map_or(ItemStack::EMPTY, |(r, ..)| r.result());
     if get(m, dim, player, g.out) != made {
@@ -1040,7 +1089,7 @@ fn show_craft(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64)
 /// one is used up or a tool wears out (it may break on the last).
 fn craft_runs(
     m: &OpenMenu,
-    dim: &Dim,
+    dim: &MenuRegions,
     c: &'static Content,
     player: u64,
     g: &Grid,
@@ -1084,7 +1133,7 @@ fn per_run(r: &crate::registry::Recipe, k: usize) -> u32 {
 #[allow(clippy::too_many_arguments)]
 fn use_grid(
     m: &mut OpenMenu,
-    dim: &mut Dim,
+    dim: &mut MenuRegions,
     c: &'static Content,
     player: u64,
     g: &Grid,
@@ -1139,7 +1188,7 @@ fn give(dim: &mut Dim, c: &'static Content, player: u64, stack: ItemStack, mut c
 
 /// Shift on a crafting grid's result: as many runs as its ingredients last and their results
 /// fit in the player's inventory, all at once.
-fn craft_all(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slot: u32) {
+fn craft_all(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slot: u32) {
     let Some(g) = grid_of(c, m) else { return };
     let Some((r, cells, runs)) = craft_runs(m, dim, c, player, &g) else { return };
     let out = r.result();
@@ -1161,7 +1210,7 @@ fn craft_all(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, 
 /// Dragging the cursor stack over `slots`: button 0 splits it evenly, button 1 leaves one item in
 /// each, again each time a slot is passed over (Mouse Tweaks'). Slots that cannot take the item
 /// are skipped; whatever is left stays on the cursor.
-pub fn drag(m: &mut OpenMenu, dim: &mut Dim, c: &'static Content, player: u64, slots: &[u32], button: u8) {
+pub fn drag(m: &mut OpenMenu, dim: &mut MenuRegions, c: &'static Content, player: u64, slots: &[u32], button: u8) {
     let cur = m.cursor;
     if cur.is_empty() {
         return;
@@ -1194,7 +1243,7 @@ fn drag_room(c: &Content, slot: &SlotRef, stack: ItemStack, cursor: ItemStack) -
 }
 
 /// Slots and cursor that changed since the last call.
-pub fn changes(m: &mut OpenMenu, dim: &Dim, c: &Content, player: u64) -> (Vec<(u32, ItemStack)>, Option<ToClient>) {
+pub fn changes(m: &mut OpenMenu, dim: &MenuRegions, c: &Content, player: u64) -> (Vec<(u32, ItemStack)>, Option<ToClient>) {
     let n = m.slots.len();
     m.sent_slots
         .resize(n, ItemStack { count: u32::MAX, ..ItemStack::EMPTY });

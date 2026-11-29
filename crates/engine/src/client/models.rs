@@ -339,6 +339,7 @@ pub const MAX_LAYERS: usize = 8;
 /// plays on it is, and its layers.
 #[derive(Clone, Copy)]
 pub struct Posed {
+    pub replica: bool,
     pub id: u64,
     pub kind: u32,
     /// Far away it isn't posed every frame: `Direct` for the usual, `Fresh` posed and kept, `Kept`
@@ -381,6 +382,146 @@ struct QueuedModel {
     sun_only: bool,
 }
 
+/// A subset of one prepared world batch, retaining the source renderer's geometry and materials.
+pub(super) struct BodyLayer {
+    pub vertices: u32,
+    pub instance: Instance,
+    pub eye_roles: Option<u32>,
+}
+
+#[derive(Default)]
+pub(super) struct ModelGeometry {
+    pub tables: Option<(BufferId, BufferId)>,
+    pub bones: Vec<Mat4>,
+    pub layers: Vec<BodyLayer>,
+}
+
+/// What `Models` keeps for one camera between its frames: bones are posed around the camera, what
+/// dangles and what is posed only now and then goes on from that camera's last frame, and the GPU
+/// reads a frame's buffers only once the frame is recorded. What is the same whatever the camera
+/// (the models, their clips and boxes) is `Models`'.
+#[derive(Default)]
+pub struct ModelView {
+    swings: FxHashMap<(u64, u32, u32), Swings>,
+    /// What mods did to bones for the next frame, by entity.
+    pub turned: FxHashMap<u64, Vec<(String, BonePose)>>,
+    /// Who was posed where, the last frame: (entity, model, first bone), and from where.
+    located: Vec<(u64, u32, u32)>,
+    located_from: glam::DVec3,
+    frame: u32,
+    /// Per frame slot, one set per [`Batch`]: the GPU reads them only when the frame's list
+    /// runs, so two batches drawn in one frame can't share them. Bones can where they are the
+    /// same bones (`bone_set`), and `uploaded` says they are in place.
+    instances: [Vec<(BufferId, u32)>; 4],
+    bones: [Vec<(BufferId, u32)>; 3],
+    uploaded: Option<BufferId>,
+    /// This frame's bone rows.
+    rows: Vec<[[f32; 4]; 3]>,
+    /// Far entities' bones as of when they were last posed, from their feet: by entity, the model.
+    kept: FxHashMap<u64, (u32, Vec<Mat4>)>,
+}
+
+impl ModelView {
+    /// Who is posed where, for those asking what became of a bone.
+    pub fn located_at(&mut self, id: u64, kind: u32, first: usize) {
+        self.located.push((id, kind, first as u32));
+    }
+
+    pub fn frame_number(&self) -> u32 {
+        self.frame
+    }
+
+    pub fn end_located(&mut self, from: glam::DVec3) {
+        self.located_from = from;
+        self.frame = self.frame.wrapping_add(1);
+        self.turned.clear();
+        if self.frame % 256 == 0 {
+            let frame = self.frame;
+            self.swings.retain(|_, s| frame.wrapping_sub(s.seen) < 256);
+        }
+    }
+
+    /// Whether `entity` was shown last frame: its bones are known.
+    pub fn posed(&self, entity: u64) -> bool {
+        self.located.iter().any(|l| l.0 == entity)
+    }
+
+    /// A point and a direction in the world as they were in bone `part` of `entity`'s model
+    /// `kind` last frame, in its pixels.
+    pub fn to_bone(&self, entity: u64, kind: u32, part: usize, p: glam::DVec3, d: glam::DVec3) -> Option<(Vec3, Vec3)> {
+        let &(.., first) = self.located.iter().find(|l| l.0 == entity && l.1 == kind)?;
+        let back = self.bone_inverse(first as usize + part)?;
+        Some((back.transform_point3((p - self.located_from).as_vec3()), back.transform_vector3(d.as_vec3())))
+    }
+
+    /// Where a point and a direction in a bone's pixels were in the world last frame (`to_bone`
+    /// the other way).
+    pub fn from_bone(&self, entity: u64, kind: u32, part: usize, p: Vec3, d: Vec3) -> Option<(glam::DVec3, glam::DVec3)> {
+        let &(.., first) = self.located.iter().find(|l| l.0 == entity && l.1 == kind)?;
+        let m = self.bone(first as usize + part);
+        Some((self.located_from + m.transform_point3(p).as_dvec3(), m.transform_vector3(d).as_dvec3().normalize_or_zero()))
+    }
+
+    /// How many bones are posed so far: where what comes next starts in `bone`.
+    pub fn bones_so_far(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// A posed bone's transform.
+    pub fn bone(&self, at: usize) -> Mat4 {
+        let [a, b, c] = self.rows[at];
+        Mat4::from_cols_array_2d(&[a, b, c, [0.0, 0.0, 0.0, 1.0]]).transpose()
+    }
+
+    fn bone_inverse(&self, at: usize) -> Option<Mat4> {
+        let bone = self.bone(at);
+        let det = bone.determinant();
+        // Clips can hide geometry by scaling a bone to zero.
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        let inverse = bone.inverse();
+        inverse.is_finite().then_some(inverse)
+    }
+
+    /// Whether `id` has bones kept for this model to go by.
+    pub fn has_kept(&self, id: u64, kind: u32) -> bool {
+        !self.kept.is_empty() && self.kept.get(&id).is_some_and(|k| k.0 == kind)
+    }
+
+    /// Forgets the bones of those `alive` says are gone.
+    pub fn retain_kept(&mut self, alive: impl Fn(u64) -> bool) {
+        self.kept.retain(|id, _| alive(*id));
+    }
+
+    /// Models were read again: what went on from their bones starts over.
+    pub(super) fn reloaded(&mut self) {
+        self.swings.clear();
+        self.kept.clear();
+    }
+
+    /// Drops what is known of entities: the view shows another scene now.
+    pub(super) fn forget(&mut self) {
+        self.swings.clear();
+        self.turned.clear();
+        self.located.clear();
+        self.rows.clear();
+        self.kept.clear();
+    }
+
+    pub fn destroy(&mut self, gpu: &mut dyn Backend) {
+        for (buffer, _) in self
+            .instances
+            .iter_mut()
+            .chain(&mut self.bones)
+            .flat_map(|v| v.drain(..))
+        {
+            gpu.destroy_buffer(buffer);
+        }
+        self.uploaded = None;
+    }
+}
+
 pub struct Models {
     pub kinds: Vec<KindModel>,
     /// Items with a model of bones: their place in `kinds`, past the entities'.
@@ -398,33 +539,17 @@ pub struct Models {
     carriers: FxHashSet<(u32, u32)>,
     /// Textures of new models, for whoever loads them.
     pub new_skins: Vec<String>,
-    swings: FxHashMap<(u64, u32, u32), Swings>,
-    /// What mods did to bones for the next frame, by entity.
-    pub turned: FxHashMap<u64, Vec<(String, BonePose)>>,
-    /// Who was posed where, the last frame: (entity, model, first bone), and from where.
-    located: Vec<(u64, u32, u32)>,
-    located_from: glam::DVec3,
-    frame: u32,
     /// What plays on the entities of this frame (`Posed::clips`).
     pub clips: Vec<PlayClip>,
     /// Items whose model file says where they go in the hand.
     pub displays: FxHashMap<u32, Display>,
     cuboids: BufferId,
     corners: BufferId,
-    /// Per frame slot, one set per [`Batch`]: the GPU reads them only when the frame's list
-    /// runs, so two batches drawn in one frame can't share them. Bones can where they are the
-    /// same bones (`bone_set`), and `uploaded` says they are in place.
-    instances: [Vec<(BufferId, u32)>; 4],
-    bones: [Vec<(BufferId, u32)>; 3],
-    uploaded: Option<BufferId>,
-    /// This frame: model instances and bone rows.
+    /// This batch: model instances over the bones posed in a `ModelView`.
     queued: Vec<QueuedModel>,
-    rows: Vec<[[f32; 4]; 3]>,
     scratch: Vec<Mat4>,
     /// Bones per entity in `add_many`.
     counts: Vec<usize>,
-    /// Far entities' bones as of when they were last posed, from their feet: by entity, the model.
-    kept: FxHashMap<u64, (u32, Vec<Mat4>)>,
 }
 
 /// The items whose slots show a model's picture, and those pictures once drawn. Slots ask from
@@ -1013,37 +1138,26 @@ impl Models {
             stale: false,
             carriers: FxHashSet::default(),
             new_skins: Vec::new(),
-            swings: FxHashMap::default(),
-            turned: FxHashMap::default(),
-            located: Vec::new(),
-            located_from: glam::DVec3::ZERO,
-            frame: 0,
             displays: FxHashMap::default(),
             cuboids: gpu.create_buffer(16, usage::STORAGE, "model cuboids"),
             corners: gpu.create_buffer(16, usage::STORAGE, "model corners"),
-            instances: Default::default(),
-            bones: Default::default(),
-            uploaded: None,
             clips: Vec::new(),
             queued: Vec::new(),
-            rows: Vec::new(),
             scratch: Vec::new(),
             counts: Vec::new(),
-            kept: FxHashMap::default(),
         };
         m.reload(gpu, assets);
         m
     }
 
-    /// Reads every kind's model and animations again (files may have changed).
+    /// Reads every kind's model and animations again (files may have changed). Each camera's
+    /// `ModelView` is to be told (`ModelView::reloaded`).
     pub fn reload(&mut self, gpu: &mut dyn Backend, assets: &Assets) {
         // Buffers may not be empty: there is always this one of each, unused.
         self.tables = (vec![GpuCuboid::default()], vec![GpuCorner::default()]);
         self.kinds.clear();
         self.files.clear();
         self.carriers.clear();
-        self.swings.clear();
-        self.kept.clear();
         self.new_skins.clear();
         let c = content();
         self.stock = model::STOCK_FILES
@@ -1325,22 +1439,22 @@ impl Models {
     }
 
     /// Moves a posed bone and all that hang on it by `by`.
-    pub fn move_subtree(&mut self, kind: u32, first: usize, bone: usize, by: Mat4) {
+    pub fn move_subtree(&self, view: &mut ModelView, kind: u32, first: usize, bone: usize, by: Mat4) {
         let Some(m) = self.kinds.get(kind as usize) else { return };
         for i in subtree(&m.parts, bone) {
-            self.rows[first + i] = rows(by * self.bone(first + i));
+            view.rows[first + i] = rows(by * view.bone(first + i));
         }
     }
 
     /// What moves bones of a model posed at `first` after its clips: dangling, and mods turning them.
     /// `moved`: how far the camera went since the last frame, which everything is relative to.
     /// `slot` tells apart two of a model on one entity: a lantern in each hand.
-    pub fn move_live(&mut self, id: u64, kind: u32, slot: u32, first: usize, dt: f32, moved: Vec3) {
+    pub fn move_live(&self, view: &mut ModelView, id: u64, kind: u32, slot: u32, first: usize, dt: f32, moved: Vec3) {
         let Some(m) = self.kinds.get(kind as usize) else { return };
         if !m.live.is_empty() {
             let key = (id, kind, slot);
             let live_len = m.live.len();
-            let mut state = self
+            let mut state = view
                 .swings
                 .remove(&key)
                 .unwrap_or_else(|| Swings { list: Vec::new(), seen: 0 });
@@ -1348,13 +1462,13 @@ impl Models {
             if fresh {
                 state.list = vec![Swing::default(); live_len];
             }
-            let resumed = state.seen.wrapping_add(1) != self.frame;
-            state.seen = self.frame;
+            let resumed = state.seen.wrapping_add(1) != view.frame;
+            state.seen = view.frame;
             for k in 0..live_len {
                 let m = &self.kinds[kind as usize];
                 let (bone, reach, motion) = (m.live[k].bone, m.live[k].reach, m.live[k].motion);
                 let pivot_px = Vec3::from_array(m.parts[bone].pivot);
-                let at = self.bone(first + bone);
+                let at = view.bone(first + bone);
                 let pivot = at.transform_point3(pivot_px);
                 let rest = at.transform_vector3(reach);
                 let length = rest.length();
@@ -1369,74 +1483,55 @@ impl Models {
                 s.step(pivot, rest, motion, dt);
                 if crate::log::on(crate::log::Channel::Bones, log::Level::Trace) {
                     log::trace!(target: "bones", "frame={} entity={id} model={kind} slot={slot} bone={} dt={dt:.6} pivot={pivot:.6} tip={:.6} rest={rest:.6} camera_delta={moved:.6}",
-                        self.frame, m.parts[bone].name, pivot + s.offset);
+                        view.frame, m.parts[bone].name, pivot + s.offset);
                 }
                 let turn = Quat::from_rotation_arc(rest / length, s.offset / length);
                 let by = Mat4::from_translation(pivot) * Mat4::from_quat(turn) * Mat4::from_translation(-pivot);
                 for n in 0..self.kinds[kind as usize].live[k].under.len() {
                     let i = first + self.kinds[kind as usize].live[k].under[n];
-                    self.rows[i] = rows(by * self.bone(i));
+                    view.rows[i] = rows(by * view.bone(i));
                 }
             }
-            self.swings.insert(key, state);
+            view.swings.insert(key, state);
         }
-        if self.turned.is_empty() {
+        if view.turned.is_empty() {
             return;
         }
-        let Some(list) = self.turned.get(&id).cloned() else { return };
+        let Some(list) = view.turned.get(&id).cloned() else { return };
         for (name, pose) in list {
             let m = &self.kinds[kind as usize];
             let Some(i) = model::bone_named(&m.parts, &name) else { continue };
             let pivot = Vec3::from_array(m.parts[i].pivot);
-            let at = self.bone(first + i);
+            let at = view.bone(first + i);
             let turn = Quat::from_euler(glam::EulerRot::ZYX, pose.turn.z, pose.turn.y, pose.turn.x);
             let local = Mat4::from_translation(pivot + pose.by)
                 * Mat4::from_quat(turn)
                 * Mat4::from_scale(pose.scale)
                 * Mat4::from_translation(-pivot);
-            self.move_subtree(kind, first, i, at * local * at.inverse());
-        }
-    }
-
-    /// Who is posed where, for those asking what became of a bone.
-    pub fn located_at(&mut self, id: u64, kind: u32, first: usize) {
-        self.located.push((id, kind, first as u32));
-    }
-
-    pub fn frame_number(&self) -> u32 {
-        self.frame
-    }
-
-    pub fn end_located(&mut self, from: glam::DVec3) {
-        self.located_from = from;
-        self.frame = self.frame.wrapping_add(1);
-        self.turned.clear();
-        if self.frame % 256 == 0 {
-            let frame = self.frame;
-            self.swings.retain(|_, s| frame.wrapping_sub(s.seen) < 256);
+            self.move_subtree(view, kind, first, i, at * local * at.inverse());
         }
     }
 
     /// Where a bone of `entity` was in the world, the last frame, in whatever it has on too.
-    pub fn bone_position(&self, entity: u64, name: &str) -> Option<glam::DVec3> {
-        self.located
+    pub fn bone_position(&self, view: &ModelView, entity: u64, name: &str) -> Option<glam::DVec3> {
+        view.located
             .iter()
             .filter(|l| l.0 == entity)
             .find_map(|&(_, kind, first)| {
                 let m = self.kinds.get(kind as usize)?;
                 let i = model::bone_named(&m.parts, name)?;
-                let at = self.bone(first as usize + i);
+                let at = view.bone(first as usize + i);
                 let p = at.transform_point3(Vec3::from_array(m.parts[i].pivot));
-                Some(self.located_from + p.as_dvec3())
+                Some(view.located_from + p.as_dvec3())
             })
     }
 
     /// The first box of what `entity` showed last frame (its model, what it holds and has on) that
     /// a ray from `from` along `dir` (the world, a unit vector) enters within `max`: that model,
     /// the bone and how far along.
-    pub fn ray_bones(&self, entity: u64, from: glam::DVec3, dir: glam::DVec3, max: f64) -> Option<(u32, usize, f64)> {
+    pub fn ray_bones(&self, view: &ModelView, entity: u64, from: glam::DVec3, dir: glam::DVec3, max: f64) -> Option<(u32, usize, f64)> {
         let mut best: Option<(u32, usize, f64)> = None;
-        for &(_, kind, first) in self.located.iter().filter(|l| l.0 == entity) {
+        for &(_, kind, first) in view.located.iter().filter(|l| l.0 == entity) {
             let Some(m) = self.kinds.get(kind as usize) else { continue };
             for (i, p) in m
                 .parts
@@ -1445,9 +1540,9 @@ impl Models {
                 .filter(|(i, _)| m.worn_on[*i].is_none())
             {
                 // In the bone's pixels the ray goes by the same steps: its own length stays the world's.
-                let Some(back) = self.bone_inverse(first as usize + i) else { continue };
+                let Some(back) = view.bone_inverse(first as usize + i) else { continue };
                 let o = back
-                    .transform_point3((from - self.located_from).as_vec3())
+                    .transform_point3((from - view.located_from).as_vec3())
                     .as_dvec3();
                 let d = back.transform_vector3(dir.as_vec3()).as_dvec3();
                 for cu in &p.cuboids {
@@ -1464,52 +1559,26 @@ impl Models {
         best
     }
 
-    /// Whether `entity` was shown last frame: its bones are known.
-    pub fn posed(&self, entity: u64) -> bool {
-        self.located.iter().any(|l| l.0 == entity)
-    }
-
     /// The bone the whole of `entity`'s own model goes with (its `body`, else its first), as last shown.
-    pub fn main_bone(&self, entity: u64) -> Option<(u32, usize)> {
-        let &(_, kind, _) = self.located.iter().find(|l| l.0 == entity)?;
+    pub fn main_bone(&self, view: &ModelView, entity: u64) -> Option<(u32, usize)> {
+        let &(_, kind, _) = view.located.iter().find(|l| l.0 == entity)?;
         let parts = &self.kinds.get(kind as usize)?.parts;
         Some((kind, model::bone_named(parts, "body").unwrap_or(0)))
     }
 
-    /// A point and a direction in the world as they were in bone `part` of `entity`'s model
-    /// `kind` last frame, in its pixels.
-    pub fn to_bone(&self, entity: u64, kind: u32, part: usize, p: glam::DVec3, d: glam::DVec3) -> Option<(Vec3, Vec3)> {
-        let &(.., first) = self.located.iter().find(|l| l.0 == entity && l.1 == kind)?;
-        let back = self.bone_inverse(first as usize + part)?;
-        Some((back.transform_point3((p - self.located_from).as_vec3()), back.transform_vector3(d.as_vec3())))
-    }
-
-    /// Where a point and a direction in a bone's pixels were in the world last frame (`to_bone`
-    /// the other way).
-    pub fn from_bone(&self, entity: u64, kind: u32, part: usize, p: Vec3, d: Vec3) -> Option<(glam::DVec3, glam::DVec3)> {
-        let &(.., first) = self.located.iter().find(|l| l.0 == entity && l.1 == kind)?;
-        let m = self.bone(first as usize + part);
-        Some((self.located_from + m.transform_point3(p).as_dvec3(), m.transform_vector3(d).as_dvec3().normalize_or_zero()))
-    }
-
     pub fn destroy(&mut self, gpu: &mut dyn Backend) {
-        for b in [self.cuboids, self.corners].into_iter().chain(
-            self.instances
-                .iter_mut()
-                .chain(&mut self.bones)
-                .flat_map(|v| v.drain(..))
-                .map(|b| b.0),
-        ) {
+        for b in [self.cuboids, self.corners] {
             gpu.destroy_buffer(b);
         }
     }
 
-    pub fn begin(&mut self) {
+    /// Starts a frame of `view`: nothing is posed in it yet.
+    pub fn begin(&mut self, view: &mut ModelView) {
         self.queued.clear();
-        self.rows.clear();
+        view.rows.clear();
         self.clips.clear();
-        self.located.clear();
-        self.uploaded = None;
+        view.located.clear();
+        view.uploaded = None;
     }
 
     /// Poses a model into `scratch` by clips and a look.
@@ -1527,10 +1596,10 @@ impl Models {
     }
 
     /// Poses a model by clips alone, looking ahead; where its bones start.
-    pub fn pose_clips(&mut self, kind: u32, root: Mat4, clips: &[PlayClip]) -> u32 {
-        let first = self.rows.len() as u32;
+    pub fn pose_clips(&mut self, view: &mut ModelView, kind: u32, root: Mat4, clips: &[PlayClip]) -> u32 {
+        let first = view.rows.len() as u32;
         if self.pose_scratch(kind, root, (0.0, 0.0), clips) {
-            self.rows.extend(self.scratch.iter().map(|b| rows(*b)));
+            view.rows.extend(self.scratch.iter().map(|b| rows(*b)));
         }
         first
     }
@@ -1552,17 +1621,19 @@ impl Models {
     /// Poses a model by clips and a look and queues its layers; where its bones start.
     pub fn add_clips(
         &mut self,
+        view: &mut ModelView,
         kind: u32,
         root: Mat4,
         look: (f32, f32),
         clips: &[PlayClip],
         layers: impl IntoIterator<Item = Instance>,
     ) -> u32 {
-        self.add_clips_in(kind, root, look, clips, layers, false)
+        self.add_clips_in(view, kind, root, look, clips, layers, false)
     }
 
     pub(super) fn add_clips_in(
         &mut self,
+        view: &mut ModelView,
         kind: u32,
         root: Mat4,
         look: (f32, f32),
@@ -1570,40 +1641,18 @@ impl Models {
         layers: impl IntoIterator<Item = Instance>,
         sun_only: bool,
     ) -> u32 {
-        let first = self.rows.len() as u32;
+        let first = view.rows.len() as u32;
         if self.pose_scratch(kind, root, look, clips) {
-            self.rows.extend(self.scratch.iter().map(|b| rows(*b)));
+            view.rows.extend(self.scratch.iter().map(|b| rows(*b)));
         }
         self.queue_in(kind, first, layers, sun_only);
         first
     }
 
-    pub(super) fn add_pose(&mut self, kind: u32, root: Mat4, pose: &[Mat4], layer: Instance, sun_only: bool) {
-        let first = self.rows.len() as u32;
-        self.rows.extend(pose.iter().map(|&bone| rows(root * bone)));
+    pub(super) fn add_pose(&mut self, view: &mut ModelView, kind: u32, root: Mat4, pose: &[Mat4], layer: Instance, sun_only: bool) {
+        let first = view.rows.len() as u32;
+        view.rows.extend(pose.iter().map(|&bone| rows(root * bone)));
         self.queue_in(kind, first, [layer], sun_only);
-    }
-
-    /// How many bones are posed so far: where what comes next starts in `bone`.
-    pub fn bones_so_far(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// A posed bone's transform.
-    pub fn bone(&self, at: usize) -> Mat4 {
-        let [a, b, c] = self.rows[at];
-        Mat4::from_cols_array_2d(&[a, b, c, [0.0, 0.0, 0.0, 1.0]]).transpose()
-    }
-
-    fn bone_inverse(&self, at: usize) -> Option<Mat4> {
-        let bone = self.bone(at);
-        let det = bone.determinant();
-        // Clips can hide geometry by scaling a bone to zero.
-        if det == 0.0 || !det.is_finite() {
-            return None;
-        }
-        let inverse = bone.inverse();
-        inverse.is_finite().then_some(inverse)
     }
 
     /// The clips of model `to` that go with what plays on `holder` for the hand it is in, by
@@ -1658,24 +1707,60 @@ impl Models {
         }
     }
 
-    /// Whether `id` has bones kept for this model to go by.
-    pub fn has_kept(&self, id: u64, kind: u32) -> bool {
-        !self.kept.is_empty() && self.kept.get(&id).is_some_and(|k| k.0 == kind)
-    }
-
-    /// Forgets the bones of those `alive` says are gone.
-    pub fn retain_kept(&mut self, alive: impl Fn(u64) -> bool) {
-        self.kept.retain(|id, _| alive(*id));
+    /// Snapshot only the eye owner's world batch. All material and geometry indices refer to
+    /// this renderer, even when the scene consuming the snapshot lives in another dimension.
+    pub(super) fn capture_body(
+        &mut self,
+        view: &ModelView,
+        first: usize,
+        attachments: usize,
+        observer_attachments: usize,
+        roles: &[u32],
+        body: &mut ModelGeometry,
+    ) {
+        let mut body_roles = roles.iter();
+        body.tables = Some((self.cuboids, self.corners));
+        let mut previous = None;
+        for queued in self.queued.iter().filter(|queued| !queued.sun_only) {
+            let (kind, mut layer) = (queued.kind, queued.layer);
+            let start = layer.bones as usize;
+            if start != first && start < attachments {
+                continue;
+            }
+            let m = &self.kinds[kind as usize];
+            layer.bones = match previous {
+                Some((s, dst)) if s == start => dst,
+                _ => {
+                    let dst = body.bones.len() as u32;
+                    body.bones
+                        .extend((start..start + m.parts.len()).map(|i| view.bone(i)));
+                    previous = Some((start, dst));
+                    dst
+                }
+            };
+            let (_, (_, corners)) = m.ranges(layer.worn != 0);
+            let vertices = layer.cuboid_count * 36 + corners;
+            let eye_roles = (start < observer_attachments).then_some(layer.roles);
+            if start == first {
+                if let Some(&roles) = body_roles.next() {
+                    layer.roles = roles;
+                }
+            }
+            body.layers
+                .push(BodyLayer { vertices, instance: layer, eye_roles });
+        }
+        self.queued
+            .retain(|queued| (queued.layer.bones as usize) < observer_attachments);
     }
 
     /// Poses many models at once, in parallel, straight into the bone table: per entity its kind,
     /// root, look, clips and layers. Nothing is allocated per entity (a thousand mobs are a
     /// thousand of each every frame).
     /// `own`: the one entity whose arms are in the view (`Motion::aim_root`).
-    pub fn add_many(&mut self, entities: &[Posed], own: Option<(usize, Mat4)>, sun_only: bool) {
+    pub fn add_many(&mut self, view: &mut ModelView, entities: &[Posed], own: Option<(usize, Mat4)>, sun_only: bool) {
         let kinds = &self.kinds;
         let clips = &self.clips;
-        let base = self.rows.len();
+        let base = view.rows.len();
         let mut counts = std::mem::take(&mut self.counts);
         counts.clear();
         counts.extend(
@@ -1683,10 +1768,10 @@ impl Models {
                 .iter()
                 .map(|e| kinds.get(e.kind as usize).map_or(0, |m| m.parts.len())),
         );
-        self.rows
+        view.rows
             .resize(base + counts.iter().sum::<usize>(), [[0.0; 4]; 3]);
         let mut slices: Vec<&mut [[[f32; 4]; 3]]> = Vec::with_capacity(entities.len());
-        let mut rest = &mut self.rows[base..];
+        let mut rest = &mut view.rows[base..];
         for &n in &counts {
             let (a, b) = rest.split_at_mut(n);
             slices.push(a);
@@ -1699,7 +1784,7 @@ impl Models {
                 return None;
             }
             Some(
-                self.kept
+                view.kept
                     .remove(&e.id)
                     .unwrap_or_else(|| (e.kind, Vec::new())),
             )
@@ -1742,7 +1827,7 @@ impl Models {
             );
         for (e, keep) in entities.iter().zip(taken) {
             if let Some(k) = keep {
-                self.kept.insert(e.id, k);
+                view.kept.insert(e.id, k);
             }
         }
         let mut first = base as u32;
@@ -1757,12 +1842,14 @@ impl Models {
     /// view in `view`.
     pub fn draw(
         &mut self,
+        state: &mut ModelView,
         gpu: &mut dyn Backend,
         list: &mut CommandList,
         frame: &FrameInfo,
         batch: Batch,
         pipe: PipelineId,
         view: BufferId,
+        section_rows: BufferId,
         sun: Option<(BufferId, Option<(PipelineId, &mut CommandList)>)>,
     ) {
         if self.queued.is_empty() {
@@ -1773,7 +1860,7 @@ impl Models {
         let grow = crate::gpu_layout::frame_buffer;
         let ib = grow(
             gpu,
-            &mut self.instances[batch as usize],
+            &mut state.instances[batch as usize],
             frame.slot,
             self.queued.len() as u32,
             size_of::<Instance>() as u64,
@@ -1782,28 +1869,28 @@ impl Models {
         );
         let insts: Vec<Instance> = self.queued.iter().map(|q| q.layer).collect();
         gpu.mapped(ib)[..insts.len() * size_of::<Instance>()].copy_from_slice(bytemuck::cast_slice(&insts));
-        let bb = match self.uploaded {
+        let bb = match state.uploaded {
             Some(b) => b,
             None => {
                 let b = grow(
                     gpu,
-                    &mut self.bones[bone_set(batch)],
+                    &mut state.bones[bone_set(batch)],
                     frame.slot,
-                    self.rows.len().max(1) as u32,
+                    state.rows.len().max(1) as u32,
                     48,
                     usage::STORAGE,
                     "model bones",
                 );
-                gpu.mapped(b)[..self.rows.len() * 48].copy_from_slice(bytemuck::cast_slice(&self.rows));
-                self.uploaded = Some(b);
+                gpu.mapped(b)[..state.rows.len() * 48].copy_from_slice(bytemuck::cast_slice(&state.rows));
+                state.uploaded = Some(b);
                 b
             }
         };
         let depth = sun.as_ref().map_or(view, |(depth, _)| *depth);
         let world_end = self.queued.partition_point(|q| !q.sun_only);
-        self.emit(list, pipe, view, ib, bb, depth, &self.queued[..world_end]);
+        self.emit(list, pipe, view, section_rows, ib, bb, depth, &self.queued[..world_end]);
         if let Some((_, Some((pipe, shadow)))) = sun {
-            self.emit(shadow, pipe, view, ib, bb, view, &self.queued);
+            self.emit(shadow, pipe, view, section_rows, ib, bb, view, &self.queued);
         }
     }
 
@@ -1812,6 +1899,7 @@ impl Models {
         list: &mut CommandList,
         pipe: PipelineId,
         view: BufferId,
+        section_rows: BufferId,
         ib: BufferId,
         bb: BufferId,
         depth: BufferId,
@@ -1823,6 +1911,7 @@ impl Models {
         list.pipeline(pipe);
         list.bind(crate::gpu_layout::bind::model::INSTANCES, ib);
         list.bind(crate::gpu_layout::bind::model::SCENE, view);
+        list.bind(crate::gpu_layout::bind::model::SECTION_ROWS, section_rows);
         list.bind(crate::gpu_layout::bind::model::CUBOIDS, self.cuboids);
         list.bind(crate::gpu_layout::bind::model::CORNERS, self.corners);
         list.bind(crate::gpu_layout::bind::model::BONES, bb);

@@ -4,6 +4,10 @@
 //! generation (`ToClient::Saved`, then the cubes); those replace what was generated. Runs on its
 //! own thread and hands the client world finished cubes, a batch per round.
 
+mod chunk_loader;
+pub mod columns;
+use chunk_loader::ChunkLoader;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -23,8 +27,18 @@ pub enum In {
         dim: u32,
         seed: u64,
     },
-    View {
+    /// Retain the current footprint until the next complete replacement of areas.
+    HoldFocus,
+    /// The player has come to this dimension: the server's cubes kept back for cubes around
+    /// them still being made are handed over as they are.
+    HandOverSent,
+    Focus {
         center: IVec3,
+        radius: i32,
+    },
+    /// Replace the additional spatial requests in this dimension.
+    Areas {
+        centers: Vec<IVec3>,
         radius: i32,
     },
     /// A cube the server sent: it wins over generation from now on. `edit`: sent again because
@@ -82,12 +96,17 @@ pub enum Out {
 pub struct Batch {
     pub resets: u64,
     pub whole: bool,
-    pub out: Vec<Out>,
+    pub out: std::collections::VecDeque<Out>,
     pub landings: Vec<u64>,
 }
 
+type GpuQueue = (Sender<super::terrain_gpu::Job>, Arc<std::sync::atomic::AtomicBool>);
+
 /// The client's end: send what the server says and where the player is, take finished batches.
 pub struct TerrainHandle {
+    pub(super) left: Option<Batch>,
+    pub(super) resets: u64,
+    gpu: GpuQueue,
     pub tx: Sender<In>,
     /// Batches with the number of resets they come after.
     pub rx: Receiver<Batch>,
@@ -97,20 +116,31 @@ pub struct TerrainHandle {
 
 /// `gpu`: where jobs go while `gpu_on` (the GPU makes the terrain, `terrain_gpu`).
 pub fn spawn(gpu: Sender<super::terrain_gpu::Job>, gpu_on: Arc<std::sync::atomic::AtomicBool>) -> TerrainHandle {
+    start((gpu, gpu_on)).expect("terrain thread")
+}
+
+impl TerrainHandle {
+    /// Generate another view using the same CPU pool and GPU queue, with its own result channel.
+    pub(super) fn spawn_dimension(&self) -> TerrainHandle {
+        start(self.gpu.clone()).expect("terrain thread")
+    }
+}
+
+fn start(gpu: GpuQueue) -> std::io::Result<TerrainHandle> {
     let (tx, in_rx) = unbounded();
     let (out_tx, rx) = unbounded();
     let pending = Arc::new(AtomicU64::new(0));
     let p = pending.clone();
+    let worker_gpu = gpu.clone();
     std::thread::Builder::new()
         .name("terrain".into())
         .spawn(move || {
             let (gen_tx, gen_rx) = unbounded();
             let mut t = Terrain::new(p, gen_tx);
-            t.gpu = Some((gpu, gpu_on));
+            t.gpu = Some(worker_gpu);
             t.run(in_rx, gen_rx, out_tx);
-        })
-        .expect("terrain thread");
-    TerrainHandle { tx, rx, pending }
+        })?;
+    Ok(TerrainHandle { tx, rx, pending, gpu, left: None, resets: 0 })
 }
 
 /// Whether the visibility fill picks what is generated (`core:client_visibility`: 0 never, 1
@@ -190,31 +220,25 @@ impl crate::server::visibility::Cubes for Seen<'_> {
     }
 }
 
-struct Map<'a>(&'a mut FxHashMap<IVec3, Arc<Cube>>);
-
-/// The cubes around one the server sent: its light and that of the others it sent is final, so
-/// only cubes made here take part, giving and getting.
-struct Sent<'a> {
+/// Client-generated light can cross view boundaries. Server snapshots supply
+/// boundary values and can only be replaced by authoritative updates.
+struct GeneratedLight<'a> {
     cubes: &'a mut FxHashMap<IVec3, Arc<Cube>>,
     server: &'a FxHashSet<IVec3>,
-    sent: IVec3,
 }
 
-impl CubeMap for Sent<'_> {
-    fn cube(&self, c: IVec3) -> Option<&Cube> {
-        self.cubes.get(&c).map(|a| &**a)
+impl CubeMap for GeneratedLight<'_> {
+    fn cube(&self, pos: IVec3) -> Option<&Cube> {
+        self.cubes.get(&pos).map(Arc::as_ref)
     }
-    fn cube_mut(&mut self, c: IVec3) -> Option<&mut Cube> {
-        if c != self.sent && self.server.contains(&c) {
+    fn writable(&self, pos: IVec3) -> bool {
+        !self.server.contains(&pos)
+    }
+    fn cube_mut(&mut self, pos: IVec3) -> Option<&mut Cube> {
+        if !self.writable(pos) {
             return None;
         }
-        self.cubes.get_mut(&c).map(Arc::make_mut)
-    }
-    fn writable(&self, c: IVec3) -> bool {
-        c == self.sent || !self.server.contains(&c)
-    }
-    fn gives_light(&self, c: IVec3) -> bool {
-        !self.server.contains(&c)
+        self.cubes.get_mut(&pos).map(Arc::make_mut)
     }
 }
 
@@ -296,15 +320,6 @@ fn light_run(
     map.own.into_iter().flatten().collect()
 }
 
-impl CubeMap for Map<'_> {
-    fn cube(&self, c: IVec3) -> Option<&Cube> {
-        self.0.get(&c).map(|a| &**a)
-    }
-    fn cube_mut(&mut self, c: IVec3) -> Option<&mut Cube> {
-        self.0.get_mut(&c).map(Arc::make_mut)
-    }
-}
-
 /// A generated cube: the round it was asked in (`Terrain::epoch`), where, what.
 pub type Made = (u64, IVec3, Cube);
 
@@ -314,16 +329,9 @@ struct Terrain {
     /// Bumped on every reset: cubes asked for before it are dropped when they come.
     epoch: u64,
     active: bool,
-    cubes: FxHashMap<IVec3, Arc<Cube>>,
-    /// Sent by the server: never replaced by generation.
-    server: FxHashSet<IVec3>,
-    /// The server says they differ from generation and will send them: not generated.
-    saved: FxHashSet<IVec3>,
+    loader: ChunkLoader,
+    area_columns: columns::Columns,
     edits: Arc<Vec<AreaFill>>,
-    view: View,
-    /// Lowest and highest cube loaded (`lo..=hi`), for the current view.
-    lo: i32,
-    hi: i32,
     /// Columns by distance from the center, and how far the scan for missing cubes got.
     offsets: Vec<IVec2>,
     cursor: usize,
@@ -344,7 +352,7 @@ struct Terrain {
     out: Vec<Out>,
     landings: Vec<u64>,
     pending: Arc<AtomicU64>,
-    gpu: Option<(Sender<super::terrain_gpu::Job>, Arc<std::sync::atomic::AtomicBool>)>,
+    gpu: Option<GpuQueue>,
     /// Whether the GPU can make this dimension's terrain.
     gpu_able: bool,
     vis: crate::server::visibility::Visibility,
@@ -373,13 +381,9 @@ impl Terrain {
             seed: 0,
             epoch: 0,
             active: false,
-            cubes: FxHashMap::default(),
-            server: FxHashSet::default(),
-            saved: FxHashSet::default(),
+            loader: ChunkLoader::default(),
+            area_columns: Default::default(),
             edits: Arc::new(Vec::new()),
-            view: View::default(),
-            lo: 0,
-            hi: -1,
             offsets: Vec::new(),
             cursor: 0,
             done: FxHashSet::default(),
@@ -427,6 +431,12 @@ impl Terrain {
             while let Ok(m) = in_rx.try_recv() {
                 self.handle(m);
             }
+            for p in self.loader.finish_delivery() {
+                self.conn.remove(&p);
+                if !self.held.remove(&p) {
+                    self.out.push(Out::Unload(p));
+                }
+            }
             while let Ok(m) = gen_rx.try_recv() {
                 self.made(m);
             }
@@ -441,7 +451,7 @@ impl Terrain {
                     .send(Batch {
                         resets: self.epoch,
                         whole: std::mem::take(&mut self.whole),
-                        out: std::mem::take(&mut self.out),
+                        out: std::mem::take(&mut self.out).into(),
                         landings: std::mem::take(&mut self.landings),
                     })
                     .is_err()
@@ -475,20 +485,21 @@ impl Terrain {
                 };
                 (self.dim, self.seed, self.active) = (dim, seed, true);
                 self.gpu_able = super::terrain_gpu::describe(c, dim, seed).is_some();
-                self.view.radius = 0;
             }
-            In::View { center, radius } => self.set_view(center, radius),
+            In::Focus { center, radius } => self.set_view(center, radius),
+            In::Areas { centers, radius } => self.set_areas(centers, radius),
+            In::HandOverSent => self.hand_over_sent(),
+            In::HoldFocus => self.loader.hold_focus(),
             In::Cube { pos, cube, edit } => {
                 self.whole |= edit;
-                self.server.insert(pos);
                 self.waiting.remove(&pos);
-                if self.cubes.insert(pos, cube).is_some() {
+                if self.loader.snapshot(pos, cube) {
                     self.conn.remove(&pos);
                     self.edited.push(pos);
                 } else {
                     self.held.insert(pos);
                 }
-                // Its light is the server's; light from cubes made here joins it.
+                // Its authoritative light can reach locally generated neighbors.
                 let changed = self.light_sent(pos);
                 self.arrived(pos);
                 self.emit_all(changed);
@@ -497,7 +508,7 @@ impl Terrain {
                 self.whole = true;
                 for &(p, s) in &changes {
                     let cp = crate::world::cube_of(p);
-                    if let Some(cube) = self.cubes.get_mut(&cp) {
+                    if let Some(cube) = self.loader.cubes.get_mut(&cp) {
                         Arc::make_mut(cube).set(crate::world::local_index(p), s);
                         if self.conn.remove(&cp).is_some() {
                             self.edited.push(cp);
@@ -505,19 +516,19 @@ impl Terrain {
                     }
                 }
                 for (p, parts) in &extras {
-                    if let Some(cube) = self.cubes.get_mut(&crate::world::cube_of(*p)) {
+                    if let Some(cube) = self.loader.cubes.get_mut(&crate::world::cube_of(*p)) {
                         Arc::make_mut(cube).set_layout(crate::world::local_index(*p), parts.clone());
                     }
                 }
                 self.out.push(Out::Blocks(changes, extras));
             }
             In::Unload(pos) => {
-                self.server.remove(&pos);
+                self.loader.release_snapshot(pos);
             }
             In::SpaceLanded(frame) => self.landings.push(frame),
             In::Saved(list) => {
                 for p in list {
-                    self.saved.insert(p);
+                    self.loader.expect_snapshot(p);
                 }
             }
             In::Edits { edits, all } => {
@@ -528,7 +539,7 @@ impl Terrain {
                 }
                 let mut dirty = FxHashSet::default();
                 for fill in &edits {
-                    area::fill_cubes(c, self.dim, fill, &mut self.cubes, &mut dirty);
+                    area::fill_cubes(c, self.dim, fill, &mut self.loader.cubes, &mut dirty);
                 }
                 Arc::make_mut(&mut self.edits).extend(edits);
                 for &p in &dirty {
@@ -541,86 +552,84 @@ impl Terrain {
             In::Relight { center, reach } => {
                 let start = std::time::Instant::now();
                 let set: Vec<IVec3> = self
+                    .loader
                     .cubes
                     .keys()
                     .filter(|p| (**p - center).abs().max_element() <= reach)
                     .copied()
                     .collect();
                 let mut dirty = FxHashSet::default();
-                area::relight_anew(c, self.dim, &mut self.cubes, &mut dirty, &set);
+                area::relight_anew(c, self.dim, &mut self.loader.cubes, &mut dirty, &set);
                 log::info!("relit {} cubes ({} changed) in {:.0} ms", set.len(), dirty.len(), start.elapsed().as_secs_f64() * 1000.0);
                 self.emit_all(dirty);
             }
         }
     }
 
-    fn in_view(&self, p: IVec3) -> bool {
-        self.view.column(p) && p.y >= self.lo && p.y <= self.hi
+    fn view_around(&self, center: IVec3, radius: i32) -> View {
+        View::over_terrain(center, radius, |p| {
+            self.loader
+                .cubes
+                .get(&p)
+                .is_some_and(|c| c.uniform_state() == Some(crate::content::AIR))
+        })
+    }
+
+    fn set_areas(&mut self, centers: Vec<IVec3>, radius: i32) {
+        if !self.active {
+            return;
+        }
+        let views: Vec<_> = centers
+            .into_iter()
+            .map(|center| {
+                let view = self.view_around(center, radius);
+                let (lo, hi) = view.loaded_y(&content().dims[self.dim as usize]);
+                View { up: hi - center.y, down: center.y - lo, ..view }
+            })
+            .collect();
+        if !self.loader.replace_areas(views) {
+            return;
+        }
+        self.area_columns.reset(self.loader.regions());
+        // Cubes held at a former view boundary may no longer need missing neighbors.
+        for pos in self.held.iter().copied().collect::<Vec<_>>() {
+            self.emit(pos);
+        }
+    }
+
+    fn request_areas(&mut self, limit: usize) {
+        while let Some((column, lo, hi)) = self.area_columns.next() {
+            if !self.ask_down(column, lo, hi, limit) {
+                break;
+            }
+            self.area_columns.finish();
+        }
     }
 
     fn set_view(&mut self, center: IVec3, radius: i32) {
-        if !self.active || (center == self.view.center && radius == self.view.radius) {
+        if !self.active || (center == self.loader.focus.center && radius == self.loader.focus.radius) {
             return;
         }
-        let c = content();
-        let def = &c.dims[self.dim as usize];
-        if radius != self.view.radius || self.offsets.is_empty() {
+        if radius != self.loader.focus.radius || self.offsets.is_empty() {
             self.offsets = (-radius..=radius)
                 .flat_map(|z| (-radius..=radius).map(move |x| IVec2::new(x, z)))
                 .filter(|o| o.length_squared() <= radius * radius)
                 .collect();
             self.offsets.sort_by_key(|o| o.length_squared());
         }
-        let air = (1..=View::air_probe(radius))
-            .take_while(|&d| {
-                self.cubes
-                    .get(&(center - IVec3::Y * d))
-                    .is_some_and(|c| c.uniform_state() == Some(crate::content::AIR))
-            })
-            .count() as i32;
-        let view = View::around(center, radius, air);
-        let (lo, hi) = view.loaded_y(def);
-        let range_moved = (lo, hi) != (self.lo, self.hi) || radius != self.view.radius;
-        if (lo, hi) != (self.lo, self.hi) {
+        let view = self.view_around(center, radius);
+        let (lo, hi) = view.loaded_y(&content().dims[self.dim as usize]);
+        let range_moved = (lo, hi) != self.loader.heights || radius != self.loader.focus.radius;
+        if (lo, hi) != self.loader.heights {
             self.done.clear();
             self.ground_done.clear();
             self.out.push(Out::Range { lo, hi });
         }
-        let was = self.view.grown(2);
-        (self.view, self.lo, self.hi) = (view, lo, hi);
+        self.loader.replace_focus(view, (lo, hi));
         self.cursor = 0;
         self.rest_cursor = 0;
         self.moved = std::time::Instant::now();
-        // What left the view goes (a cube more around it, against flicker at the edge). A step
-        // sideways only loses columns on the side left behind: a look at the columns that were
-        // kept, not at every cube, which is more than a million at the longest view.
-        let keep = view.grown(2);
-        let gone: Vec<IVec3> = if range_moved {
-            self.cubes
-                .keys()
-                .copied()
-                .filter(|&p| !keep.column(p) || p.y < lo - 2 || p.y > hi + 2)
-                .collect()
-        } else {
-            let r = was.radius;
-            let cubes = &self.cubes;
-            (-r..=r)
-                .flat_map(|z| (-r..=r).map(move |x| IVec3::new(was.center.x + x, 0, was.center.z + z)))
-                .filter(|&c| was.column(c) && !keep.column(c))
-                .flat_map(|c| (lo - 2..=hi + 2).map(move |y| IVec3::new(c.x, y, c.z)))
-                .filter(|p| cubes.contains_key(p))
-                .collect()
-        };
-        for p in gone {
-            self.cubes.remove(&p);
-            self.server.remove(&p);
-            self.conn.remove(&p);
-            if !self.held.remove(&p) {
-                self.out.push(Out::Unload(p));
-            }
-        }
-        self.saved.retain(|&p| keep.column(p));
-        let near = |col: &IVec2| (*col - IVec2::new(center.x, center.z)).length_squared() <= radius * radius;
+        let near = |col: &IVec2| view.column(IVec3::new(col.x, center.y, col.y));
         self.done.retain(near);
         self.ground_done.retain(near);
         self.bands.retain(|col, _| near(col));
@@ -630,7 +639,7 @@ impl Terrain {
             .held
             .iter()
             .copied()
-            .filter(|&p| range_moved || (p - center).with_y(0).length_squared() >= inner)
+            .filter(|&p| range_moved || (p - center).with_y(0).as_i64vec3().length_squared() >= i64::from(inner))
             .collect();
         for p in edge {
             self.emit(p);
@@ -640,7 +649,7 @@ impl Terrain {
     /// Asks for the nearest missing cubes, each column from the top down: what the visibility
     /// fill reached (`core:client_visibility`), or every cube in view.
     fn request(&mut self) {
-        if !self.active || self.view.radius == 0 {
+        if !self.active {
             return;
         }
         // The GPU answers a few frames later whatever the count: it needs far more asked at once
@@ -651,13 +660,22 @@ impl Terrain {
                 .as_ref()
                 .is_some_and(|g| g.1.load(Ordering::Relaxed));
         self.gpu_on = gpu;
+        // What is seen through an opening is as near as the opening and the way on from its
+        // other side: an opening is only shown from close by, so that is nearer than most of the
+        // view around the player. These columns are asked for whatever of that view is still
+        // being made, not once nothing of it is.
+        let asked = self.generating.len() + self.waiting.len();
+        self.request_areas(asked + if gpu { 256 } else { 64 });
+        if self.loader.focus.radius == 0 {
+            return;
+        }
         let budget = if gpu { 65536 } else { crate::background().current_num_threads() * 64 };
         if self.vis_on {
             self.request_visible(budget);
             return;
         }
         // The ground of every column first, nearest first; whole columns near a player down there.
-        let center = IVec2::new(self.view.center.x, self.view.center.z);
+        let center = IVec2::new(self.loader.focus.center.x, self.loader.focus.center.z);
         while self.generating.len() + self.waiting.len() < budget && self.cursor < self.offsets.len() {
             let col = center + self.offsets[self.cursor];
             if self.done.contains(&col) || self.ground_done.contains(&col) {
@@ -666,10 +684,10 @@ impl Terrain {
             }
             self.find_bands(center);
             let band = self.bands.get(&col).copied();
-            let (lo, hi) = band.unwrap_or((self.lo, self.hi));
-            let close = (col - center).length_squared() <= WHOLE_NEAR * WHOLE_NEAR && self.view.center.y <= hi + 1;
+            let (lo, hi) = band.unwrap_or(self.loader.heights);
+            let close = (col - center).length_squared() <= WHOLE_NEAR * WHOLE_NEAR && self.loader.focus.center.y <= hi + 1;
             let whole = band.is_none() || close;
-            let (lo, hi) = if whole { (self.lo, self.hi) } else { (lo.max(self.lo), hi.min(self.hi)) };
+            let (lo, hi) = if whole { self.loader.heights } else { (lo.max(self.loader.heights.0), hi.min(self.loader.heights.1)) };
             if !self.ask_down(col, lo, hi, budget) {
                 return;
             }
@@ -688,7 +706,7 @@ impl Terrain {
             }
             let col = center + self.offsets[self.rest_cursor];
             if !self.done.contains(&col) {
-                if !self.ask_down(col, self.lo, self.hi, limit) {
+                if !self.ask_down(col, self.loader.heights.0, self.loader.heights.1, limit) {
                     return;
                 }
                 self.done.insert(col);
@@ -710,7 +728,7 @@ impl Terrain {
         }
         let c: &'static Content = content();
         let (def, seed) = (&c.dims[self.dim as usize], self.seed);
-        let radius = self.view.radius;
+        let radius = self.loader.focus.radius;
         let mut next: FxHashSet<IVec2> = FxHashSet::default();
         for o in self.offsets[self.cursor..].iter().take(1024) {
             for dz in -1..=1 {
@@ -754,7 +772,10 @@ impl Terrain {
 
     /// Neither here, nor coming from the server or the workers.
     fn missing(&self, pos: IVec3) -> bool {
-        !(self.cubes.contains_key(&pos) || self.saved.contains(&pos) || self.generating.contains(&pos) || self.waiting.contains_key(&pos))
+        !(self.loader.cubes.contains_key(&pos)
+            || self.loader.expects_snapshot(pos)
+            || self.generating.contains(&pos)
+            || self.waiting.contains_key(&pos))
     }
 
     /// The visibility fill (`server::visibility`, the one the server used) goes on from what
@@ -762,12 +783,12 @@ impl Terrain {
     /// asked for, nearest columns first.
     fn request_visible(&mut self, budget: usize) {
         let c = content();
-        let (view, hi) = (self.view, self.hi);
+        let (view, hi) = (self.loader.focus, self.loader.heights.1);
         let (center, r) = (view.center, view.radius);
         let def = &c.dims[self.dim as usize];
         let in_view = |p: IVec3| view.contains_in(def, p);
         let edited = std::mem::take(&mut self.edited);
-        let mut seen = Seen { cubes: &self.cubes, conn: &mut self.conn };
+        let mut seen = Seen { cubes: &self.loader.cubes, conn: &mut self.conn };
         let (arrived, left) = self
             .vis
             .update(&mut seen, c, view, &in_view, crate::server::NEAR, &edited);
@@ -793,7 +814,7 @@ impl Terrain {
             let mut above = Vec::new();
             for &p in &list {
                 let mut q = p + IVec3::Y;
-                while q.y <= hi && !self.cubes.contains_key(&q) && have.insert(q) {
+                while q.y <= hi && !self.loader.cubes.contains_key(&q) && have.insert(q) {
                     above.push(q);
                     q += IVec3::Y;
                 }
@@ -844,7 +865,7 @@ impl Terrain {
         if epoch != self.epoch || !self.generating.remove(&pos) {
             return;
         }
-        if self.server.contains(&pos) || self.saved.contains(&pos) || !self.in_view(pos) {
+        if self.loader.authoritative.contains(&pos) || self.loader.expects_snapshot(pos) || !self.loader.requested(pos) {
             return;
         }
         // Edits that came while it was being made.
@@ -871,7 +892,7 @@ impl Terrain {
             let mut run = Vec::new();
             let mut p = top;
             while let Some((cube, lit)) = self.waiting.remove(&p) {
-                if !self.server.contains(&p) && self.in_view(p) {
+                if !self.loader.authoritative.contains(&p) && !self.loader.expects_snapshot(p) && self.loader.requested(p) {
                     run.push((p, cube, lit));
                 }
                 p -= IVec3::Y;
@@ -886,19 +907,23 @@ impl Terrain {
         use rayon::prelude::*;
         let c: &'static Content = content();
         let def = &c.dims[self.dim as usize];
-        let (cubes, hi) = (&self.cubes, self.hi);
+        let cubes = &self.loader.cubes;
         let lit: Vec<Vec<(IVec3, Cube)>> = pool().install(|| {
             runs.into_par_iter()
-                .map(|run| light_run(c, def, cubes, hi, run))
+                .map(|run| {
+                    let p = run[0].0;
+                    let hi = self.loader.column_top(p);
+                    light_run(c, def, cubes, hi, run)
+                })
                 .collect()
         });
         let mut new = Vec::new();
         for (p, cube) in lit.into_iter().flatten() {
-            self.cubes.insert(p, Arc::new(cube));
+            self.loader.cubes.insert(p, Arc::new(cube));
             self.held.insert(p);
             new.push(p);
         }
-        let read = Read(&self.cubes);
+        let read = Read(&self.loader.cubes);
         let seeds: Vec<(IVec3, u8, u8)> = pool().install(|| {
             new.par_iter()
                 .fold(Vec::new, |mut out, &p| {
@@ -908,7 +933,7 @@ impl Terrain {
                 .flatten()
                 .collect()
         });
-        let mut map = Map(&mut self.cubes);
+        let mut map = GeneratedLight { cubes: &mut self.loader.cubes, server: &self.loader.authoritative };
         let mut lighter = Lighter::new(&mut map, c, def.sky_light);
         for ch in 0..4u8 {
             lighter.spread(ch as usize, seeds.iter().filter(|s| s.1 == ch).map(|s| (s.0, s.2)));
@@ -929,7 +954,7 @@ impl Terrain {
                 .collect()
         });
         let mut look: FxHashSet<IVec3> = new.into_iter().chain(around).chain(changed).collect();
-        look.retain(|p| self.cubes.contains_key(p));
+        look.retain(|p| self.loader.cubes.contains_key(p));
         let this = &*self;
         let ready: Vec<(IVec3, Option<Around>)> = pool().install(|| look.par_iter().map(|&p| (p, this.readiness(p))).collect());
         for (p, r) in ready {
@@ -946,12 +971,15 @@ impl Terrain {
     /// other cubes whose light changed.
     fn light_sent(&mut self, pos: IVec3) -> FxHashSet<IVec3> {
         let c: &Content = content();
-        let mut map = Sent { cubes: &mut self.cubes, server: &self.server, sent: pos };
-        let mut lighter = Lighter::new(&mut map, c, c.dims[self.dim as usize].sky_light);
-        lighter.light_prelit(pos);
-        let mut changed = std::mem::take(&mut lighter.changed);
-        changed.remove(&pos);
-        changed
+        let mut map = GeneratedLight { cubes: &mut self.loader.cubes, server: &self.loader.authoritative };
+        let sky = c.dims[self.dim as usize].sky_light;
+        let mut seeds = Vec::new();
+        light::outward(&map, c, sky, pos, &mut seeds);
+        let mut lighter = Lighter::new(&mut map, c, sky);
+        for ch in 0..4 {
+            lighter.spread(ch as usize, seeds.iter().filter(|s| s.1 == ch).map(|s| (s.0, s.2)));
+        }
+        lighter.changed
     }
 
     fn emit_all(&mut self, set: FxHashSet<IVec3>) {
@@ -964,7 +992,7 @@ impl Terrain {
     /// light still changes with each of them that comes, and the client meshes it once. The
     /// ones never coming go with it.
     fn emit(&mut self, pos: IVec3) {
-        if !self.cubes.contains_key(&pos) {
+        if !self.loader.cubes.contains_key(&pos) {
             return;
         }
         match self.readiness(pos) {
@@ -982,7 +1010,7 @@ impl Terrain {
         let mut around = Around::default();
         for i in 0..27u32 {
             let n = pos + crate::world::cube::around(i as i32);
-            if i == 13 || n.y < def.min_cube_y || n.y > def.max_cube_y || self.cubes.contains_key(&n) {
+            if i == 13 || n.y < def.min_cube_y || n.y > def.max_cube_y || self.loader.cubes.contains_key(&n) {
                 continue;
             }
             // Outside the ground of a column not asked for whole yet: above it is sky for now,
@@ -998,7 +1026,7 @@ impl Terrain {
                     continue;
                 }
             }
-            if self.in_view(n) && (!self.vis_on || self.vis.seen.contains(&n)) {
+            if self.loader.in_regions(n) || (self.loader.requested(n) && (!self.vis_on || self.vis.seen.contains(&n))) {
                 if self.held.contains(&pos) {
                     return None;
                 }
@@ -1012,7 +1040,23 @@ impl Terrain {
     fn hand_over(&mut self, pos: IVec3, around: Around) {
         self.held.remove(&pos);
         self.out
-            .push(Out::Cube { pos, cube: self.cubes[&pos].clone(), around });
+            .push(Out::Cube { pos, cube: self.loader.cubes[&pos].clone(), around });
+    }
+
+    /// Hands over the server's cubes that wait for cubes around them (`emit`), with nothing
+    /// around them waited for: the player stands among them before those are made, and the
+    /// client world meshes them again as each one comes. Only the ones kept back: the rest it
+    /// has, and they are more than a million at the longest view.
+    fn hand_over_sent(&mut self) {
+        let kept: Vec<IVec3> = self
+            .held
+            .iter()
+            .copied()
+            .filter(|p| self.loader.authoritative.contains(p))
+            .collect();
+        for pos in kept {
+            self.hand_over(pos, Around { hidden: u32::MAX, sky: 0 });
+        }
     }
 
     /// A cube just put in: handed over if it can be, and so are held ones around it that

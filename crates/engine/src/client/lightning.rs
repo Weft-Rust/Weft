@@ -207,8 +207,8 @@ impl LightningEffects {
         (starts, ends)
     }
 
-    pub fn append_bolts(&self, list: &mut Vec<GpuSky>, cam: &Camera, height: u32, opacity: f32) {
-        let pixel = 2.0 * (cam.fov.to_radians() * 0.5).tan() / height.max(1) as f32;
+    /// `pixel`: how wide a pixel of the picture is one block away from the camera.
+    pub fn append_bolts(&self, list: &mut Vec<GpuSky>, cam: &Camera, pixel: f32, opacity: f32) {
         for discharge in self.discharges.iter().filter(|d| d.strike.ground) {
             let flash = discharge.flash();
             let distance = discharge.strike.origin.distance(cam.pos) as f32;

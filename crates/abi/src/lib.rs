@@ -11,13 +11,19 @@ extern crate alloc;
 pub mod data;
 pub mod editor;
 pub mod environment;
+mod surface;
+pub use surface::{
+    ClientCrossingArgs, Place, SceneInterest, SurfaceCameraArgs, SurfaceCrossed, SurfaceLink, SurfaceOutput, SurfaceVeil, SurfaceView,
+    ViewPose, through,
+};
 
 use core::ffi::c_void;
 use core::sync::atomic::AtomicU32;
 
 /// FNV-1a of this file: any change to it (layouts included) makes mods built before it refuse
 /// to load instead of reading the wrong memory.
-pub const ABI_VERSION: u64 = fnv(concat!(include_str!("lib.rs"), include_str!("data.rs"), include_str!("editor.rs")).as_bytes());
+pub const ABI_VERSION: u64 =
+    fnv(concat!(include_str!("lib.rs"), include_str!("data.rs"), include_str!("editor.rs"), include_str!("surface.rs")).as_bytes());
 /// Symbol every mod library exports: `extern "C" fn() -> *const ModDecl`.
 pub const ENTRY_SYMBOL: &[u8] = b"weft_mod\0";
 
@@ -93,6 +99,37 @@ impl core::ops::Sub for BlockPos {
     type Output = BlockPos;
     fn sub(self, o: BlockPos) -> BlockPos {
         self.offset(-o.x, -o.y, -o.z)
+    }
+}
+
+/// An atomic transfer expressed in a grid of the destination dimension: the world's own
+/// (`frame` 0), or the one a moving structure carries (`frame`: its entity). The engine puts it
+/// in the world where that structure is at the moment the transfer is made, turns the velocity
+/// and the look with it and adds the structure's own motion to the velocity; a transfer onto a
+/// structure that is not there is refused.
+/// Angles are radians; pitch must be in [-π/2, π/2]. Velocity is blocks per second. A predicted local
+/// transfer and its authoritative counterpart must use the same token.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EntityTransfer {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub token: u64,
+    pub frame: u64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub dimension: u32,
+}
+
+impl EntityTransfer {
+    pub fn valid(&self) -> bool {
+        self.position
+            .to_array()
+            .iter()
+            .all(|x| x.abs() < i32::MAX as f64 - 1024.)
+            && self.velocity.to_array().iter().all(|x| x.is_finite())
+            && self.yaw.is_finite()
+            && self.pitch.abs() <= core::f32::consts::FRAC_PI_2
     }
 }
 
@@ -1279,6 +1316,8 @@ pub mod comp {
         pub const GRID_PLACEMENT: &str = "block.grid_placement";
         pub const MERGE: &str = "block.merge";
         pub const ON_SIGNAL: &str = "block.on_signal";
+        /// `SurfaceCameraArgs`: what the surface this block holds shows, as `entity::SURFACE_CAMERA`.
+        pub const SURFACE_CAMERA: &str = "block.surface_camera";
         pub const SIGNAL_GATE: &str = "block.signal_gate";
         pub const SIGNAL_READ: &str = "block.signal_read";
         pub const OPENS: &str = "block.opens";
@@ -1457,6 +1496,7 @@ pub mod comp {
         pub const STEER: &str = "entity.steer";
         pub const DISMOUNT: &str = "entity.dismount";
         pub const FRAMES: &str = "entity.frames";
+        pub const SURFACE_CAMERA: &str = "entity.surface_camera";
         pub const SLOT_GROUPS: &str = "entity.slot_groups";
         pub const INVENTORY_MENU: &str = "entity.inventory_menu";
         pub const NO_GRAVITY: &str = "entity.no_gravity";
@@ -3349,6 +3389,8 @@ pub struct Target {
     pub body: u64,
     pub pos: BlockPos,
     pub state: u32,
+    /// Dimension that owns the target and its coordinates.
+    pub dimension: u32,
 }
 
 crate::data! {
@@ -3793,6 +3835,9 @@ pub struct EntityState {
     /// The item it is using (eating, a bow drawn), 0 for none, and for how many ticks so far.
     pub using: u32,
     pub using_ticks: u32,
+    /// Changes on discontinuous placement. Compare only consecutive samples of the same
+    /// server entity or local player. Remote client actors do not report this counter.
+    pub relocation: u64,
 }
 
 impl EntityState {
@@ -3811,6 +3856,7 @@ impl EntityState {
     }
 }
 defaults!(EntityState {
+    relocation: 0,
     kind: 0,
     flags: 0,
     pos: Vec3::ZERO,
@@ -4508,6 +4554,7 @@ pub struct Host {
     /// of `kind` (`u32::MAX`: any): writes up to `max` ids, returns how many there are.
     pub entities_in:
         unsafe extern "C" fn(world: *mut WorldCtx, shape: Slice<ShapeStep>, kind: u32, flags: u32, out: *mut u64, max: usize) -> usize,
+
     /// An entity's component bytes, null if it has none. Changes are found by comparing with
     /// what was last sent, so writing through the pointer is enough.
     pub component: unsafe extern "C" fn(world: *mut WorldCtx, id: u64, comp: u32) -> *mut u8,
@@ -4574,6 +4621,9 @@ pub struct Host {
     /// Ticks left of the item being used, negative when none.
     pub client_use_ticks_left: unsafe extern "C" fn(client: *mut ClientCtx) -> f32,
     pub client_day_time: unsafe extern "C" fn(client: *mut ClientCtx) -> u64,
+    /// Enumerate IDs with a synchronized component, including visible block entities.
+    /// Returns the required capacity. A null output with zero capacity queries the size.
+    pub client_component_holders: unsafe extern "C" fn(client: *mut ClientCtx, comp: u32, out: *mut u64, capacity: usize) -> usize,
     /// Synced component of an entity the client knows (own player always), null if unknown.
     pub client_component: unsafe extern "C" fn(client: *mut ClientCtx, id: u64, comp: u32) -> *const u8,
     pub client_entity: unsafe extern "C" fn(client: *mut ClientCtx, id: u64, out: *mut EntityState) -> u32,
@@ -4622,6 +4672,11 @@ pub struct Host {
     // ------------------------------------------------ client side and mod channels
     /// `ClientFrameArgs`, every frame on the client before input is handled; may drive the client.
     pub reg_client_frame: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
+    pub reg_client_after_move: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
+    /// `ClientCrossingArgs`, on the client when a physics step takes the local player through a
+    /// surface whose link has `through::SENSOR`, before the next step and before the camera is
+    /// placed; may drive the client (`client_predict_transfer`).
+    pub reg_client_surface_crossed: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
     pub reg_camera_frame: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
     /// Moves a bone of what `entity` is or has on, for the next frame: radians about x, y, z, pixels, scale.
     pub client_pose_bone:
@@ -4650,6 +4705,8 @@ pub struct Host {
 
     /// Server: sends `data` on channel `name` to the clients of `who` (after this tick's changes).
     pub send_packet: unsafe extern "C" fn(world: *mut WorldCtx, who: Who, name: Str, schema: Str, data: Slice<u8>),
+    /// Enqueues a transfer. The resolved outcome is delivered through TRANSFER_RESULT.
+    pub entity_transfer: unsafe extern "C" fn(world: *mut WorldCtx, id: u64, transfer: *const EntityTransfer) -> u32,
     /// Moves an entity (players too, their client follows) at the end of the tick; `dim` is a
     /// dimension id, `u32::MAX` = the same one.
     pub entity_teleport: unsafe extern "C" fn(world: *mut WorldCtx, id: u64, dim: u32, pos: *const Vec3),
@@ -4680,6 +4737,7 @@ pub struct Host {
     pub keys_state: unsafe extern "C" fn(keys: *const KeysCtx, action: Str, out: *mut KeyState),
     /// Client frame hooks only: moves/turns the local player directly.
     pub client_control: unsafe extern "C" fn(client: *mut ClientCtx, control: *const PlayerControl),
+    pub client_predict_transfer: unsafe extern "C" fn(client: *mut ClientCtx, transfer: *const EntityTransfer) -> u32,
     /// Client frame hooks only: see `client_op`.
     pub client_op: unsafe extern "C" fn(client: *mut ClientCtx, op: u32, text: Str, num: f64) -> u64,
     /// Texts the client knows, see `client_text`. Valid until the next call.
@@ -4954,11 +5012,23 @@ pub struct Host {
     /// 1 if mod `name`'s (`ns:path`) asset `<kind>/<path>.<ext>` is a file of that mod (not of
     /// a resource pack): `textures`, `png` for a texture.
     pub asset_exists: unsafe extern "C" fn(name: Str, kind: Str, ext: Str) -> u32,
-    /// Keeps the cubes from block `from` to `to` loaded for `ticks` more, as `mode`
-    /// (`force_load::*`, `OFF` lets them go), under ticket `key`: the same key again moves or
-    /// renews it. 0 when `action::FORCE_LOAD` was denied.
+    /// Retain or release a ticket in the calling dimension. Both block endpoints use the
+    /// calling frame. See `force_load_in` for ticket lifetime and return values.
     pub force_load:
         unsafe extern "C" fn(world: *mut WorldCtx, key: u64, from: *const BlockPos, to: *const BlockPos, mode: u32, ticks: u32) -> u32,
+    /// Both block endpoints use the root space of `dimension`, including when it is the
+    /// caller's dimension. Reusing a key in that dimension moves or renews its ticket for
+    /// `ticks` ticks. `force_load::OFF` releases it. Returns 0 for an unknown dimension or
+    /// a request denied by `action::FORCE_LOAD`, and 1 when the request is queued.
+    pub force_load_in: unsafe extern "C" fn(
+        world: *mut WorldCtx,
+        dimension: u32,
+        key: u64,
+        from: *const BlockPos,
+        to: *const BlockPos,
+        mode: u32,
+        ticks: u32,
+    ) -> u32,
     pub player_camera: unsafe extern "C" fn(world: *mut WorldCtx, player: u64, mode: u32, locked: u32, transition: f32, easing: u32),
 }
 
@@ -5380,6 +5450,12 @@ pub mod event {
     pub const KEY: &str = "core:key";
     /// `EffectChange`: an effect ran out or was taken off.
     pub const EFFECT_ENDED: &str = "core:effect_ended";
+    /// `SurfaceCrossed`: an entity's move took the middle of its box through a surface whose link
+    /// has `through::SENSOR`. Told in the region of the surface's holder in the tick of the move,
+    /// or for a player right after the move its client sent, before the next one is taken. One
+    /// is told a move, the first surface on its way; what rides something is not told, what it
+    /// rides is.
+    pub const SURFACE_CROSSED: &str = "core:surface_crossed";
     /// `FeaturePlaced`: a feature on a grid stands in the world now, its start's cube generated
     /// (a village to put on a map, its guards to name).
     pub const FEATURE_PLACED: &str = "core:feature_placed";
@@ -5428,6 +5504,21 @@ pub struct DimensionChange {
     pub entity: u64,
     pub from: u32,
     pub to: u32,
+}
+/// Result for the initiating entity. Published in the destination region on
+/// success, or in the source region when entry is denied.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransferResult {
+    pub entity: u64,
+    pub token: u64,
+    pub from: u32,
+    pub to: u32,
+    pub applied: u32,
+    pub reserved: u32,
+}
+impl Schema for TransferResult {
+    const SCHEMA: &'static str = "{entity:u64,token:u64,from:u32,to:u32,applied:u32,reserved:u32}";
 }
 impl Schema for DimensionChange {
     const SCHEMA: &'static str = "{entity:u64,from:u32,to:u32}";
@@ -5565,6 +5656,7 @@ pub mod action {
     pub const CHAT: &str = "core:chat";
     /// `DimensionChange`. `entity` about to change dimension to `dim`.
     pub const ENTER_DIMENSION: &str = "core:enter_dimension";
+    pub const TRANSFER_RESULT: &str = "core:transfer_result";
     /// `Pickup`. `entity` (what has `comp::entity::PICKS_UP`) picking up `item` (count in
     /// `amount`), `other` the item entity.
     pub const PICKUP_ITEM: &str = "core:pickup_item";
@@ -5586,8 +5678,10 @@ pub mod action {
     /// `Query`: player `entity` turning on camera mode `amount` (its id), one with conditions
     /// (`comp::camera::WHEN`). With nobody allowing or denying, it may where they hold.
     pub const CAMERA: &str = "core:camera";
-    /// `Query`: cubes from `pos` kept loaded (`Host::force_load`), `amount` the mode, `other`
-    /// the ticket's key.
+    /// Asked in the caller's world and frame before creating, moving or renewing a ticket.
+    /// `Query.dim` is the target dimension. `pos` is the first endpoint (`from`) in its root
+    /// block coordinates, `other` is the ticket key and `amount` is the loading mode.
+    /// Denial leaves the ticket untouched. Releasing a ticket bypasses the question.
     pub const FORCE_LOAD: &str = "core:force_load";
     /// `Spawned`. Asked with `entity` made but not yet seen, `cause` (`spawn_cause`), `pos`:
     /// no, and it never was. Moving blocks are blocks: their comings and goings
