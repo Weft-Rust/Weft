@@ -16,6 +16,15 @@ pub(super) struct Quad {
     /// How far fog has closed over the view, 0 to 1, and the seconds its mist drifts by.
     pub(super) veil: f32,
     pub(super) time: f32,
+    /// How the veil looks (`Quad::dress`): how fine its mist is and how fast it drifts, the
+    /// colors of the mist where it is thin and where it is thick, the color of the line along
+    /// its edge with the line's width, and over how much of the mist its edge thins out.
+    pub(super) drift: [f32; 2],
+    pub(super) low: [f32; 4],
+    pub(super) high: [f32; 4],
+    pub(super) edge: [f32; 4],
+    pub(super) soft: f32,
+    pub(super) spare: f32,
     pub(super) image: u32,
     pub(super) mapping: u32,
     pub(super) mirror_x: u32,
@@ -34,6 +43,23 @@ impl Quad {
             to.point = (crop * glam::Vec4::from(from.point)).to_array();
         }
         quad
+    }
+
+    /// Gives the veil the look its holder says, or the engine's own: fog of the color the
+    /// picture is cleared to (`clear`, set before this), a little uneven.
+    pub(super) fn dress(&mut self, veil: Option<&SurfaceVeil>) {
+        let [r, g, b, _] = self.clear;
+        let shade = |by: f32| [r * by, g * by, b * by, 1.];
+        (self.drift, self.low, self.high, self.edge, self.soft) = match veil {
+            Some(v) => (
+                [v.scale, v.speed],
+                [v.low[0], v.low[1], v.low[2], 1.],
+                [v.high[0], v.high[1], v.high[2], 1.],
+                [v.edge[0], v.edge[1], v.edge[2], v.edge_width],
+                v.soft,
+            ),
+            None => ([1., 1.], shade(0.95), shade(1.05), [0.; 4], SurfaceVeil::SOFT),
+        };
     }
 
     /// Shows the image of a view by the place on the screen: one that is the part `image` of a
@@ -63,9 +89,8 @@ pub(super) const UNUSED_FRAMES: u64 = 60;
 /// How long a view may show the image it was last drawn into.
 pub(super) const STALE_SECONDS: f32 = 2.;
 
-/// Seconds fog takes to close over a view the frame has no room for, or to clear from one it has
-/// again; and how long a view stays as it is after either, so that it does not flicker.
-pub(super) const VEIL_SECONDS: f32 = 0.35;
+/// How long a view stays as it is after fog has begun to close over it or to clear from it, so
+/// that it does not flicker. How long either takes is the veil's (`SurfaceVeil::seconds`).
 pub(super) const SETTLE_SECONDS: f32 = 1.0;
 
 /// What one view through a surface keeps between frames. It goes by the view's path, not by
@@ -102,17 +127,19 @@ impl Pass {
     }
 
     /// Follows what the plan decided, a frame of `dt` seconds on. `drawn`: the view's scene is
-    /// drawn this frame; otherwise fog fills it, and clears from it once the scene is.
-    pub(super) fn follow(&mut self, wanted: bool, drawn: bool, dt: f32) {
+    /// drawn this frame; otherwise fog fills it, and clears from it once the scene is, in
+    /// `seconds`. `sealed`: it stood closed on the screen in the frame before, so a view first
+    /// drawn now clears from that and does not come at once.
+    pub(super) fn follow(&mut self, wanted: bool, drawn: bool, sealed: bool, dt: f32, seconds: f32) {
         if !self.seen {
             (self.seen, self.wanted, self.settled) = (true, wanted, SETTLE_SECONDS);
-            self.veil = if wanted { 0. } else { 1. };
+            self.veil = if wanted && !sealed { 0. } else { 1. };
         } else if self.wanted != wanted {
             (self.wanted, self.settled) = (wanted, 0.);
         } else {
             self.settled += dt;
         }
-        let step = dt / VEIL_SECONDS;
+        let step = dt / seconds;
         self.veil = if !drawn {
             1.
         } else if self.wanted {

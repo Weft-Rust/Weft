@@ -379,6 +379,10 @@ fn exercise_raft(cache: &Path, cross_dimension: bool) {
         .and_then(|bytes| weft_abi::SceneInterest::from_bytes(&bytes))
         .expect("the frame in the world looks out on the raft");
     assert_eq!(scene.frame, raft, "its scene follows the raft");
+    let veil = comp(&mut server, 0, a, weft_abi::SurfaceVeil::COMPONENT)
+        .and_then(|bytes| weft_abi::SurfaceVeil::from_bytes(&bytes))
+        .expect("an open way says how it looks while the place beyond is not shown");
+    assert!(veil.edge_width > 0. && veil.low != veil.high, "a veil of one color with no line: {veil:?}");
 
     // Through the frame in the world onto the deck, where the raft is at that moment.
     let near = a.as_dvec3() + DVec3::new(0.5, 1., 0.75);

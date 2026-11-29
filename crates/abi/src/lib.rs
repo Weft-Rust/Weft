@@ -13,7 +13,8 @@ pub mod editor;
 pub mod environment;
 mod surface;
 pub use surface::{
-    ClientCrossingArgs, Place, SceneInterest, SurfaceCameraArgs, SurfaceCrossed, SurfaceLink, SurfaceOutput, SurfaceView, ViewPose, through,
+    ClientCrossingArgs, Place, SceneInterest, SurfaceCameraArgs, SurfaceCrossed, SurfaceLink, SurfaceOutput, SurfaceVeil, SurfaceView,
+    ViewPose, through,
 };
 
 use core::ffi::c_void;

@@ -1,4 +1,4 @@
-use weft_abi::{SceneInterest, SurfaceOutput, SurfaceView, ViewPose, data::bytes_of};
+use weft_abi::{SceneInterest, SurfaceOutput, SurfaceVeil, SurfaceView, ViewPose, data::bytes_of};
 
 #[test]
 fn tilted_geometry_has_no_dependency_on_a_scene_subscription() {
@@ -46,5 +46,33 @@ fn fixed_camera_works_without_clipping_or_an_exit_orientation() {
         SurfaceOutput { pose: ViewPose { fov_y: 180., ..pose }, ..output },
     ] {
         assert!(!invalid.valid());
+    }
+}
+
+#[test]
+fn a_veil_that_says_nothing_or_cannot_be_drawn_is_the_engines_own() {
+    let veil = SurfaceVeil {
+        low: [0.1, 0., 0.3],
+        high: [0.4, 0.1, 0.8],
+        edge: [1.; 3],
+        edge_width: 0.04,
+        soft: 0.,
+        scale: 2.,
+        speed: 0.,
+        seconds: SurfaceVeil::SECONDS,
+    };
+    let bytes = bytes_of(&veil);
+    assert_eq!(SurfaceVeil::from_bytes(&bytes), Some(veil));
+    assert_eq!(SurfaceVeil::from_bytes(&bytes[..bytes.len() - 1]), None);
+    for invalid in [
+        SurfaceVeil::default(),
+        SurfaceVeil { scale: 0., ..veil },
+        SurfaceVeil { seconds: 0., ..veil },
+        SurfaceVeil { low: [-0.1, 0., 0.], ..veil },
+        SurfaceVeil { edge: [f32::NAN; 3], ..veil },
+        SurfaceVeil { edge_width: -1., ..veil },
+        SurfaceVeil { soft: f32::INFINITY, ..veil },
+    ] {
+        assert_eq!(SurfaceVeil::from_bytes(&bytes_of(&invalid)), None, "{invalid:?}");
     }
 }

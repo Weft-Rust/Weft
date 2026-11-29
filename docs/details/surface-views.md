@@ -23,7 +23,34 @@ is laid over a view the player looks at straight; a view inside another has none
 wires, particles and the text of signs are not drawn in a view. The player's setting `core:surface_views` is how many views a
 frame draws at most; the rest, and all of them at 0, stand closed with fog. So does a surface
 the player is farther from than its scene opens (`SceneInterest::reach`, 48 blocks for a holder
-that does not say).
+that does not say). A holder can say how its surface looks closed: see [below](#a-closed-surface).
+
+## A closed surface
+
+A surface whose view is not drawn stands closed with a veil: past the reach of its scene, while
+the scene is not there yet, or in a frame with no room for one view more. Unless its holder says
+otherwise the veil is fog of the color of the air, a little uneven and drifting. `SURFACE_VEIL`
+on the holder says how it looks instead:
+
+```rust
+w.set_component(holder, &SURFACE_VEIL, SurfaceVeil {
+    low: [0.10, 0.02, 0.28],  // the mist where it is thin, linear RGB
+    high: [0.42, 0.12, 0.75], // and where it is thick
+    edge: [0.95, 0.75, 1.0],  // the line along the edge of the veil as it closes and clears
+    edge_width: 0.035,        // 0: no line
+    soft: 0.03,               // how soft that edge is; SurfaceVeil::SOFT is the fog's
+    scale: 1.6,               // how fine the mist is, 1 being the fog's
+    speed: 5.0,               // how fast it drifts, likewise
+    seconds: 0.9,             // how long closing and clearing take; SurfaceVeil::SECONDS
+});
+```
+
+The mist is a noise over the rectangle, the same for a view drawn into a picture of its own, one
+drawn through the stencil and one never drawn. The veil closes and clears by that noise: the
+thin places open first, and the line runs along the edge of what is still closed. `edge_width`
+and `soft` are shares of the way from the thinnest mist to the thickest. A view that stood
+closed on the screen clears from under its veil when its scene opens. A zeroed or malformed
+component says nothing. It is saved with the holder.
 
 See [Scene interest](scene-interest.md) for subscribing to a remote scene and displaying it on a monitor.
 

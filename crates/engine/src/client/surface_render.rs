@@ -21,6 +21,7 @@ use targets::{Rect, Targets, ViewTexture};
 
 use super::surface_plan::{Held, Scissor, SurfacePlan, VisibleSurface};
 use glam::{DVec3, Mat4};
+use weft_abi::SurfaceVeil;
 use weft_render::*;
 
 use super::Client;
@@ -308,6 +309,9 @@ impl Client {
                 window: view.window.clone(),
             });
             let clock = self.surfaces.renderer.clock;
+            // How its holder says it looks closed, if it says.
+            let look = self.surface_veil(&view.path);
+            let look = look.as_ref();
             // A view never drawn keeps nothing: it is closed out of the shared quads. A wall of
             // openings past what a frame draws costs a quad each, not a pass each.
             let Some(slot) = self
@@ -315,16 +319,18 @@ impl Client {
                 .renderer
                 .pass(&view.path, self.surfaces.frame, node.draw_world)
             else {
-                if let Some(buffer) = self.surfaces.renderer.seals.take(gpu, frame) {
+                if let Some(buffer) = self.surfaces.renderer.seals.take(gpu, frame, &view.path) {
                     (quad.veil, quad.time) = (1., clock);
+                    quad.dress(look);
                     gpu.mapped(buffer)[..size_of::<Quad>()].copy_from_slice(bytemuck::bytes_of(&quad));
                     let parent = if let Some(p) = node.parent { &mut composites[p] } else { &mut *main };
                     aperture(parent, self.surfaces.renderer.seal, buffer, ((view.aperture.len() - 2) * 3) as u32);
                 }
                 continue;
             };
+            let sealed = self.surfaces.renderer.seals.stood(&view.path);
             let pass = &mut self.surfaces.renderer.passes[slot];
-            pass.follow(node.wanted, node.draw_world, self.frame_dt);
+            pass.follow(node.wanted, node.draw_world, sealed, self.frame_dt, look.map_or(SurfaceVeil::SECONDS, |veil| veil.seconds));
             let veil = pass.veil;
             let count = ((view.aperture.len() - 2) * 3) as u32;
             // The image it was last drawn into, while that is of the same look at the same world.
@@ -344,6 +350,7 @@ impl Client {
                 } else {
                     self.surfaces.renderer.seal
                 };
+                quad.dress(look);
                 gpu.mapped(aperture_buf)[..size_of::<Quad>()].copy_from_slice(bytemuck::bytes_of(&quad));
                 aperture(parent, pipeline, aperture_buf, count);
                 continue;
@@ -465,6 +472,7 @@ impl Client {
                 }
                 None => Picture::Inline,
             };
+            quad.dress(look);
             gpu.mapped(aperture_buf)[..size_of::<Quad>()].copy_from_slice(bytemuck::bytes_of(&quad));
             // Over all of the view, the views inside it too. One drawn to a texture is veiled
             // where the texture is put on the screen.

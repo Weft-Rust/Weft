@@ -39,7 +39,7 @@ pub use abi::{
     BlockPos, Blocking, EmbeddedProjectile, EntitySize, Holder, InventorySlot, ItemMove, ItemStack, MENU_CURSOR, OpenMenu, ProjectileCatch,
     Rect, UV_FROM_BOX, UV_NO_FACE, Vec3, Who, hitbox_part, hitbox_part_id, hud_anchor, tool_tier,
 };
-pub use abi::{Place, SceneInterest, SurfaceCrossed, SurfaceLink, SurfaceOutput, SurfaceView, ViewPose, through};
+pub use abi::{Place, SceneInterest, SurfaceCrossed, SurfaceLink, SurfaceOutput, SurfaceVeil, SurfaceView, ViewPose, through};
 pub use camera::{CameraFrame, Shot, cameras, easing, shot};
 /// Attach to an entity to describe its planar scene display. The engine
 /// declares it with SAVE and SYNC_WATCHERS.
@@ -48,6 +48,10 @@ pub static SURFACE_VIEW: Component<SurfaceView> = Component::named(SurfaceView::
 /// sides, block use and mining, light, word of what crosses. The engine declares it with
 /// SYNC_WATCHERS; it is not saved. `Passages` writes it with the rest of a way through.
 pub static SURFACE_LINK: Component<SurfaceLink> = Component::named(SurfaceLink::COMPONENT);
+/// How the surface looks while what it shows is closed off: the colors of its veil, how its mist
+/// drifts, the line along its edge as it closes and clears. The engine declares it with SAVE and
+/// SYNC_WATCHERS; a holder without it has the engine's own fog.
+pub static SURFACE_VEIL: Component<SurfaceVeil> = Component::named(SurfaceVeil::COMPONENT);
 /// Request bounded delivery of another scene near this entity.
 pub static SCENE_INTEREST: Component<SceneInterest> = Component::named(SceneInterest::COMPONENT);
 pub use client::{Channel, Client, DisplaySource, Hand, Packet, Payload, SoundStream, keys, launch_option, screens};

@@ -185,6 +185,65 @@ impl SceneInterest {
     }
 }
 
+/// How a surface looks while what it shows is closed off: past the reach of its scene, before the
+/// scene is there, or in a frame with no room for its view. A holder that does not say has the
+/// engine's own veil, a fog of the color of the air where that is known. The veil is a mist of
+/// two colors that drifts over the rectangle; closing and clearing it comes and goes in wisps,
+/// the thin places of the mist first, and may have a line along the edge of what is closed.
+/// Colors are linear RGB, as those of an environment layer are.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceVeil {
+    /// The colors of the mist where it is thin and where it is thick.
+    pub low: [f32; 3],
+    pub high: [f32; 3],
+    /// The color of the line along the edge of the veil while it closes or clears.
+    pub edge: [f32; 3],
+    /// How wide that line is, as a share of the way from the thinnest mist to the thickest.
+    /// 0: no line.
+    pub edge_width: f32,
+    /// Over how much of that way the veil thins out at its edge. `SOFT` is the engine's own
+    /// fog; near 0 the edge is sharp.
+    pub soft: f32,
+    /// How fine the mist is and how fast it drifts, in the engine's own: 1 is three wisps
+    /// across the rectangle, passing in a quarter of a minute.
+    pub scale: f32,
+    pub speed: f32,
+    /// Seconds it takes to close or to clear. `SECONDS` is the engine's own.
+    pub seconds: f32,
+}
+
+impl crate::Schema for SurfaceVeil {
+    const SCHEMA: &'static str = "{low:[f32;3],high:[f32;3],edge:[f32;3],edge_width:f32,soft:f32,scale:f32,speed:f32,seconds:f32}";
+}
+
+impl SurfaceVeil {
+    pub const COMPONENT: &'static str = "core:surface_veil";
+    pub const SOFT: f32 = 0.35;
+    pub const SECONDS: f32 = 0.35;
+
+    /// Zeroed or malformed components say nothing: the veil is the engine's own.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != size_of::<Self>() {
+            return None;
+        }
+        let veil = crate::data::from_bytes::<Self>(bytes)?;
+        let color = |c: [f32; 3]| c.iter().all(|v| v.is_finite() && *v >= 0.);
+        let span = |v: f32| v.is_finite() && v >= 0.;
+        (color(veil.low)
+            && color(veil.high)
+            && color(veil.edge)
+            && span(veil.edge_width)
+            && span(veil.soft)
+            && span(veil.speed)
+            && veil.scale.is_finite()
+            && veil.scale > 0.
+            && veil.seconds.is_finite()
+            && veil.seconds > 0.)
+            .then_some(veil)
+    }
+}
+
 /// Camera position, orientation and vertical field of view in degrees.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]

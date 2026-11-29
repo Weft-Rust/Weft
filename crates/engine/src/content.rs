@@ -947,6 +947,7 @@ pub struct ModMeta {
 pub struct Ids {
     pub surface_link: Option<u32>,
     pub surface_view: Option<u32>,
+    pub surface_veil: Option<u32>,
     pub scene_interest: Option<u32>,
     pub max_stack: Option<u32>,
     pub durability: Option<u32>,
@@ -2870,6 +2871,7 @@ fn component_ids(components: &Components) -> Ids {
     Ids {
         surface_link: id(abi::SurfaceLink::COMPONENT),
         surface_view: id(abi::SurfaceView::COMPONENT),
+        surface_veil: id(abi::SurfaceVeil::COMPONENT),
         scene_interest: id(abi::SceneInterest::COMPONENT),
         max_stack: id(abi::comp::MAX_STACK),
         durability: id(abi::comp::DURABILITY),

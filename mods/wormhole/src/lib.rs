@@ -39,6 +39,7 @@ fn init(r: &mut Registry) {
         .attach(&links::PEER_WORLD)
         .attach(&links::PEER_BODY)
         .passage(&transit::WAYS)
+        .attach(&SURFACE_VEIL)
         .on_use(control::open)
         .on_break(|w, event| directory::invalidate(w, event.pos.to_array(), true));
     r.shapeless(&CRAFTING, "frame", 4, &["base:stone", "#ingots/iron"], 0);

@@ -370,6 +370,7 @@ schema_data!(
     SurfaceLink,
     SurfaceCrossed,
     SurfaceView,
+    SurfaceVeil,
     SceneInterest,
     ShapeStep,
     ItemStack,

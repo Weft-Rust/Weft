@@ -93,6 +93,25 @@ impl Client {
         crate::settings::scene_reach(asked)
     }
 
+    /// How the surface at the end of `path` says it looks while closed (`SurfaceVeil`), if its
+    /// holder says: asked of the dimension the holder is in, the one shown or a scene.
+    pub(super) fn surface_veil(&self, path: &[(u32, u64)]) -> Option<weft_abi::SurfaceVeil> {
+        let &(dim, holder) = path.last()?;
+        let key = crate::content::content().ids.surface_veil?;
+        let bytes = if dim != self.here.world.dim {
+            self.surfaces
+                .scenes
+                .get(&dim)?
+                .entity_components
+                .get(&(holder, key))
+        } else if holder == self.player_id {
+            self.components.get(&key)
+        } else {
+            self.here.entity_components.get(&(holder, key))
+        };
+        weft_abi::SurfaceVeil::from_bytes(bytes?)
+    }
+
     pub(super) fn next_surface_pass(&self, plan: &mut SurfacePlan, index: usize) -> Option<PlannedPass> {
         plan.next_pass(
             index,

@@ -73,6 +73,8 @@ unsafe impl Value for abi::HeldChange {}
 unsafe impl Value for abi::SurfaceLink {}
 // SAFETY: SurfaceView is repr(C), has no padding, and contains only numbers.
 unsafe impl Value for abi::SurfaceView {}
+// SAFETY: SurfaceVeil is repr(C): fourteen f32, no padding.
+unsafe impl Value for abi::SurfaceVeil {}
 // SAFETY: SceneInterest is repr(C), with five eight-byte fields and no padding.
 unsafe impl Value for abi::SceneInterest {}
 

@@ -14,6 +14,15 @@ struct Surface {
     // How far fog has closed over the view, 0 to 1, and the seconds its mist drifts by.
     veil: f32,
     time: f32,
+    // How the veil looks: how fine its mist is and how fast it drifts; its colors where the
+    // mist is thin and where it is thick; the color of the line along its edge, and in `a` the
+    // line's width; over how much of the mist its edge thins out.
+    drift: vec2<f32>,
+    low: vec4<f32>,
+    high: vec4<f32>,
+    edge: vec4<f32>,
+    soft: f32,
+    spare: f32,
     image: u32,
     mapping: u32,
     mirror_x: u32,
@@ -56,18 +65,28 @@ fn mist_layer(p: vec2<f32>) -> f32 {
 
 // Slow drifting mist over the surface, 0 to 1.
 fn mist(uv: vec2<f32>) -> f32 {
-    let drift = surface.time * vec2(0.07, -0.04);
-    return 0.65 * mist_layer(uv * 3.0 + drift) + 0.35 * mist_layer(uv * 7.0 - drift * 1.7);
+    let drift = surface.time * surface.drift.y * vec2(0.07, -0.04);
+    let at = uv * surface.drift.x;
+    return 0.65 * mist_layer(at * 3.0 + drift) + 0.35 * mist_layer(at * 7.0 - drift * 1.7);
 }
 
-// How much of the fog shows here: it closes in wisps, the thin places last.
-fn veiled(uv: vec2<f32>) -> f32 {
+// The veil here: its color, and in `a` how much of it shows. It closes in wisps, the thin
+// places of the mist last, and clears the other way. Where it says so a line runs along the
+// edge of what is closed, only while it closes or clears.
+fn veil(uv: vec2<f32>) -> vec4<f32> {
+    let thick = mist(uv);
+    let body = mix(surface.low.rgb, surface.high.rgb, thick);
     if surface.veil <= 0.0 {
-        return 0.0;
+        return vec4(body, 0.0);
     }
-    let width = 0.35;
-    let reach = mix(-0.5 * width, 1.0 + 0.5 * width, surface.veil);
-    return clamp((reach - mist(uv)) / width + 0.5, 0.0, 1.0);
+    let soft = max(surface.soft, 0.0001);
+    let line = surface.edge.a;
+    // Past both ends by the edge and its line, so that closed is all of it and open none.
+    let margin = 0.5 * soft + line;
+    let inside = mix(-margin, 1.0 + margin, surface.veil) - thick;
+    let cover = clamp(inside / soft + 0.5, 0.0, 1.0);
+    let lit = clamp(1.0 - abs(inside) / max(line, 0.0001), 0.0, 1.0) * f32(line > 0.0);
+    return vec4(mix(body, surface.edge.rgb, lit), max(cover, lit));
 }
 
 @fragment
@@ -75,11 +94,11 @@ fn fs_solid(input: Vertex) -> Fragment {
     return Fragment(surface.clear, clamp(input.clip_zw.x / input.clip_zw.y, 0.0, 1.0));
 }
 
-// A view the frame has no room for: fog, a little uneven and drifting.
+// A view the frame has no room for: its veil, closed.
 @fragment
 fn fs_mist(input: Vertex) -> Fragment {
-    let shade = 0.95 + 0.1 * mist(input.uv);
-    return Fragment(vec4(surface.clear.rgb * shade, surface.clear.a), clamp(input.clip_zw.x / input.clip_zw.y, 0.0, 1.0));
+    let body = mix(surface.low.rgb, surface.high.rgb, mist(input.uv));
+    return Fragment(vec4(body, surface.clear.a), clamp(input.clip_zw.x / input.clip_zw.y, 0.0, 1.0));
 }
 
 @fragment
@@ -87,11 +106,10 @@ fn fs_clear(input: Vertex) -> Fragment {
     return Fragment(surface.clear, 0.0);
 }
 
-// Fog closing over a view drawn into the frame itself, or clearing from it.
+// The veil closing over a view drawn into the frame itself, or clearing from it.
 @fragment
 fn fs_veil(input: Vertex) -> @location(0) vec4<f32> {
-    let shade = 0.95 + 0.1 * mist(input.uv);
-    return vec4(surface.clear.rgb * shade, veiled(input.uv));
+    return veil(input.uv);
 }
 
 @fragment
@@ -102,6 +120,6 @@ fn fs(input: Vertex) -> Fragment {
     // clamping corners instead changes depth and occlusion across a tilted triangle.
     let depth = clamp(input.clip_zw.x / input.clip_zw.y, 0.0, 1.0);
     let seen = textureSampleLevel(textures[surface.image], linear_clamp, uv, 0.0);
-    let shade = 0.95 + 0.1 * mist(input.uv);
-    return Fragment(mix(seen, vec4(surface.clear.rgb * shade, seen.a), veiled(input.uv)), depth);
+    let over = veil(input.uv);
+    return Fragment(mix(seen, vec4(over.rgb, seen.a), over.a), depth);
 }
