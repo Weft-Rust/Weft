@@ -3564,6 +3564,7 @@ impl Client {
                 textures,
                 self.seed,
                 &lod_cam,
+                lod_cam.pos,
                 frame,
                 early,
                 self.gpu_terrain.far_lod_pipeline,

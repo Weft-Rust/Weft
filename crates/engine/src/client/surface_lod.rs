@@ -111,9 +111,20 @@ impl SurfaceLods {
         }
     }
 
+    /// Whether the view along `path` of dimension `dim` has distant terrain of its own that
+    /// shows the land it looks at (`Lod::shows`), as of the frame before: it is asked before
+    /// this frame's is prepared.
+    pub(super) fn shows(&self, path: &[(u32, u64)], dim: u32, generation: u64) -> bool {
+        Lod::distance() != 0
+            && self.views.iter().any(|v| {
+                v.path == path && v.dim == dim && v.generation == generation && self.frame.wrapping_sub(v.last_frame) <= 1 && v.lod.shows()
+            })
+    }
+
     /// Brings the distant terrain of the view along `path` up to date and answers with where it
     /// is kept, for its draw. None where the view has none of its own to show yet: the main
-    /// camera's (`primary`, `primary_gpu`) is drawn in its place.
+    /// camera's (`primary`, `primary_gpu`) is drawn in its place. `from`: where what `camera`
+    /// shows begins (`Lod::update`).
     pub(super) fn prepare(
         &mut self,
         gpu: &mut dyn Backend,
@@ -126,6 +137,7 @@ impl SurfaceLods {
         path: &[(u32, u64)],
         generation: u64,
         camera: &Camera,
+        from: DVec3,
         frame: &FrameInfo,
         early: &mut weft_render::CommandList,
         far_compute: Option<weft_render::PipelineId>,
@@ -216,6 +228,7 @@ impl SurfaceLods {
             textures,
             seed,
             camera,
+            from,
             &FrameInfo { width, height, slot: frame.slot },
             early,
             far_compute,
@@ -365,6 +378,7 @@ impl Client {
             &[(source, holder)],
             generation,
             &camera,
+            camera.pos,
             frame,
             early,
             self.gpu_terrain.far_lod_pipeline,

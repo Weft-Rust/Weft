@@ -133,6 +133,7 @@ fn a_closed_surface_wears_the_veil_its_holder_says() {
         target: (START - DVec3::Z * 200.).to_array(),
         reach,
         frame: 0,
+        horizon: 0.,
     };
     let (view_key, interest_key, veil_key) =
         (c.ids.surface_view.unwrap(), c.ids.scene_interest.unwrap(), c.ids.surface_veil.expect("the engine declares the veil"));

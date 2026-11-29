@@ -1,11 +1,14 @@
 //! The horizon visible in a display must survive promotion to the primary scene.
 #[path = "support/headless_gpu.rs"]
 mod headless_gpu;
+#[path = "support/lod_kernel.rs"]
+mod lod_kernel;
 #[path = "support/surface_fixture.rs"]
 mod surface_fixture;
 
 use glam::{DVec3, IVec3};
 use headless_gpu::HeadlessGpu;
+use lod_kernel::{dispatch, word};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -14,7 +17,7 @@ use std::{
 use weft_abi::{EntityTransfer, SceneInterest, SurfaceView, data::bytes_of};
 use weft_engine::client::record::Recorded;
 use weft_engine::{
-    client::{Client, lod::LOD_WORDS_PER_TILE, textures::GameTextures},
+    client::{Client, textures::GameTextures},
     config,
     content::{AIR, content},
     gpu_layout::{bind::world as world_binding, lod_draw, lod_face, terrain},
@@ -75,46 +78,6 @@ impl Ground {
             };
             (base + lo as i32 * scale..base + hi as i32 * scale).contains(&(sample[k] * 16 + 8))
         })
-    }
-}
-
-fn word(bytes: &[u8], i: usize) -> u32 {
-    u32::from_ne_bytes(bytes[i * 4..(i + 1) * 4].try_into().unwrap())
-}
-
-// Emulate only the data produced by terrain.wgsl's LOD kernel. All job selection,
-// scheduling, mesh construction, allocation and rendering run through the engine.
-fn dispatch(gpu: &mut HeadlessGpu, commands: &CommandList, overworld_stone: u32) {
-    let mut terrain_lod = false;
-    let mut bindings = BTreeMap::new();
-    for cmd in &commands.cmds {
-        match *cmd {
-            Cmd::SetPipeline(p) => terrain_lod = gpu.pipeline_names[p.0 as usize - 1] == "terrain lod",
-            Cmd::BindBuffer { binding, buffer, .. } => {
-                bindings.insert(binding, buffer);
-            }
-            Cmd::Dispatch { x, y, z } if terrain_lod => {
-                // One workgroup per tile, or groups of samples across each tile.
-                let tiles = if y == 1 { x } else { z };
-                let stone = word(gpu.mapped(bindings[&terrain::binding::DESC]), terrain::d::STONE as usize);
-                let jobs = bindings[&terrain::binding::JOBS];
-                let origins: Vec<i32> = (0..tiles as usize)
-                    .map(|i| word(gpu.mapped(jobs), 4 * i) as i32)
-                    .collect();
-                let output = bytemuck::cast_slice_mut::<u8, u32>(gpu.mapped(bindings[&terrain::binding::OUT]));
-                for (i, origin) in origins.into_iter().enumerate() {
-                    let height = if stone == overworld_stone { if origin < 0 { 48 } else { 60 } } else { 76 };
-                    for sample in
-                        output[i * LOD_WORDS_PER_TILE..(i + 1) * LOD_WORDS_PER_TILE].chunks_exact_mut(terrain::lod::WORDS as usize)
-                    {
-                        sample[0] = stone << 16 | height;
-                        sample[1] = stone << 16;
-                        sample[2] = 0;
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 }
 

@@ -22,12 +22,13 @@ world, which for a holder on a structure is where the structure has carried it.
 ## How far a scene opens
 
 `SceneInterest::reach` is the distance, in blocks, within which the scene is open: the client
-shows it through the holder's surface, and farther the surface stands closed with fog. It is
+shows it through the holder's surface, and farther the surface stands closed with fog, unless
+it has a [horizon](#past-the-reach-the-horizon). It is
 48 (`SceneInterest::REACH`) unless you set it, and a world lets no scene open farther than its
 rule `core:scene_reach`, 128 by default.
 
 ```rust
-SceneInterest { target, dimension, reach: 96.0 }
+SceneInterest { target, dimension, reach: 96.0, ..Default::default() }
 SceneInterest { target, dimension, ..Default::default() } // 48
 ```
 
@@ -37,6 +38,49 @@ The server subscribes the player 16 blocks before that, so that the scene is the
 surface opens, and keeps the subscription for 8 blocks more on the way out, so that a step
 back and forth does not send the scene again. A surface seen inside another view is always
 open.
+
+## Past the reach: the horizon
+
+`SceneInterest::horizon` is a second, farther distance, measured the same way. Between `reach`
+and `horizon` the surface stays open and shows the place behind it without the scene: the
+[distant terrain](surface-terrain.md) of its dimension up to the camera, its sky, air and
+weather. Past `horizon` it stands closed with fog. It is 0 unless you set it, and 0, or any
+distance not past `reach`, means there is no such zone: the surface closes at `reach`, as it
+did before there was a horizon. A world lets no surface stay open farther than its rule
+`core:scene_horizon`, 128 by default; with the rule at 0 no surface has a horizon.
+
+```rust
+SceneInterest { target, dimension, horizon: 128.0, ..Default::default() } // scene to 48, land to 128
+```
+
+For a target in the dimension the player is in, nothing is sent: the client has what it draws.
+For another dimension the server subscribes the player to the dimension alone, from 16 blocks
+before the horizon and for 8 blocks more on the way out, as it does at the reach. The client
+is told that the dimension is seen, its time and weather, the columns and edits its distant
+terrain is not generated with, and their changes from then on. It is sent no cube, no entity
+and no area to make cubes in. Such a subscription takes none of the four areas, and a player
+is told of at most four dimensions besides their own, those with an area first. Coming within
+the reach adds the cubes and what is in them to the dimension already told; going out again
+takes them away and leaves the dimension.
+
+What this costs and does not do:
+
+- Each surface open on a horizon keeps distant terrain of its own, chosen for the whole
+  screen and not for what its opening shows, as every view does. Many far surfaces looking at
+  different places cost as many selections of tiles; `core:surface_views` bounds them.
+- The view opens once the tiles it asks for are there, from under its veil. In a dimension
+  with no distant terrain, with `core:lod_distance` at 0, or at an exit more than 32 blocks
+  under the land, it stays closed.
+- An exit under a roof or in a shallow cave shows the sky and the land around: nothing of what
+  stands at the exit is drawn until the scene is there.
+- The cubes and entities of the scene appear as they arrive, on the way in to the reach,
+  without a veil over the change. Distant terrain gives way to cubes a column at a time.
+- A view of the player's own dimension draws whatever the client has there, cubes and entities
+  included: it is not held to distant terrain alone.
+- A target on a moving structure (`frame`) has no horizon: past its reach the client is not
+  told of the structure, and the surface stands closed.
+- The horizon can be no farther than the client is told of the holder: the simulation distance,
+  128 blocks in a world that starts with 8 cubes, which is why the rule starts there.
 
 ## What is in the scene
 
@@ -90,5 +134,6 @@ w.set_component(holder, &SCENE_INTEREST, SceneInterest {
     target: [40.5, 85.0, -11.5],
     dimension: dimension_key(target_dimension),
     reach: 32.0,
+    ..Default::default()
 });
 ```

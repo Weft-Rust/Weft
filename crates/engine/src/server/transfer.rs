@@ -98,6 +98,7 @@ impl Server {
             p.unsent.clear();
             p.sync_range = None;
             p.surface_views.clear();
+            p.scene_horizons.clear();
             p.surface_terrain.reset();
             p.vis = None;
         }

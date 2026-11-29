@@ -153,21 +153,30 @@ pub struct SceneInterest {
     /// surface (`SurfaceView::center`), or to the holder if it has none. Within it the client
     /// shows the scene through the surface; farther the surface stands closed with fog. The
     /// server sends the scene from a little farther, for it to be there by then, and no world
-    /// lets it open farther than its rule `core:scene_reach`. `REACH` unless set.
+    /// lets it open farther than its rule `core:scene_reach`. `REACH` unless set. `horizon` keeps
+    /// the surface open farther, without the scene.
     pub reach: f64,
     /// The grid `target` is in: 0 for the world's own, or the entity of a moving structure.
     pub frame: u64,
+    /// How far the surface stays open past `reach`, measured as `reach` is. Between the two the
+    /// scene is not sent: the surface shows what a client has of the place without it, its
+    /// distant terrain, sky and air, and stands closed while there is none of that terrain to
+    /// show. Past it the surface is closed with fog. 0, or anything not past `reach`, is no
+    /// such distance: the surface closes at `reach`. No world lets it be farther than its rule
+    /// `core:scene_horizon`. 0 unless set.
+    pub horizon: f64,
 }
 
 impl Default for SceneInterest {
-    /// No subscription: no dimension. `reach` is `REACH`, for `..Default::default()`.
+    /// No subscription: no dimension. `reach` is `REACH` and there is no `horizon`, for
+    /// `..Default::default()`.
     fn default() -> Self {
-        Self { target: [0.; 3], dimension: 0, reach: Self::REACH, frame: 0 }
+        Self { target: [0.; 3], dimension: 0, reach: Self::REACH, frame: 0, horizon: 0. }
     }
 }
 
 impl crate::Schema for SceneInterest {
-    const SCHEMA: &'static str = "{target:[f64;3],dimension:u64,reach:f64,frame:u64}";
+    const SCHEMA: &'static str = "{target:[f64;3],dimension:u64,reach:f64,frame:u64,horizon:f64}";
 }
 
 impl SceneInterest {
@@ -181,7 +190,8 @@ impl SceneInterest {
             return None;
         }
         let interest = crate::data::from_bytes::<Self>(bytes)?;
-        (interest.dimension != 0 && reachable(interest.target) && interest.reach.is_finite() && interest.reach > 0.).then_some(interest)
+        let far = interest.reach.is_finite() && interest.reach > 0. && interest.horizon.is_finite() && interest.horizon >= 0.;
+        (interest.dimension != 0 && reachable(interest.target) && far).then_some(interest)
     }
 }
 

@@ -1,4 +1,6 @@
 //! A scene a player is subscribed to stays theirs while they step back and forth at its edge.
+//! Farther from a surface that asks for a horizon, the player is subscribed to the dimension
+//! without its cubes.
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,6 +22,8 @@ struct World {
     foreign: usize,
     player: u64,
     origin: DVec3,
+    /// The dimension `run` counts the messages of.
+    seen: usize,
 }
 
 fn dimension(c: &Content, name: &str) -> usize {
@@ -49,7 +53,7 @@ fn start(cache: &Path, name: &str) -> World {
     let player = server.players[0].entity;
     let origin = server.dims[primary].entity(player).unwrap().pos;
     server.frozen = true;
-    World { server, client, _connect: connect, primary, foreign, player, origin }
+    World { server, client, _connect: connect, primary, foreign, player, origin, seen: foreign }
 }
 
 impl World {
@@ -92,6 +96,11 @@ impl World {
     /// An observer `along` blocks from the player's eye along X, whose scene opens within
     /// `reach` blocks.
     fn holder(&mut self, along: f64, exit: IVec3, reach: f64) {
+        self.holder_of(self.foreign, along, exit, reach, 0.);
+    }
+
+    /// The same of a scene in dimension `target`, whose surface stays open as far as `horizon`.
+    fn holder_of(&mut self, target: usize, along: f64, exit: IVec3, reach: f64, horizon: f64) {
         let c = content();
         let eye = self.server.dims[self.primary]
             .entity(self.player)
@@ -103,9 +112,10 @@ impl World {
             .spawn(0, c, c.game.player_kind, at);
         let interest = SceneInterest {
             target: (exit * 16 + IVec3::splat(8)).as_dvec3().to_array(),
-            dimension: weft_abi::fnv(c.dims[self.foreign].name.as_bytes()),
+            dimension: weft_abi::fnv(c.dims[target].name.as_bytes()),
             reach,
             frame: 0,
+            horizon,
         };
         self.server.dims[self.primary]
             .entity_region(id)
@@ -118,7 +128,7 @@ impl World {
     /// Ticks with the player `at(tick)` blocks along X, and counts what the scene was sent.
     fn run(&mut self, ticks: u64, at: impl Fn(u64) -> f64) -> BTreeMap<&'static str, usize> {
         let mut sent = BTreeMap::new();
-        let foreign = self.foreign as u32;
+        let foreign = self.seen as u32;
         for tick in 0..ticks {
             self.server.dims[self.primary]
                 .entity_region(self.player)
@@ -135,6 +145,7 @@ impl World {
                     ToClient::Clock { dim, .. } if *dim == foreign => "clock",
                     ToClient::Spawn { dim, .. } | ToClient::Despawn { dim, .. } if *dim == foreign => "entities",
                     ToClient::LodColumns { dim, all: true, .. } if *dim == foreign => "opened",
+                    ToClient::Edits { dim, all: true, .. } if *dim == foreign => "edits",
                     ToClient::Cube { dim, .. } if *dim == foreign => "cube",
                     ToClient::Unload { dim, .. } if *dim == foreign => "unload",
                     ToClient::SurfaceTerrain { .. } => "areas",
@@ -226,6 +237,101 @@ fn an_open_scene_survives_steps_across_its_edge() {
     // Well past the middle the nearer exit does take the place of the farthest.
     let moved = w.run(200, |_| 32.);
     assert!(moved.get("unload") == Some(&343) && moved.contains_key("cube"), "{moved:?}");
+    drop(w);
+
+    // An observer whose surface stays open to a horizon of 100 blocks. Within that the player
+    // is told of the dimension, for its distant terrain: that it is seen, its time, the columns
+    // and the edits its terrain is not generated with. None of its cubes, nothing of what is in
+    // them, and no area for the client to make cubes in.
+    let horizon = 100.;
+    let along = horizon + MARGIN + 4.;
+    let mut w = start(&cache, "horizon");
+    w.exit(EXIT, 31);
+    let c = content();
+    let middle = (EXIT * 16 + IVec3::splat(8)).as_dvec3();
+    w.server.dims[w.foreign]
+        .ensure_region(c, middle)
+        .spawn(0, c, c.game.player_kind, middle);
+    w.holder_of(w.foreign, along, EXIT, SceneInterest::REACH, horizon);
+    let told = |sent: &BTreeMap<&'static str, usize>| {
+        ["opened", "centers", "edits", "cube"]
+            .iter()
+            .any(|label| sent.contains_key(label))
+    };
+    let closed = w.run(40, |_| 3.);
+    assert!(!told(&closed), "a dimension was told past the horizon of its surface: {closed:?}");
+    let far = w.run(60, |_| 5.);
+    assert_eq!((far.get("opened"), far.get("centers"), far.get("edits")), (Some(&1), Some(&1), Some(&1)), "{far:?}");
+    assert!(far.contains_key("clock"), "{far:?}");
+    assert!(
+        !["cube", "entities", "areas", "closed"]
+            .iter()
+            .any(|sent| far.contains_key(sent)),
+        "a horizon was sent a scene: {far:?}"
+    );
+    // Within the reach the scene comes into the dimension already told: its cubes and what is
+    // in them, with no second word of the dimension.
+    let near = along - SceneInterest::REACH - MARGIN + 1.;
+    let scene = w.run(200, |_| near);
+    assert_eq!(
+        (scene.get("cube"), scene.get("opened"), scene.get("edits"), scene.get("centers")),
+        (Some(&343), None, None, None),
+        "{scene:?}"
+    );
+    assert!(scene.contains_key("entities") && scene.contains_key("areas") && !scene.contains_key("closed"), "{scene:?}");
+    // Past it again the cubes and what is in them go, and the dimension stays.
+    let out = w.run(60, |_| near - 10.);
+    assert_eq!((out.get("unload"), out.get("closed"), out.get("opened")), (Some(&343), None, None), "{out:?}");
+    assert!(out.contains_key("entities") && !out.contains_key("cube"), "{out:?}");
+    // The far edge holds as the near one does.
+    for period in [4, 20] {
+        let stepping = w.run(200, side(period, 5., 3.));
+        assert!(only_updates(&stepping), "steps across the horizon every {period} ticks told the dimension again: {stepping:?}");
+    }
+    let left = w.run(40, |_| -5.);
+    assert_eq!(
+        (left.get("closed"), left.get("unload")),
+        (Some(&1), None),
+        "the dimension stayed told past the distance it is held to: {left:?}"
+    );
+    let back = w.run(60, |_| 5.);
+    assert_eq!((back.get("opened"), back.get("centers"), back.get("cube")), (Some(&1), Some(&1), None), "{back:?}");
+    drop(w);
+
+    // A horizon not past the reach is none: the surface closes at its reach. And the world's
+    // rule says how far any may be.
+    let rule = weft_engine::config::by_name("core:scene_horizon").expect("the rule of the engine");
+    let most = weft_engine::config::get(rule);
+    assert_eq!(most, 128., "a world starts with surfaces open to 128 blocks at most");
+    for (name, asked, allowed, opens) in [("within", 30., most, None), ("capped", 1e9, 80., Some(80.)), ("off", 100., 0., None)] {
+        let mut w = start(&cache, name);
+        weft_engine::config::put(rule, allowed);
+        w.exit(EXIT, 31);
+        let edge = opens.unwrap_or(SceneInterest::REACH) + MARGIN;
+        w.holder_of(w.foreign, edge, EXIT, SceneInterest::REACH, asked);
+        let closed = w.run(40, |_| -1.);
+        assert!(!told(&closed), "{name}: a horizon asked at {asked} blocks reached farther: {closed:?}");
+        let inside = w.run(40, |_| 1.);
+        assert_eq!(inside.get("opened"), Some(&1), "{name}: {inside:?}");
+        assert_eq!(inside.contains_key("cube"), opens.is_none(), "{name}: {inside:?}");
+    }
+    weft_engine::config::put(rule, most);
+
+    // A horizon takes the place of no view: two observers with a scene each, and nearer than
+    // both one whose scene opens nearer still, seen for its horizon in a third dimension.
+    let mut w = start(&cache, "beside");
+    for (i, x) in [40., 45.].into_iter().enumerate() {
+        let exit = EXIT + IVec3::X * 40 * i as i32;
+        w.exit(exit, 40 + i as u64);
+        w.holder(x, exit, SceneInterest::REACH);
+    }
+    let third = dimension(c, "base:overworld");
+    w.holder_of(third, 30., EXIT, 4., horizon);
+    let opened = w.run(300, |_| 0.);
+    assert_eq!((opened.get("cube"), opened.get("opened")), (Some(&686), Some(&1)), "{opened:?}");
+    w.seen = third;
+    let left = w.run(40, |_| -95.);
+    assert_eq!((left.get("closed"), left.get("unload")), (Some(&1), None), "the third dimension was not told for its horizon: {left:?}");
     drop(w);
     let _ = std::fs::remove_dir_all(&cache);
 }

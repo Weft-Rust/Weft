@@ -1374,8 +1374,9 @@ impl LodView {
 
 /// The client's distant terrain: which tiles to show, asking for missing ones, taking made ones.
 pub struct Lod {
-    /// The land's height at the camera's column, kept while it stays in it.
-    ground: Option<((u32, IVec2), i32)>,
+    /// The land's height at the camera's column and at that of where its view begins
+    /// (`Lod::update`), each kept while it stays in it.
+    ground: [Option<((u32, IVec2), i32)>; 2],
     jobs: Sender<LodJob>,
     done: (Sender<TileResult>, Receiver<TileResult>),
     dim: u32,
@@ -1429,6 +1430,8 @@ pub struct Lod {
     transitions: FxHashMap<TileKey, Fade>,
     solid: Vec<TileKey>,
     frontier: FxHashSet<TileKey>,
+    /// Whether the tiles shown cover all the last selection asked for, however coarsely.
+    whole: bool,
     hidden: bool,
 }
 
@@ -1452,7 +1455,7 @@ const MASK_MARGIN: i32 = 3;
 impl Lod {
     pub fn new(jobs: Sender<LodJob>, cache_dir: PathBuf, shader: Option<u64>) -> Lod {
         Lod {
-            ground: None,
+            ground: [None; 2],
             jobs,
             done: unbounded(),
             dim: u32::MAX,
@@ -1492,6 +1495,7 @@ impl Lod {
             transitions: FxHashMap::default(),
             solid: Vec::new(),
             frontier: FxHashSet::default(),
+            whole: false,
             hidden: false,
         }
     }
@@ -1602,6 +1606,12 @@ impl Lod {
         self.wanted_at.map(|v| v.pos)
     }
 
+    /// Whether it has the land its camera looks at to show: the dimension has distant terrain,
+    /// the view does not begin under the land, and tiles cover all it asks for.
+    pub(super) fn shows(&self) -> bool {
+        self.terrain.is_some() && self.baking.is_none() && self.wanted_at.is_some() && self.whole && !self.hidden
+    }
+
     pub(super) fn another_view(&self) -> Self {
         let mut view = Self::new(self.jobs.clone(), self.cache_dir.clone(), self.shader);
         if self.baking.is_none() {
@@ -1691,7 +1701,9 @@ impl Lod {
     /// camera's view holds of them. `view`: the view radius in cubes (inside it the real cubes
     /// are drawn). `cubes_coming`: the cubes are loaded around this camera, so those within
     /// `view` that have not come are on their way (`LodView::fill`); around another camera the
-    /// tiles are all there will be where the cubes end.
+    /// tiles are all there will be where the cubes end. `from`: where what the camera shows
+    /// begins, the camera itself unless it looks through an opening that is far before it: under
+    /// the land there, the tiles are left out.
     pub fn update(
         &mut self,
         gpu: &mut dyn weft_render::Backend,
@@ -1701,6 +1713,7 @@ impl Lod {
         textures: &super::textures::GameTextures,
         seed: u64,
         camera: &super::world_render::Camera,
+        from: DVec3,
         frame: &weft_render::FrameInfo,
         early: &mut weft_render::CommandList,
         far_compute: Option<weft_render::PipelineId>,
@@ -1738,7 +1751,8 @@ impl Lod {
             self.remembered.clear();
             self.zoom_only.clear();
             self.zooming = false;
-            self.ground = None;
+            self.ground = [None; 2];
+            self.whole = false;
             self.mask.clear();
             gpu_lod.draw.clear();
             gpu_lod.shadow_tiles.clear();
@@ -1771,8 +1785,12 @@ impl Lod {
         }
 
         self.update_mask(gpu, render, gpu_lod, world, seed, cam, view);
-        let land = self.land_height(c, cam);
-        let hidden = land.is_some_and(|h| cam.y < (h - UNDERGROUND) as f64);
+        let land = self.land_height(c, cam, 0);
+        // A view through an opening shows nothing nearer than the opening: its camera may stand
+        // far behind that, in the hill the opening looks out of.
+        let hidden = self
+            .land_height(c, from, 1)
+            .is_some_and(|h| from.y < (h - UNDERGROUND) as f64);
         // Above the loaded cubes the tiles also fill the middle of the view.
         let spill = self
             .terrain
@@ -1916,9 +1934,11 @@ impl Lod {
                 self.release_zoom(|key| render.remove_lod(gpu_lod, key));
             }
             let mut next = Vec::new();
+            let mut whole = true;
             for &root in needed.iter().filter(|k| k.level == self.max_level) {
-                self.cover(root, &needed, &mut next);
+                whole &= self.cover(root, &needed, &mut next);
             }
+            self.whole = whole;
             if cut {
                 self.frontier.clear();
                 self.transitions.clear();
@@ -2178,16 +2198,16 @@ impl Lod {
         });
     }
 
-    /// How high the land is at the camera's column.
-    fn land_height(&mut self, c: &Content, cam: DVec3) -> Option<i32> {
-        let at = IVec2::new(cam.x.floor() as i32, cam.z.floor() as i32);
-        if self.ground.is_none_or(|g| g.0 != (self.dim, at)) {
+    /// How high the land is at the column of `pos`, kept in `slot` of `ground`.
+    fn land_height(&mut self, c: &Content, pos: DVec3, slot: usize) -> Option<i32> {
+        let at = IVec2::new(pos.x.floor() as i32, pos.z.floor() as i32);
+        if self.ground[slot].is_none_or(|g| g.0 != (self.dim, at)) {
             let height = c.dims[self.dim as usize]
                 .column(self.seed, at.x, at.y)
                 .map_or(i32::MIN, |col| col.height);
-            self.ground = Some(((self.dim, at), height));
+            self.ground[slot] = Some(((self.dim, at), height));
         }
-        self.ground.map(|g| g.1).filter(|&h| h != i32::MIN)
+        self.ground[slot].map(|g| g.1).filter(|&h| h != i32::MIN)
     }
 
     /// Every possible ground-mask lookup for this tile, including the neighbor across a wall,

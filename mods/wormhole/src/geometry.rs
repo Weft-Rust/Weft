@@ -2,8 +2,12 @@
 use weft_sdk::{Passage, Place, SurfaceView, through};
 
 /// How far from a frame its passage stands open, in blocks from a player's eye to the middle
-/// of the opening: farther, the frame is closed with fog.
+/// of the opening.
 pub const REACH: f64 = 48.0;
+/// How far a frame stays open past that, showing the land beyond it without what stands there:
+/// as far as a world lets a surface (its rule `core:scene_horizon`, at most this). Farther, the
+/// frame is closed with fog.
+pub const HORIZON: f64 = 512.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
@@ -81,6 +85,7 @@ impl Frame {
             rotation: Passage::quarter_turns(exit.frame.face.wrapping_sub(self.face).wrapping_add(2)),
             through: through::ALL,
             reach: REACH,
+            horizon: HORIZON,
         }
     }
 }

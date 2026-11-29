@@ -19,6 +19,16 @@ fn subscription_can_request_a_different_target_than_the_output() {
     assert_eq!(SceneInterest::from_bytes(&bytes_of(&interest)), Some(interest));
     let near = SceneInterest { reach: 12., ..interest };
     assert_eq!(SceneInterest::from_bytes(&bytes_of(&near)), Some(near));
+    // A horizon is a seventh word: none unless said, and any distance, also one not past the
+    // reach, which the engine reads as none.
+    assert_eq!(interest.horizon, 0., "an interest that does not say closes at its reach");
+    assert_eq!(bytes_of(&interest).len(), 56);
+    assert_eq!(<SceneInterest as weft_abi::Schema>::SCHEMA, "{target:[f64;3],dimension:u64,reach:f64,frame:u64,horizon:f64}");
+    for horizon in [128., 4.] {
+        let far = SceneInterest { horizon, ..interest };
+        assert_eq!(SceneInterest::from_bytes(&bytes_of(&far)), Some(far));
+    }
+    assert_eq!(SceneInterest::from_bytes(&bytes_of(&interest)[..48]), None, "an interest of before the horizon subscribes to nothing");
     let local = SurfaceOutput { dimension: weft_abi::fnv(b"example:earth"), ..Default::default() };
     assert!(local.valid());
     for invalid in [
@@ -27,6 +37,9 @@ fn subscription_can_request_a_different_target_than_the_output() {
         SceneInterest { reach: 0., ..interest },
         SceneInterest { reach: -4., ..interest },
         SceneInterest { reach: f64::INFINITY, ..interest },
+        SceneInterest { horizon: -1., ..interest },
+        SceneInterest { horizon: f64::NAN, ..interest },
+        SceneInterest { horizon: f64::INFINITY, ..interest },
     ] {
         assert_eq!(SceneInterest::from_bytes(&bytes_of(&invalid)), None);
     }

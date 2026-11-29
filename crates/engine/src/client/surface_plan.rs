@@ -35,6 +35,18 @@ pub(super) enum Held {
     Waiting,
 }
 
+/// How much of what a surface shows the player is near enough for (`abi::SceneInterest`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Zone {
+    /// Within the reach of its scene, or seen inside another view: all of the scene.
+    Near,
+    /// Past that and within its horizon: what the client has of the place without the scene's
+    /// cubes. Its view opens once it has distant terrain to show (`Lod::shows`).
+    Horizon,
+    /// Past both: closed. A view that showed is drawn on while fog closes over it.
+    Far,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Scissor {
     pub(super) x: u32,
@@ -61,6 +73,7 @@ pub(super) struct VisibleSurface {
     pub(super) mirror_x: u32,
     /// Nothing was asked about what it shows: it is only ever closed with fog.
     pub(super) closed: bool,
+    pub(super) zone: Zone,
 }
 
 impl VisibleSurface {
@@ -86,6 +99,25 @@ impl VisibleSurface {
     /// of that the window shows.
     pub(super) fn lens(&self) -> Lens {
         Lens { cam: self.camera, projection: self.clipped, culling: self.culling_projection() }
+    }
+
+    /// Where what the view shows begins: where the middle of its window looks through the plane
+    /// its scene is cut at. Its camera, for a view cut by none.
+    pub(super) fn exit(&self) -> DVec3 {
+        let normal = self.plane.truncate();
+        if normal == glam::Vec3::ZERO || self.window.is_empty() {
+            return self.camera.pos;
+        }
+        let middle = self.window.iter().sum::<glam::Vec2>() / self.window.len() as f32;
+        let unprojected = (self.camera.proj(self.aspect) * self.camera.view()).inverse();
+        let Some(toward) = unprojected
+            .project_point3(middle.extend(0.5))
+            .try_normalize()
+        else {
+            return self.camera.pos;
+        };
+        let along = -self.plane.w / normal.dot(toward);
+        if along.is_finite() && along > 0. { self.camera.pos + (toward * along).as_dvec3() } else { self.camera.pos }
     }
 
     pub(super) fn culling_projection(&self) -> Mat4 {
@@ -115,6 +147,7 @@ impl VisibleSurface {
         window: Vec<glam::Vec2>,
         pixels_per_area: f32,
         pixels: f32,
+        zone: Zone,
     ) -> Option<Self> {
         let remote = Camera::from_surface(&output.pose)?;
         let aspect = if output.mapping == SurfaceOutput::UV {
@@ -157,6 +190,7 @@ impl VisibleSurface {
             mapping: output.mapping,
             mirror_x: output.mirror_x,
             closed: false,
+            zone,
         })
     }
 
@@ -186,6 +220,7 @@ impl VisibleSurface {
             mapping: SurfaceOutput::PROJECTIVE,
             mirror_x: 0,
             closed: true,
+            zone: Zone::Far,
         }
     }
 }
@@ -303,6 +338,7 @@ impl SurfacePlan {
         primary_dimension: u32,
         generation: impl FnOnce(u32) -> Option<u64>,
         held: impl Fn(&[(u32, u64)]) -> (Held, bool),
+        distant: impl FnOnce(&VisibleSurface, Option<u64>) -> bool,
         children_of: impl FnOnce(&VisibleSurface, f32) -> Vec<VisibleSurface>,
     ) -> Option<PlannedPass> {
         let node = self.pending.pop()?;
@@ -342,6 +378,7 @@ impl SurfacePlan {
         let room = self.rendered < MAX_PASSES;
         let wanted = room
             && !view.closed
+            && view.zone != Zone::Far
             && self.wanted < self.limit
             && (first
                 || match state {
@@ -349,7 +386,10 @@ impl SurfacePlan {
                     Held::Waiting => false,
                     Held::New | Held::Shown | Held::Hidden => large && in_time && deep,
                 });
-        let draw_world = room && !view.closed && (wanted || closing) && (!foreign || remote_generation.is_some());
+        // A view of the horizon alone opens once there is distant terrain for it to show, and
+        // then stays as that comes and goes with where it looks.
+        let shows = view.closed || view.zone != Zone::Horizon || closing || distant(view, remote_generation);
+        let draw_world = room && !view.closed && (wanted || closing) && (!foreign || remote_generation.is_some()) && shows;
         if draw_world {
             let child_ref = if direct { node.reference + 1 } else { 0 };
             let children = children_of(view, self.screen_pixels);

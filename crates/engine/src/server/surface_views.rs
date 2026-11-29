@@ -1,5 +1,7 @@
 //! Additional terrain a player sees through nearby surface views. These are
-//! server-selected subscriptions to the normal cube and entity streams.
+//! server-selected subscriptions to the normal cube and entity streams. Farther from a surface
+//! that asks for it, a player is subscribed to the dimension alone: what its distant terrain is
+//! drawn from, and none of its cubes.
 
 use super::*;
 
@@ -8,7 +10,8 @@ use super::*;
 /// (`CUBES_PER_TICK`), in which a player flies some eleven blocks.
 const MARGIN: f64 = 16.0;
 /// An open view counts as this much nearer, both to stay open and against another taking its
-/// place: a step back and forth must not send its scene again.
+/// place: a step back and forth must not send its scene again. So does a dimension told for
+/// its horizon.
 const HOLD: f64 = 8.0;
 const EXIT_RADIUS: i32 = 3;
 use crate::net::MAX_SCENE_VIEWS;
@@ -42,14 +45,20 @@ impl Server {
                                 .map(|(surface, here)| here.to_world(DVec3::from_array(surface.center)));
                             let source = surface.or_else(|| r.entities.holder_pos(id))?;
                             let target = c.dim_by_key(view.dimension)?;
-                            let reach = crate::settings::scene_reach(Some(view.reach)) + MARGIN;
+                            let reach = crate::settings::scene_reach(Some(view.reach));
+                            // What is past the reach of an exit on a structure is not shown:
+                            // the client is not told of the structure there.
+                            let horizon = crate::settings::scene_horizon(view.horizon, reach)
+                                .filter(|_| view.frame == 0)
+                                .map(|horizon| horizon + MARGIN);
+                            let reach = reach + MARGIN;
                             // Around where the exit is in the world: on a structure, where the
                             // structure has it now. The area is of whole cubes, so it follows the
                             // structure a cube at a time, and with it what is sent.
                             let exit = self
                                 .frame_pose(target, view.frame)?
                                 .to_world(DVec3::from_array(view.target));
-                            Some((source, target, cube_of(exit.floor().as_ivec3()), reach))
+                            Some((source, target, cube_of(exit.floor().as_ivec3()), reach, horizon))
                         })
                     })
                     .collect()
@@ -65,7 +74,7 @@ impl Server {
                 let (dim, eye) = centers[index];
                 let mut nearby: Vec<_> = observers[dim as usize]
                     .iter()
-                    .filter_map(|&(source, target, exit, reach)| {
+                    .filter_map(|&(source, target, exit, reach, _)| {
                         let view = (target, View { center: exit, radius: EXIT_RADIUS, up: EXIT_RADIUS, down: EXIT_RADIUS });
                         let held = if player.surface_views.contains(&view) { HOLD } else { 0.0 };
                         let distance = source.distance(eye) - held;
@@ -94,6 +103,42 @@ impl Server {
                 }
                 index += 1;
             }
+            // The dimensions of the surfaces it sees the horizon of: from its own eye, nearest
+            // first, and with those of the views no more than a client holds scenes of.
+            let (dim, eye) = centers[0];
+            let mut far: Vec<_> = observers[dim as usize]
+                .iter()
+                .filter_map(|&(source, target, exit, _, horizon)| {
+                    let held = if player.scene_horizons.iter().any(|(d, _)| *d == target) { HOLD } else { 0.0 };
+                    let distance = source.distance(eye) - held;
+                    (target != dim && distance <= horizon?).then_some((distance, target, exit))
+                })
+                .collect();
+            far.sort_unstable_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| (a.1, a.2.to_array()).cmp(&(b.1, b.2.to_array())))
+            });
+            let mut told: Vec<u32> = Vec::new();
+            for &(target, _) in &views {
+                if target != dim && !told.contains(&target) {
+                    told.push(target);
+                }
+            }
+            let mut horizons: Vec<(u32, IVec3)> = Vec::new();
+            for (_, target, exit) in far {
+                if horizons.iter().any(|(d, _)| *d == target) {
+                    continue;
+                }
+                if !told.contains(&target) {
+                    if told.len() >= MAX_SCENE_VIEWS {
+                        continue;
+                    }
+                    told.push(target);
+                }
+                horizons.push((target, exit));
+            }
+            horizons.sort_unstable_by_key(|(d, exit)| (*d, exit.to_array()));
+            player.scene_horizons = horizons;
             views.sort_unstable_by_key(|(d, v)| (*d, v.center.to_array()));
             if player.surface_views != views {
                 player.surface_views = views;
@@ -129,9 +174,21 @@ pub(super) fn send(
     rate_told: bool,
 ) {
     let destinations = &p.surface_views;
+    let horizons = &p.scene_horizons;
+    // Every dimension it is told of: those its views are in, then those seen farther off.
+    let mut scenes: Vec<u32> = Vec::new();
+    for id in destinations
+        .iter()
+        .map(|(d, _)| *d)
+        .chain(horizons.iter().map(|(d, _)| *d))
+    {
+        if id != p.dim && !scenes.contains(&id) {
+            scenes.push(id);
+        }
+    }
     // Drop whole dimensions first. Within one dimension a second window can still own a cube.
     p.remote_sent.retain(|&id, _| {
-        if destinations.iter().any(|(d, _)| *d == id) {
+        if scenes.contains(&id) {
             return true;
         }
         p.conn
@@ -139,17 +196,23 @@ pub(super) fn send(
         p.scene_centers.remove(&id);
         false
     });
-    for (index, &(id, _)) in destinations.iter().enumerate() {
-        if id == p.dim || destinations[..index].iter().any(|(other, _)| *other == id) {
-            continue;
-        }
+    for id in scenes {
         let dim = &dims[id as usize];
         let views: Vec<_> = destinations
             .iter()
             .filter_map(|&(d, v)| (d == id).then_some(v))
             .collect();
         let opening = !p.remote_sent.contains_key(&id);
-        let centers: Vec<IVec3> = views.iter().map(|v| v.center).collect();
+        // Seen for its horizon alone, it is around the exit seen: no cube of it is sent, and
+        // what was sent while a view was open there is let go of below.
+        let centers: Vec<IVec3> = if views.is_empty() {
+            horizons
+                .iter()
+                .filter_map(|&(d, exit)| (d == id).then_some(exit))
+                .collect()
+        } else {
+            views.iter().map(|v| v.center).collect()
+        };
         if p.scene_centers.get(&id) != Some(&centers) {
             p.conn
                 .send(ToClient::SurfaceScene { dim: id, centers: centers.clone() });

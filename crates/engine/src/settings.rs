@@ -180,6 +180,14 @@ pub fn scene_reach(asked: Option<f64>) -> f64 {
         .unwrap_or(weft_abi::SceneInterest::REACH)
         .min(number("core:scene_reach"))
 }
+/// How far a surface stays open past `reach`, the reach of its scene (`scene_reach`), showing
+/// the place behind it without the scene: what its holder asks (`abi::SceneInterest::horizon`),
+/// and no farther than the world's rule `core:scene_horizon`. None where that is not past
+/// `reach`: the surface closes at `reach`. The server and the client both ask here.
+pub fn scene_horizon(asked: f64, reach: f64) -> Option<f64> {
+    let horizon = asked.min(number("core:scene_horizon"));
+    (horizon > reach).then_some(horizon)
+}
 pub fn frustum_culling() -> bool {
     number("core:frustum_culling") != 0.0
 }

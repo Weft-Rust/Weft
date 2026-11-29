@@ -194,6 +194,10 @@ pub struct Player {
     sync_range: Option<(View, View)>,
     /// Additional views in this dimension requested by visible surface components.
     surface_views: Vec<(u32, View)>,
+    /// The dimensions it is near enough to a surface to be shown without their cubes
+    /// (`abi::SceneInterest::horizon`), each with the cube of the nearest such exit: it is told
+    /// of them as of one seen through a surface, less the cubes and what is in them.
+    scene_horizons: Vec<(u32, IVec3)>,
     remote_sent: rustc_hash::FxHashMap<u32, FxHashSet<IVec3>>,
     /// The cubes its client was last told each dimension it sees through surfaces is seen
     /// around (`ToClient::SurfaceScene`).
@@ -640,6 +644,7 @@ impl Server {
                 unsent: FxHashSet::default(),
                 sync_range: None,
                 surface_views: Vec::new(),
+                scene_horizons: Vec::new(),
                 remote_sent: Default::default(),
                 scene_centers: Default::default(),
                 surface_terrain: Default::default(),

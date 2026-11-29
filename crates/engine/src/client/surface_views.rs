@@ -2,7 +2,7 @@ use super::{
     Client,
     modui::ClientView,
     record::Lens,
-    surface_plan::{PlannedPass, SurfacePlan, VisibleSurface},
+    surface_plan::{PlannedPass, SurfacePlan, VisibleSurface, Zone},
     world_render::{ApertureVertex, Camera, clip_polygon, projected_apertures, signed_area},
 };
 use glam::{DVec3, Vec2};
@@ -26,8 +26,10 @@ struct Candidate {
     footprint: Vec<ApertureVertex>,
     near: f32, // maximum fragment depth (reverse Z)
     far: f32,
-    /// Farther than its scene opens: it gets its fog and no view.
-    closed: bool,
+    /// How near the player is to it, and whether its holder asks for a horizon at all: one that
+    /// does not is closed at once past its reach, with nothing to close over.
+    zone: Zone,
+    horizon: bool,
 }
 
 /// Remove the part hidden by an opaque aperture with a disjoint, nearer depth range.
@@ -79,18 +81,19 @@ impl Client {
         }
     }
 
-    /// How far the scene behind the surface of `holder` is open (`settings::scene_reach`): what
-    /// the interest the server shared of it asks.
-    fn scene_reach(&self, holder: u64) -> f64 {
+    /// How far the scene behind the surface of `holder` is open (`settings::scene_reach`), and
+    /// how far the surface stays open past that without it (`settings::scene_horizon`): what the
+    /// interest the server shared of it asks.
+    fn scene_distances(&self, holder: u64) -> (f64, Option<f64>) {
         let asked = crate::content::content()
             .ids
             .scene_interest
             .and_then(
                 |key| if holder == self.player_id { self.components.get(&key) } else { self.here.entity_components.get(&(holder, key)) },
             )
-            .and_then(|bytes| weft_abi::SceneInterest::from_bytes(bytes))
-            .map(|interest| interest.reach);
-        crate::settings::scene_reach(asked)
+            .and_then(|bytes| weft_abi::SceneInterest::from_bytes(bytes));
+        let reach = crate::settings::scene_reach(asked.map(|interest| interest.reach));
+        (reach, asked.and_then(|interest| crate::settings::scene_horizon(interest.horizon, reach)))
     }
 
     /// How the surface at the end of `path` says it looks while closed (`SurfaceVeil`), if its
@@ -118,11 +121,20 @@ impl Client {
             self.here.world.dim,
             |dim| self.surfaces.scenes.get(&dim).map(|scene| scene.generation),
             |path| self.surfaces.renderer.held(path),
+            |view, generation| {
+                matches!(view.path[..], [(_, holder)] if self.surfaces.renderer.opened(holder))
+                    || self
+                        .surfaces
+                        .lods
+                        .shows(&view.path, view.dimension, generation.unwrap_or(0))
+            },
             |view, pixels| self.surface_views(&view.lens(), view.aspect, Some(view), pixels),
         )
     }
 
-    fn surface_output(&self, client: &mut ClientView, holder: u64, surface: SurfaceView, viewer: ViewPose) -> Option<SurfaceOutput> {
+    /// What the mod that owns the surface of `holder` says it shows `viewer`, in the grid the mod
+    /// names (`SurfaceOutput::frame`). None for a surface that shows nothing.
+    fn surface_asked(&self, client: &mut ClientView, holder: u64, surface: SurfaceView, viewer: ViewPose) -> Option<SurfaceOutput> {
         // An entity's kind says whose surface it is. A block is known only by the components
         // it holds: the cameras blocks registered are asked in turn.
         let content = crate::content::content();
@@ -163,12 +175,21 @@ impl Client {
         }
         let enabled = args.has_output != 0 && args.output.valid();
         log::trace!(target:"surface_trace", "frame={} event=output holder={holder} enabled={enabled} target_key={} clip={:?}", self.surfaces.frame, args.output.dimension, args.output.clip_plane);
-        let output = enabled.then_some(args.output)?;
+        enabled.then_some(args.output)
+    }
+
+    /// What a mod said a surface shows (`surface_asked`), in the world. None while the client
+    /// does not have the structure whose grid the mod named.
+    fn output_in_world(&self, output: SurfaceOutput) -> Option<SurfaceOutput> {
         if output.frame == 0 {
             return Some(output);
         }
-        let place = self.frame_drawn(content.dim_by_key(output.dimension)?, output.frame)?;
+        let place = self.frame_drawn(crate::content::content().dim_by_key(output.dimension)?, output.frame)?;
         Some(crate::opening::output_from(output, place))
+    }
+
+    fn surface_output(&self, client: &mut ClientView, holder: u64, surface: SurfaceView, viewer: ViewPose) -> Option<SurfaceOutput> {
+        self.output_in_world(self.surface_asked(client, holder, surface, viewer)?)
     }
 
     /// Keep at most one directly reachable, offscreen aperture warm.
@@ -240,11 +261,22 @@ impl Client {
         let geometry = surfaces.iter().map(|(&id, &surface)| (id, surface));
         // A surface the main camera sees opens its scene within the reach its holder asks,
         // measured as the server measures what it sends: from the player's eye to the middle of
-        // the surface. Farther it stands closed with fog. Inside a view nothing is measured:
+        // the surface. Farther, within the horizon its holder asks, it shows the place without
+        // the scene, and past that it stands closed with fog. Inside a view nothing is measured:
         // the virtual eye may be far behind the physical exit in a corridor.
         let eye = self.smooth_pos() + DVec3::Y * self.player.eye;
-        let closed = |holder: u64, surface: &SurfaceView| {
-            parent.is_none() && DVec3::from_array(surface.center).distance(eye) > self.scene_reach(holder)
+        let zone = |holder: u64, surface: &SurfaceView| {
+            if parent.is_some() {
+                return (Zone::Near, false);
+            }
+            let distance = DVec3::from_array(surface.center).distance(eye);
+            let (reach, horizon) = self.scene_distances(holder);
+            let zone = match horizon {
+                _ if distance <= reach => Zone::Near,
+                Some(horizon) if distance <= horizon => Zone::Horizon,
+                _ => Zone::Far,
+            };
+            (zone, horizon.is_some())
         };
         let mut calls = 0;
         let (candidates, mut candidates_in_view) =
@@ -276,7 +308,8 @@ impl Client {
                     .iter()
                     .map(|v| (v.point[2] / v.point[3]).clamp(0., 1.));
                 let (near, far) = depths.fold((0_f32, 1_f32), |(near, far), d| (near.max(d), far.min(d)));
-                Some(Candidate { holder, surface: *surface, aperture, footprint, near, far, closed: closed(holder, surface) })
+                let (zone, horizon) = zone(holder, surface);
+                Some(Candidate { holder, surface: *surface, aperture, footprint, near, far, zone, horizon })
             });
         let multiple = candidates_in_view.len() > 1;
         candidates_in_view.sort_unstable_by(|a, b| {
@@ -286,7 +319,7 @@ impl Client {
         });
         let mut covers: Vec<Cover> = Vec::new();
         let visible: Vec<_> = candidates_in_view.into_iter().filter_map(|candidate| {
-            let Candidate { holder, surface, aperture, mut footprint, near, far, closed } = candidate;
+            let Candidate { holder, surface, aperture, mut footprint, near, far, zone, horizon } = candidate;
             for cover in &covers {
                 if cover.min_depth > near + 1e-6 {
                     cover.subtract(&mut footprint);
@@ -305,15 +338,22 @@ impl Client {
             if area < 0. {
                 projected.reverse();
             }
+            let mut path = parent.map_or_else(Vec::new, |p| p.path.clone());
+            path.push((dim, holder));
             // A wall of displays: the nearest are asked what they show, the rest only close. So
-            // does one too far to open.
-            if closed || calls >= super::surface_plan::MAX_ASKED {
-                let mut path = parent.map_or_else(Vec::new, |p| p.path.clone());
-                path.push((dim, holder));
+            // does one too far to open, unless it has a horizon the player has just gone past
+            // and its view still shows: that is drawn on while fog closes over it.
+            let closing = zone == Zone::Far && horizon && self.surfaces.renderer.showing(&path);
+            if (zone == Zone::Far && !closing) || calls >= super::surface_plan::MAX_ASKED {
                 return Some(VisibleSurface::closed(path, aperture, camera, projection, dim, aspect, pixels));
             }
             calls += 1;
-            let output = self.surface_output(&mut client, holder, surface, viewer)?;
+            let asked = self.surface_asked(&mut client, holder, surface, viewer)?;
+            // An exit on a structure the client does not have: the scene will bring it. Past the
+            // reach of the scene nothing will, and the surface stands closed.
+            let Some(output) = self.output_in_world(asked) else {
+                return (zone != Zone::Near).then(|| VisibleSurface::closed(path, aperture, camera, projection, dim, aspect, pixels));
+            };
             // Keep the overlap checks bounded even in scenes with many tiny displays.
             let cover = (multiple && covers.len() < super::surface_plan::MAX_PASSES)
                 .then(|| Cover { polygon: projected.clone(), min_depth: far });
@@ -337,9 +377,7 @@ impl Client {
             if signed_area < 0. {
                 window.reverse();
             }
-            let mut path = parent.map_or_else(Vec::new, |p| p.path.clone());
-            path.push((dim, holder));
-            let view = VisibleSurface::new(path, &surface, aperture, output, aspect, window, pixels / signed_area.abs(), pixels)?;
+            let view = VisibleSurface::new(path, &surface, aperture, output, aspect, window, pixels / signed_area.abs(), pixels, zone)?;
             covers.extend(cover);
             Some(view)
         }).collect();

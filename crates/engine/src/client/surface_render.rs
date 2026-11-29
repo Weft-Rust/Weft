@@ -19,7 +19,8 @@ use join::*;
 use pass::*;
 use targets::{Rect, Targets, ViewTexture};
 
-use super::surface_plan::{Held, Scissor, SurfacePlan, VisibleSurface};
+use super::surface_lod::Kept;
+use super::surface_plan::{Held, Scissor, SurfacePlan, VisibleSurface, Zone};
 use glam::{DVec3, Mat4};
 use weft_abi::SurfaceVeil;
 use weft_render::*;
@@ -59,6 +60,11 @@ pub(super) struct SurfaceRenderer {
     /// The pictures views are drawn into.
     targets: Targets,
     seals: Seals,
+    /// The holders in the dimension shown whose surface has opened on its horizon and has not
+    /// been seen past it since. Such a view opened once it had distant terrain to show; what it
+    /// keeps goes while the player looks away (`UNUSED_FRAMES`), and it is not to close for
+    /// that again when the player looks back.
+    opened: rustc_hash::FxHashSet<u64>,
     /// Scenes whose actors are loaded, as of which generation and tick.
     prepared: rustc_hash::FxHashMap<u32, (u64, u64)>,
     pub(super) assets: Assets,
@@ -117,6 +123,7 @@ impl SurfaceRenderer {
             passes: Vec::new(),
             targets: Targets::default(),
             seals: Seals::default(),
+            opened: Default::default(),
             prepared: Default::default(),
             assets: assets.clone(),
         })
@@ -176,6 +183,18 @@ impl SurfaceRenderer {
         (held, pass.veil < 1.)
     }
 
+    /// Whether the view along `path` still shows through its fog, whatever a plan says of it now.
+    pub(super) fn showing(&self, path: &[(u32, u64)]) -> bool {
+        self.passes
+            .iter()
+            .any(|pass| pass.seen && pass.veil < 1. && pass.path == path)
+    }
+
+    /// Whether the surface of `holder` has opened on its horizon (`opened`).
+    pub(super) fn opened(&self, holder: u64) -> bool {
+        self.opened.contains(&holder)
+    }
+
     /// Before a plan is drawn: frees the passes of views not drawn for a while.
     fn begin(&mut self, gpu: &mut dyn Backend, frame: u64) {
         self.targets.begin_frame(gpu);
@@ -231,6 +250,43 @@ impl Client {
         }
     }
 
+    /// Brings the distant terrain of `view` up to date for this frame (`SurfaceLods::prepare`):
+    /// of the scene it shows, as of `generation`, or of the dimension shown. `primary`: the main
+    /// camera's, which is in the state taken out for the frame.
+    fn view_lod(
+        &mut self,
+        gpu: &mut dyn Backend,
+        early: &mut CommandList,
+        frame: &FrameInfo,
+        textures: &super::GameTextures,
+        primary: &super::world_render::LodGpu,
+        view: &VisibleSurface,
+        shown: Shown,
+        generation: u64,
+        deadline: std::time::Instant,
+    ) -> Option<Kept> {
+        let (world, _) = shown.world(&self.here.world, &self.here.entities, &self.surfaces.scenes)?;
+        self.surfaces.lods.prepare(
+            gpu,
+            &mut self.render,
+            &self.lod,
+            primary,
+            textures,
+            world,
+            self.seed,
+            &view.path,
+            generation,
+            &view.camera,
+            view.exit(),
+            frame,
+            early,
+            self.gpu_terrain.far_lod_pipeline,
+            view.aspect,
+            self.view_radius,
+            deadline,
+        )
+    }
+
     pub(super) fn draw_surfaces(
         &mut self,
         gpu: &mut dyn Backend,
@@ -248,6 +304,11 @@ impl Client {
             .begin_frame(gpu, &mut self.render, &self.surfaces.scenes, self.here.world.dim, warm);
         let deadline = start + self.budget;
         self.surfaces.renderer.begin(gpu, self.surfaces.frame);
+        let placed = &self.surfaces.placed;
+        self.surfaces
+            .renderer
+            .opened
+            .retain(|holder| placed.contains_key(holder));
         self.surfaces.renderer.clock = (self.surfaces.renderer.clock + self.frame_dt) % 4096.;
         for pass in &mut self.surfaces.renderer.passes {
             if pass.source.is_some_and(|(dim, generation)| {
@@ -309,6 +370,24 @@ impl Client {
                 window: view.window.clone(),
             });
             let clock = self.surfaces.renderer.clock;
+            // A scene elsewhere, or the world shown seen from another place.
+            let (shown, generation) = match node.remote_generation {
+                Some(generation) => (Shown::Scene(view.dimension), generation),
+                None => (Shown::Here, 0),
+            };
+            // A view of the horizon alone that the frame has room for stays closed until it has
+            // distant terrain to show: that is made meanwhile, as it is for a view drawn.
+            let here = view.dimension == self.here.world.dim;
+            if view.zone == Zone::Horizon && node.wanted && !node.draw_world && (here || node.remote_generation.is_some()) {
+                self.view_lod(gpu, early, frame, textures, &main_view.terrain.lod, view, shown, generation, deadline);
+            }
+            if let [(_, holder)] = view.path[..] {
+                match view.zone {
+                    Zone::Horizon if node.draw_world => self.surfaces.renderer.opened.insert(holder),
+                    Zone::Far if !node.draw_world => self.surfaces.renderer.opened.remove(&holder),
+                    _ => false,
+                };
+            }
             // How its holder says it looks closed, if it says.
             let look = self.surface_veil(&view.path);
             let look = look.as_ref();
@@ -355,11 +434,6 @@ impl Client {
                 aperture(parent, pipeline, aperture_buf, count);
                 continue;
             }
-            // A scene elsewhere, or the world shown seen from another place.
-            let (shown, generation) = match node.remote_generation {
-                Some(generation) => (Shown::Scene(view.dimension), generation),
-                None => (Shown::Here, 0),
-            };
             log::trace!(target: "surface_trace", "frame={} event=draw path={:?} main_dim={} target_dim={} generation={generation}",
                 self.surfaces.frame, view.path, self.here.world.dim, view.dimension);
             // Its picture: that of the view around it for one drawn through the stencil; else
@@ -396,27 +470,7 @@ impl Client {
                 stages = stages.with(Stages::PRECIPITATION);
             }
             // The view's own distant terrain, or the main camera's while it has none.
-            let kept = {
-                let Some((world, _)) = shown.world(&self.here.world, &self.here.entities, &self.surfaces.scenes) else { continue };
-                self.surfaces.lods.prepare(
-                    gpu,
-                    &mut self.render,
-                    &self.lod,
-                    &main_view.terrain.lod,
-                    textures,
-                    world,
-                    self.seed,
-                    &view.path,
-                    generation,
-                    &view.camera,
-                    frame,
-                    early,
-                    self.gpu_terrain.far_lod_pipeline,
-                    view.aspect,
-                    self.view_radius,
-                    deadline,
-                )
-            };
+            let kept = self.view_lod(gpu, early, frame, textures, &main_view.terrain.lod, view, shown, generation, deadline);
             // Poses and animation state belong to this scene. Entity IDs and coordinates from a
             // different dimension must never reach the primary pass.
             let pass = &mut self.surfaces.renderer.passes[slot];

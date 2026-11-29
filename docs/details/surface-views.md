@@ -23,12 +23,17 @@ is laid over a view the player looks at straight; a view inside another has none
 wires, particles and the text of signs are not drawn in a view. The player's setting `core:surface_views` is how many views a
 frame draws at most; the rest, and all of them at 0, stand closed with fog. So does a surface
 the player is farther from than its scene opens (`SceneInterest::reach`, 48 blocks for a holder
-that does not say). A holder can say how its surface looks closed: see [below](#a-closed-surface).
+that does not say), unless its holder asks for a [horizon](scene-interest.md#past-the-reach-the-horizon):
+up to that the view is drawn without the scene, with the distant terrain, sky and air of the
+place, and fog closes over it past that. A holder can say how its surface looks closed: see
+[below](#a-closed-surface).
 
 ## A closed surface
 
-A surface whose view is not drawn stands closed with a veil: past the reach of its scene, while
-the scene is not there yet, or in a frame with no room for one view more. Unless its holder says
+A surface whose view is not drawn stands closed with a veil: past the reach of its scene and its
+horizon, while the scene or the distant terrain a horizon shows is not there yet, or in a frame
+with no room for one view more. A view that showed a horizon closes under the veil as the
+player goes past it, as one the frame has no more room for does. Unless its holder says
 otherwise the veil is fog of the color of the air, a little uneven and drifting. `SURFACE_VEIL`
 on the holder says how it looks instead:
 

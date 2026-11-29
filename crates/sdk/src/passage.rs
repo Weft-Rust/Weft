@@ -10,7 +10,8 @@
 //!     r.block(&GATE).passage(&WAYS);
 //! }
 //! // When the way opens, and again whenever it changes:
-//! let way = Passage { opening, target, rotation: Passage::quarter_turns(2), through: through::ALL, reach: SceneInterest::REACH };
+//! let way =
+//!     Passage { opening, target, rotation: Passage::quarter_turns(2), through: through::ALL, reach: SceneInterest::REACH, horizon: 0. };
 //! WAYS.set(&w, Holder::block_id(id), &way);
 //! // When it closes:
 //! WAYS.close(&w, Holder::block_id(id));
@@ -38,6 +39,9 @@ pub struct Passage {
     /// How far the scene beyond stands open, in blocks from a player's eye to the middle of the
     /// opening (`SceneInterest::reach`; `SceneInterest::REACH` is the usual).
     pub reach: f64,
+    /// How far the opening stays open past that, showing the land beyond without what stands on
+    /// it (`SceneInterest::horizon`). 0 for an opening that closes at `reach`.
+    pub horizon: f64,
 }
 
 /// The passages a mod keeps: two components of its own, by which it knows its holders and counts
@@ -192,6 +196,7 @@ impl Passage {
             rotation: link.rotation,
             through: link.through,
             reach: interest.map_or(SceneInterest::REACH, |interest| interest.reach),
+            horizon: interest.map_or(0., |interest| interest.horizon),
         })
     }
 }
@@ -214,6 +219,7 @@ impl Passages {
             dimension: passage.target.dimension,
             reach: passage.reach,
             frame: passage.target.frame,
+            horizon: passage.horizon,
         };
         put(w, holder, &SURFACE_VIEW, passage.opening);
         put(w, holder, &SURFACE_LINK, passage.link());

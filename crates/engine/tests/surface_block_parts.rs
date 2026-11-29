@@ -170,6 +170,7 @@ fn a_view_of_another_dimension_draws_the_moving_parts_of_its_blocks_as_the_main_
         target: eye.to_array(),
         reach: SceneInterest::REACH,
         frame: 0,
+        horizon: 0.,
     };
     server.send(ToClient::SharedComponents {
         dim: home,

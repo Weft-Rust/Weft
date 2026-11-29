@@ -91,7 +91,9 @@ crosses again. That is how a way whose far side is not loaded yet behaves.
 ## One description in the SDK
 
 `Passage` is a way through a surface said once: the opening's rectangle, the target place, the
-rotation and what goes through. `Passages` keeps them for a mod, with two components of the
+rotation, what goes through, and how far the opening shows the scene beyond (`reach`) and the
+land beyond without it (`horizon`, 0 for none: see
+[Scene interest](scene-interest.md#past-the-reach-the-horizon)). `Passages` keeps them for a mod, with two components of the
 mod's own (a mark on holders with an open way, and each player's count of crossings).
 
 ```rust
