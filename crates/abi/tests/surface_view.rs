@@ -20,7 +20,7 @@ fn subscription_can_request_a_different_target_than_the_output() {
     let near = SceneInterest { reach: 12., ..interest };
     assert_eq!(SceneInterest::from_bytes(&bytes_of(&near)), Some(near));
     // A horizon is a seventh word: none unless said, and any distance, also one not past the
-    // reach, which the engine reads as none.
+    // reach.
     assert_eq!(interest.horizon, 0., "an interest that does not say closes at its reach");
     assert_eq!(bytes_of(&interest).len(), 56);
     assert_eq!(<SceneInterest as weft_abi::Schema>::SCHEMA, "{target:[f64;3],dimension:u64,reach:f64,frame:u64,horizon:f64}");

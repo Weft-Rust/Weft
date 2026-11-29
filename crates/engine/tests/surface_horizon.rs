@@ -246,6 +246,27 @@ fn a_surface_past_its_reach_shows_the_horizon_of_its_place() {
     let closed = scene.gate(3.);
     assert_eq!((closed.pipeline.as_str(), closed.closed), ("surface seal", 1.), "a gate past its horizon stayed open");
 
+    // The player's own setting closes what the holder and the world would open: a gate within
+    // its reach, farther than the player lets any be open.
+    let own = config::by_name("core:surface_distance").unwrap();
+    assert_eq!(config::get(own), 512., "a player starts with no limit of their own");
+    say(100., 0., 0);
+    assert_eq!(scene.gate(2.).pipeline, "surface view");
+    config::put(own, AWAY - 12.);
+    assert_eq!(scene.gate(0.07).closed, 1., "a gate past the player's own distance stayed open");
+    assert_eq!(scene.gate(3.).pipeline, "surface seal");
+    config::put(own, 512.);
+    assert_eq!(scene.gate(2.).pipeline, "surface view");
+    // And no scene opens past the simulation distance, where the client is told of no holder.
+    let simulated = config::by_name("core:simulation_distance").unwrap();
+    assert_eq!(weft_engine::settings::scene_reach(Some(1e9)), 128.);
+    config::put(simulated, 3.);
+    assert_eq!(weft_engine::settings::scene_reach(Some(1e9)), 48.);
+    assert_eq!(weft_engine::settings::scene_horizon(1e9, 48.), Some(48.), "a horizon past the simulation distance");
+    assert_eq!(weft_engine::settings::scene_horizon(0., 48.), None);
+    assert_eq!(scene.gate(0.07).closed, 1., "a gate past the simulation distance stayed open");
+    config::put(simulated, 8.);
+
     // An exit on a structure the client is not told of, within the horizon: closed, and there.
     say(SceneInterest::REACH, 100., 999);
     for _ in 0..4 {

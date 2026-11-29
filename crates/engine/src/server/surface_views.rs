@@ -48,10 +48,7 @@ impl Server {
                             let reach = crate::settings::scene_reach(Some(view.reach));
                             // What is past the reach of an exit on a structure is not shown:
                             // the client is not told of the structure there.
-                            let horizon = crate::settings::scene_horizon(view.horizon, reach)
-                                .filter(|_| view.frame == 0)
-                                .map(|horizon| horizon + MARGIN);
-                            let reach = reach + MARGIN;
+                            let horizon = crate::settings::scene_horizon(view.horizon, reach).filter(|_| view.frame == 0);
                             // Around where the exit is in the world: on a structure, where the
                             // structure has it now. The area is of whole cubes, so it follows the
                             // structure a cube at a time, and with it what is sent.
@@ -69,6 +66,11 @@ impl Server {
             let mut views = Vec::new();
             // From the player's eye, then from the middle of each exit for what is seen there.
             let mut centers = vec![(player.dim, entity.pos + DVec3::Y * entity.eye(c))];
+            // No farther from the player's own eye than its client shows anything through a
+            // surface, and with 0 nothing at all: no margin either, for nothing ever opens.
+            // What is seen through an exit is not measured by that, here or there.
+            let limit = player.surface_distance;
+            let none = limit <= 0.0;
             let mut index = 0;
             while index < centers.len() && views.len() < MAX_SCENE_VIEWS {
                 let (dim, eye) = centers[index];
@@ -78,7 +80,8 @@ impl Server {
                         let view = (target, View { center: exit, radius: EXIT_RADIUS, up: EXIT_RADIUS, down: EXIT_RADIUS });
                         let held = if player.surface_views.contains(&view) { HOLD } else { 0.0 };
                         let distance = source.distance(eye) - held;
-                        (distance <= reach).then_some((distance, view))
+                        let reach = if index == 0 { reach.min(limit) } else { reach };
+                        (!(none && index == 0) && distance <= reach + MARGIN).then_some((distance, view))
                     })
                     .collect();
                 nearby.sort_unstable_by(|a, b| {
@@ -111,7 +114,7 @@ impl Server {
                 .filter_map(|&(source, target, exit, _, horizon)| {
                     let held = if player.scene_horizons.iter().any(|(d, _)| *d == target) { HOLD } else { 0.0 };
                     let distance = source.distance(eye) - held;
-                    (target != dim && distance <= horizon?).then_some((distance, target, exit))
+                    (!none && target != dim && distance <= horizon?.min(limit) + MARGIN).then_some((distance, target, exit))
                 })
                 .collect();
             far.sort_unstable_by(|a, b| {

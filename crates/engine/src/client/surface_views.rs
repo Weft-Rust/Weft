@@ -93,7 +93,10 @@ impl Client {
             )
             .and_then(|bytes| weft_abi::SceneInterest::from_bytes(bytes));
         let reach = crate::settings::scene_reach(asked.map(|interest| interest.reach));
-        (reach, asked.and_then(|interest| crate::settings::scene_horizon(interest.horizon, reach)))
+        let horizon = asked.and_then(|interest| crate::settings::scene_horizon(interest.horizon, reach));
+        // And no farther than the player lets any surface be open, as the server was told.
+        let limit = crate::settings::surface_distance();
+        (reach.min(limit), horizon.map(|horizon| horizon.min(limit)))
     }
 
     /// How the surface at the end of `path` says it looks while closed (`SurfaceVeil`), if its

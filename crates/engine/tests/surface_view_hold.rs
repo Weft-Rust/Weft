@@ -317,6 +317,32 @@ fn an_open_scene_survives_steps_across_its_edge() {
     }
     weft_engine::config::put(rule, most);
 
+    // A player who lets surfaces be open to 32 blocks is sent nothing for one farther, neither
+    // the scene within its reach nor the dimension within its horizon.
+    let mut w = start(&cache, "own");
+    w.client.send(ToServer::SurfaceDistance(32));
+    w.exit(EXIT, 31);
+    w.holder_of(w.foreign, 32. + MARGIN, EXIT, SceneInterest::REACH, horizon);
+    let closed = w.run(40, |_| -1.);
+    assert!(!told(&closed), "a player was sent a scene past their own distance: {closed:?}");
+    let inside = w.run(40, |_| 1.);
+    assert!(inside.get("opened") == Some(&1) && inside.contains_key("cube"), "{inside:?}");
+    // The setting moved out, the dimension stays as the scene goes past its reach.
+    w.client.send(ToServer::SurfaceDistance(512));
+    let out = w.run(60, |_| -40.);
+    assert!(out.contains_key("unload") && !out.contains_key("closed"), "{out:?}");
+    drop(w);
+
+    // And one who lets none be open is sent nothing however near, without the margin a scene
+    // is sent ahead by: nothing is to open.
+    let mut w = start(&cache, "none");
+    w.client.send(ToServer::SurfaceDistance(0));
+    w.exit(EXIT, 31);
+    w.holder_of(w.foreign, MARGIN, EXIT, SceneInterest::REACH, horizon);
+    let near = w.run(40, |_| 8.);
+    assert!(!told(&near), "a player who lets no surface be open was sent a scene: {near:?}");
+    drop(w);
+
     // A horizon takes the place of no view: two observers with a scene each, and nearer than
     // both one whose scene opens nearer still, seen for its horizon in a third dimension.
     let mut w = start(&cache, "beside");

@@ -25,7 +25,22 @@ world, which for a holder on a structure is where the structure has carried it.
 shows it through the holder's surface, and farther the surface stands closed with fog, unless
 it has a [horizon](#past-the-reach-the-horizon). It is
 48 (`SceneInterest::REACH`) unless you set it, and a world lets no scene open farther than its
-rule `core:scene_reach`, 128 by default.
+rule `core:scene_reach`, 128 by default, nor farther than its simulation distance
+(`core:simulation_distance` cubes of 16 blocks, 8 by default): past that the client is not told
+of the holder and has no surface to draw. Ask for more than any world gives, 512, to have
+the scene open as far as the world lets it.
+
+The 16 blocks the server sends a scene ahead of its opening (below) are within what it tells
+of only while the reach is that much less than the simulation distance. A scene that opens at
+the simulation distance itself is subscribed to as its holder comes to be told, and its
+surface stands closed, or shows the horizon, for the second its cubes take to come.
+
+A player can close surfaces nearer than all this with their setting `core:surface_distance`
+(Video, "Portal distance"; 512, no limit, by default): a surface farther from them than that
+stands closed, whatever its reach and horizon, and the server, told of the setting
+(`ToServer::SurfaceDistance`), sends neither scene nor dimension for it. At 0 every surface stands closed and nothing is
+sent for any; bodies still cross them. It limits what the
+player's own eye is measured to, not what is seen through an exit.
 
 ```rust
 SceneInterest { target, dimension, reach: 96.0, ..Default::default() }
@@ -44,10 +59,20 @@ open.
 `SceneInterest::horizon` is a second, farther distance, measured the same way. Between `reach`
 and `horizon` the surface stays open and shows the place behind it without the scene: the
 [distant terrain](surface-terrain.md) of its dimension up to the camera, its sky, air and
-weather. Past `horizon` it stands closed with fog. It is 0 unless you set it, and 0, or any
-distance not past `reach`, means there is no such zone: the surface closes at `reach`, as it
-did before there was a horizon. A world lets no surface stay open farther than its rule
-`core:scene_horizon`, 128 by default; with the rule at 0 no surface has a horizon.
+weather. Past `horizon` it stands closed with fog. It is 0 unless you set it, and with 0 the
+surface closes at `reach`, at once, as it did before there was a horizon. A world lets no
+surface stay open farther than its rule `core:scene_horizon`, 128 by default, nor farther than
+its simulation distance; with the rule at 0 no surface has a horizon.
+
+A horizon not past the reach, as asked or as the world cuts the two, leaves no zone between
+them: the surface closes at `reach`, under its veil. It still matters within the reach. A
+player is sent the scenes of the nearest surfaces only (four areas, two of them seen from
+where the player stands); a surface with a horizon that is sent none shows the horizon of its
+place in the meantime, where one without stands closed. With both distances asked at 512 in a
+world of the default rules, both are 128: every surface near enough to be drawn is open, the
+nearest with their scenes and the rest on their horizon. The zone between the two is there
+when the holder asks for a shorter reach, or the world's `core:scene_reach` is lower than its
+`core:scene_horizon`.
 
 ```rust
 SceneInterest { target, dimension, horizon: 128.0, ..Default::default() } // scene to 48, land to 128

@@ -399,6 +399,7 @@ struct Applied {
     vsync: bool,
     frame_interval: Option<Duration>,
     view: i32,
+    surface_distance: f64,
     language: String,
     gui_scale: u32,
     advanced_tooltips: bool,
@@ -1675,6 +1676,7 @@ impl Running {
             vsync: s::vsync(),
             frame_interval: (fps_limit > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(fps_limit))),
             view: s::view_distance(),
+            surface_distance: s::surface_distance(),
             language: s::language(),
             gui_scale: s::gui_scale(),
             advanced_tooltips: s::advanced_tooltips(),
@@ -1686,6 +1688,11 @@ impl Running {
         if now.view != self.applied.view {
             if let Some(g) = &mut self.game {
                 g.client.set_view_distance(now.view);
+            }
+        }
+        if now.surface_distance != self.applied.surface_distance {
+            if let Some(g) = &mut self.game {
+                g.client.set_surface_distance(now.surface_distance);
             }
         }
         let relang = now.language != self.applied.language;

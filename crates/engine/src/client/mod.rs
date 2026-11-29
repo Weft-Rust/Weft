@@ -1011,6 +1011,7 @@ impl Client {
     ) {
         conn.send(ToServer::Join { name, key });
         conn.send(ToServer::View(view as u32));
+        conn.send(ToServer::SurfaceDistance(crate::settings::surface_distance() as u32));
         if let Some(skin) = skin {
             conn.send(ToServer::Skin(skin.clone()));
         }
@@ -3265,6 +3266,12 @@ impl Client {
     pub fn set_view_distance(&mut self, r: i32) {
         self.view_radius = r;
         self.send(ToServer::View(r as u32));
+    }
+
+    /// Tells the server how far the player lets surfaces be open (`settings::surface_distance`,
+    /// which is what the client itself closes them by).
+    pub fn set_surface_distance(&mut self, blocks: f64) {
+        self.send(ToServer::SurfaceDistance(blocks as u32));
     }
 
     pub fn destroy(&mut self, gpu: &mut dyn Backend) {

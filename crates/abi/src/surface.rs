@@ -153,17 +153,20 @@ pub struct SceneInterest {
     /// surface (`SurfaceView::center`), or to the holder if it has none. Within it the client
     /// shows the scene through the surface; farther the surface stands closed with fog. The
     /// server sends the scene from a little farther, for it to be there by then, and no world
-    /// lets it open farther than its rule `core:scene_reach`. `REACH` unless set. `horizon` keeps
-    /// the surface open farther, without the scene.
+    /// lets it open farther than its rule `core:scene_reach` and its simulation distance, past
+    /// which a client is not told of the holder. `REACH` unless set. `horizon` keeps the surface
+    /// open farther, without the scene.
     pub reach: f64,
     /// The grid `target` is in: 0 for the world's own, or the entity of a moving structure.
     pub frame: u64,
     /// How far the surface stays open past `reach`, measured as `reach` is. Between the two the
     /// scene is not sent: the surface shows what a client has of the place without it, its
     /// distant terrain, sky and air, and stands closed while there is none of that terrain to
-    /// show. Past it the surface is closed with fog. 0, or anything not past `reach`, is no
-    /// such distance: the surface closes at `reach`. No world lets it be farther than its rule
-    /// `core:scene_horizon`. 0 unless set.
+    /// show. Past it the surface is closed with fog. A distance not past `reach` adds nothing
+    /// to how far the surface is open; within `reach` it still shows the place that way to a
+    /// player who is sent no scene for it, for being sent as many as a player is. 0 asks for
+    /// none of this: the surface closes at `reach`. No world lets it be farther than its rule
+    /// `core:scene_horizon` and its simulation distance. 0 unless set.
     pub horizon: f64,
 }
 

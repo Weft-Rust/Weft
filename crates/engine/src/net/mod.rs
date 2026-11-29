@@ -703,6 +703,10 @@ messages! {
         world UseThrough { via: u64, dim: u32, frame: u64, pos: IVec3, part: Part, sneak: bool, by_face: bool },
         world AttackThrough { via: u64, dim: u32, target: u64 },
         world MineThrough { via: u64, dim: u32, frame: u64, pos: IVec3, part: Part },
+        /// The farthest the client shows anything through a surface, in blocks (its setting
+        /// `core:surface_distance`): the server subscribes it to no scene and no dimension for
+        /// a surface farther from it. A client that does not say has no limit of its own.
+        global SurfaceDistance(u32),
     }
 }
 

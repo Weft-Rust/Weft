@@ -2,11 +2,13 @@
 use weft_sdk::{Passage, Place, SurfaceView, through};
 
 /// How far from a frame its passage stands open, in blocks from a player's eye to the middle
-/// of the opening.
-pub const REACH: f64 = 48.0;
-/// How far a frame stays open past that, showing the land beyond it without what stands there:
-/// as far as a world lets a surface (its rule `core:scene_horizon`, at most this). Farther, the
-/// frame is closed with fog.
+/// of the opening: as far as a world lets a scene open (its rule `core:scene_reach` and its
+/// simulation distance, at most this).
+pub const REACH: f64 = 512.0;
+/// How far a frame shows the land beyond it without what stands there, where it has no scene:
+/// likewise as far as a world lets a surface (`core:scene_horizon`). Past the reach where that
+/// is farther, and within it for a frame beyond the scenes a player is sent at once. Farther,
+/// the frame is closed with fog.
 pub const HORIZON: f64 = 512.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

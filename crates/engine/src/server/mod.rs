@@ -194,6 +194,9 @@ pub struct Player {
     sync_range: Option<(View, View)>,
     /// Additional views in this dimension requested by visible surface components.
     surface_views: Vec<(u32, View)>,
+    /// The farthest its client shows anything through a surface, in blocks
+    /// (`ToServer::SurfaceDistance`); no limit until it says.
+    surface_distance: f64,
     /// The dimensions it is near enough to a surface to be shown without their cubes
     /// (`abi::SceneInterest::horizon`), each with the cube of the nearest such exit: it is told
     /// of them as of one seen through a surface, less the cubes and what is in them.
@@ -645,6 +648,7 @@ impl Server {
                 sync_range: None,
                 surface_views: Vec::new(),
                 scene_horizons: Vec::new(),
+                surface_distance: f64::INFINITY,
                 remote_sent: Default::default(),
                 scene_centers: Default::default(),
                 surface_terrain: Default::default(),

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 
-use weft_sdk::{World, dimension_key};
+use weft_sdk::{Config, World, dimension_key};
 
 use crate::geometry::{Address, Endpoint};
 use crate::heartbeat::Heartbeat;
@@ -194,9 +194,21 @@ pub(crate) fn observe_players(w: &World) {
     });
 }
 
+/// How far from a frame a player keeps the place beyond it awake: as far as the frame shows
+/// that place whole (`geometry::REACH`, and what the world lets a scene open at), so that what
+/// is seen through it moves.
+fn wake_distance() -> f64 {
+    static SCENE_REACH: Config<i32> = Config::named("core:scene_reach");
+    static SIMULATION_DISTANCE: Config<i32> = Config::named("core:simulation_distance");
+    crate::geometry::REACH
+        .min(f64::from(SCENE_REACH.get()))
+        .min(f64::from(SIMULATION_DISTANCE.get()) * 16.)
+}
+
 /// Whether a player of the dimension `world` is near `center`, a place of its world.
 pub(crate) fn near_player(w: &World, world: u64, center: [f64; 3]) -> bool {
     let now = w.game_time();
+    let near = wake_distance();
     access(w, |dir| {
         dir.players
             .range((world, 0)..=(world, u64::MAX))
@@ -207,7 +219,7 @@ pub(crate) fn near_player(w: &World, world: u64, center: [f64; 3]) -> bool {
                         .zip(center)
                         .map(|(a, b)| (a - b) * (a - b))
                         .sum::<f64>()
-                        <= 48.0 * 48.0
+                        <= near * near
             })
     })
 }

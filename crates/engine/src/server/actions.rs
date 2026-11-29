@@ -135,7 +135,7 @@ impl Server {
             return !p.streams_world();
         }
         if p.arrival.is_some() {
-            return matches!(msg, M::Ready | M::View(_) | M::Skin(_) | M::Avatar(_));
+            return matches!(msg, M::Ready | M::View(_) | M::SurfaceDistance(_) | M::Skin(_) | M::Avatar(_));
         }
         if matches!(msg, M::Ready) {
             return false;
@@ -803,6 +803,11 @@ impl Server {
                 let c = content();
                 let def = crate::config::by_name("core:view_distance").map(|id| &c.game.configs[id as usize]);
                 self.players[pi].view_radius = def.map_or(r as f64, |d| d.fit(r as f64)) as i32;
+            }
+            ToServer::SurfaceDistance(blocks) => {
+                self.players[pi].surface_distance = f64::from(blocks);
+                // What it is subscribed to follows at once, not at the next step it takes.
+                self.players[pi].sync_range = None;
             }
             ToServer::Gizmos(mut names) => {
                 names.retain(|n| n.len() <= 64);
