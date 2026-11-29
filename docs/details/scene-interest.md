@@ -43,7 +43,10 @@ open.
 Within three cubes of the target the server sends the cubes as they are, and tells of what
 is there as it does around the player: entities with what they wear, hold and do, the blocks
 that show something, moving structures with their cubes, who is mining. An entity that goes
-out of the area is gone from the scene, one killed there dies there. When the player goes
+out of the area is gone from the scene, one killed there dies there. A view of the scene draws
+the [parts of blocks that move](../models.md#animated-parts-on-placed-blocks) as the player's
+own camera draws those at hand, in the world and on a structure: a chest's lid is on its chest
+and opens at the same pace, whichever camera shows it. When the player goes
 through to the scene, the client keeps all of it and the server goes on from what it told.
 Sounds and particles are sent for what happens near an exit in the dimension the player is
 in, not for a scene of another dimension.

@@ -4,7 +4,6 @@ use glam::Mat4;
 use rustc_hash::FxHashMap;
 use weft_render::{Backend, Cmd, CommandList, FrameInfo, Target, TextureId};
 
-use super::ClientEntity;
 use super::entity_render::{ActorView, Crack, Hand};
 use super::remote_scene::RemoteScene;
 use super::sun_shadow::SunFit;
@@ -12,6 +11,7 @@ use super::surface_plan::VisibleSurface;
 use super::view_state::ViewState;
 use super::world::ClientWorld;
 use super::world_render::{Camera, Occlusion, TerrainView};
+use super::{ClientBlock, ClientEntity};
 use crate::gpu_layout::{GpuBox, Scene};
 use crate::physics::{Hit, Transform};
 use crate::world::placement::Part;
@@ -121,6 +121,19 @@ impl Shown {
             Shown::Scene(dim) => scenes
                 .get(&dim)
                 .map(|scene| (&scene.world, &scene.entities)),
+        }
+    }
+
+    /// The blocks of its world the server told of one by one (those with parts that move, those
+    /// that hold a surface), of the client's own (`here`) and the scenes it holds.
+    pub fn blocks<'a>(
+        self,
+        here: &'a FxHashMap<u64, ClientBlock>,
+        scenes: &'a FxHashMap<u32, RemoteScene>,
+    ) -> Option<&'a FxHashMap<u64, ClientBlock>> {
+        match self {
+            Shown::Here => Some(here),
+            Shown::Scene(dim) => scenes.get(&dim).map(|scene| &scene.showing_blocks),
         }
     }
 }

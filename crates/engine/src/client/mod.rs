@@ -3502,8 +3502,16 @@ impl Client {
     fn begin_frame(&mut self, gpu: &mut dyn Backend) {
         self.render.far_lod.begin_frame(gpu);
         self.entity_render.local = self.player_id;
-        self.entity_render
-            .advance_blocks(&mut self.here.showing_blocks);
+        // The parts of blocks move in every dimension the client has: a view of a scene draws
+        // those of the scene.
+        self.entity_render.advance_blocks(
+            std::iter::once(&mut self.here.showing_blocks).chain(
+                self.surfaces
+                    .scenes
+                    .values_mut()
+                    .map(|scene| &mut scene.dim.showing_blocks),
+            ),
+        );
         for (entity, skin) in std::mem::take(&mut self.entity_render.skin_pending) {
             self.entity_render.set_skin(gpu, entity, &skin);
         }
@@ -3921,9 +3929,12 @@ impl Client {
                 me
             }
         };
-        // The blocks that move are the world's own: a scene elsewhere sends none.
+        // The blocks with parts that move, of the dimension this camera shows: the server tells
+        // of a scene's as it does of those at hand.
         let no_blocks = FxHashMap::default();
-        let blocks = if shown == Shown::Here { &self.here.showing_blocks } else { &no_blocks };
+        let blocks = shown
+            .blocks(&self.here.showing_blocks, &self.surfaces.scenes)
+            .unwrap_or(&no_blocks);
         // Posing the actors of a camera that has none in sight costs what drawing them saves.
         let any = marked
             || !entities.is_empty()

@@ -888,14 +888,15 @@ impl EntityRenderer {
     }
 
     /// Moves the parts of blocks that open and close toward where each is headed, by the time
-    /// since it last did. Once a frame: every camera that draws them then shows the same pose,
-    /// and they move as fast whatever number of cameras there are.
-    pub(super) fn advance_blocks(&mut self, blocks: &mut FxHashMap<u64, ClientBlock>) {
+    /// since it last did. Once a frame, for the blocks of every dimension the client has
+    /// (`dims`): every camera that draws them then shows the same pose, and they move as fast
+    /// whatever number of cameras there are and whichever dimension they are in.
+    pub(super) fn advance_blocks<'a>(&mut self, dims: impl Iterator<Item = &'a mut FxHashMap<u64, ClientBlock>>) {
         let dt = std::mem::replace(&mut self.blocks_moved, std::time::Instant::now())
             .elapsed()
             .as_secs_f32();
         let c = content();
-        for block in blocks.values_mut() {
+        for block in dims.flat_map(|blocks| blocks.values_mut()) {
             let Some(state) = block
                 .view
                 .animation_state
