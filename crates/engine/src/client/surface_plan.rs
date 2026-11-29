@@ -55,6 +55,25 @@ pub(super) struct Scissor {
     pub(super) h: u32,
 }
 
+/// Where a surface is seen from, in its own axes: the eye in blocks from its middle along its
+/// right, its up and its front, and half its width and height. What lies behind its plane (the
+/// motes of its veil) is placed by it.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(super) struct Sight {
+    pub(super) eye: [f32; 3],
+    pub(super) half: [f32; 2],
+}
+
+impl Sight {
+    pub(super) fn of(surface: &SurfaceView, eye: DVec3) -> Self {
+        let (right, up) = (DVec3::from_array(surface.half_right), DVec3::from_array(surface.half_up));
+        let (wide, high) = (right.length(), up.length());
+        let from = eye - DVec3::from_array(surface.center);
+        let along = [right / wide, up / high, right.cross(up).normalize_or_zero()].map(|axis| axis.dot(from) as f32);
+        if along.iter().all(|v| v.is_finite()) { Sight { eye: along, half: [wide as f32, high as f32] } } else { Sight::default() }
+    }
+}
+
 pub(super) struct VisibleSurface {
     pub(super) camera: Camera,
     pub(super) path: Vec<(u32, u64)>,
@@ -74,6 +93,8 @@ pub(super) struct VisibleSurface {
     /// Nothing was asked about what it shows: it is only ever closed with fog.
     pub(super) closed: bool,
     pub(super) zone: Zone,
+    /// Where the camera that sees it is (`seen`).
+    pub(super) sight: Sight,
 }
 
 impl VisibleSurface {
@@ -190,6 +211,7 @@ impl VisibleSurface {
             mapping: output.mapping,
             mirror_x: output.mirror_x,
             closed: false,
+            sight: Sight::default(),
             zone,
         })
     }
@@ -221,7 +243,14 @@ impl VisibleSurface {
             mirror_x: 0,
             closed: true,
             zone: Zone::Far,
+            sight: Sight::default(),
         }
+    }
+
+    /// Seen from there.
+    pub(super) fn seen(mut self, sight: Sight) -> Self {
+        self.sight = sight;
+        self
     }
 }
 

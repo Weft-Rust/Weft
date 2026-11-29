@@ -41,6 +41,16 @@ struct Veiled {
     low: [f32; 3],
     high: [f32; 3],
     edge: [f32; 4],
+    /// The color of its motes with their side; how many there are and how deep they lie.
+    dust: [f32; 4],
+    motes: [f32; 2],
+    /// How much its mist billows; how far its ripples bend the sight, their length and speed,
+    /// and how deep its mist lies.
+    churn: f32,
+    waves: [f32; 4],
+    /// Where the surface is seen from in its own axes, and half its size.
+    eye: [f32; 3],
+    half: [f32; 2],
     soft: f32,
     clear: [f32; 3],
 }
@@ -68,13 +78,19 @@ fn frame(game: &mut Client, gpu: &mut HeadlessGpu, tex: &GameTextures, assets: &
                 let at = 10 * 32 + 16;
                 let [closed, _time] = floats(bytes, at);
                 let [low, high, edge]: [[f32; 4]; 3] = [0, 1, 2].map(|i| floats(bytes, at + 16 + 16 * i));
-                let [soft] = floats(bytes, at + 64);
+                let [soft, churn] = floats(bytes, at + 104);
                 let veiled = Veiled {
                     closed,
                     drift: floats(bytes, at + 8),
                     low: [low[0], low[1], low[2]],
                     high: [high[0], high[1], high[2]],
                     edge,
+                    dust: floats(bytes, at + 64),
+                    motes: floats(bytes, at + 128),
+                    churn,
+                    waves: floats(bytes, at + 112),
+                    eye: floats(bytes, at + 80),
+                    half: floats(bytes, at + 96),
                     soft,
                     clear: floats(bytes, bytes.len() - 16),
                 };
@@ -149,10 +165,12 @@ fn a_closed_surface_wears_the_veil_its_holder_says() {
     assert_eq!(pipeline, "surface seal", "a display past its reach is closed");
     assert_eq!(own.closed, 1.);
     assert_eq!((own.drift, own.edge, own.soft), ([1., 1.], [0.; 4], SurfaceVeil::SOFT), "the engine's own veil");
+    assert_eq!((own.dust, own.motes), ([0.; 4], [0.; 2]), "the engine's own veil has no motes");
+    assert_eq!((own.churn, own.waves), (0., [0.; 4]), "the engine's own veil is calm, flat and still");
     assert_eq!(own.clear, game.fog_color()[..3], "closed with the color of the air");
     assert_eq!((own.low, own.high), (own.clear.map(|v| v * 0.95), own.clear.map(|v| v * 1.05)), "fog of the color it is cleared to");
 
-    // One that says: its colors, its mist, its line.
+    // One that says: its colors, its mist and how that billows, its line, its motes, its ripples.
     let said = SurfaceVeil {
         low: [0.1, 0.02, 0.3],
         high: [0.4, 0.1, 0.8],
@@ -162,6 +180,15 @@ fn a_closed_surface_wears_the_veil_its_holder_says() {
         scale: 2.,
         speed: 5.,
         seconds: 1.,
+        dust: [0.6, 0.3, 1.],
+        dust_size: 0.1,
+        dust_share: 0.4,
+        dust_depth: 1.5,
+        churn: 1.,
+        mist_depth: 2.,
+        ripple: 0.05,
+        ripple_length: 0.6,
+        ripple_speed: 0.7,
     };
     show(vec![(veil_key, bytes_of(&said))]);
     let (pipeline, worn) = one(frame(&mut game, &mut gpu, &tex, &assets, 0.));
@@ -170,6 +197,20 @@ fn a_closed_surface_wears_the_veil_its_holder_says() {
     assert_eq!((worn.low, worn.high), (said.low, said.high));
     assert_eq!(worn.edge, [said.edge[0], said.edge[1], said.edge[2], said.edge_width]);
     assert_eq!((worn.drift, worn.soft), ([said.scale, said.speed], said.soft));
+    assert_eq!(worn.dust, [said.dust[0], said.dust[1], said.dust[2], said.dust_size]);
+    assert_eq!(worn.motes, [said.dust_share, said.dust_depth]);
+    assert_eq!((worn.churn, worn.waves), (said.churn, [said.ripple, said.ripple_length, said.ripple_speed, said.mist_depth]));
+    // The motes lie behind the surface and are placed by where it is seen from: the player's
+    // eye, sixty blocks before the middle of a display twelve blocks a side.
+    assert_eq!(worn.half, [6., 6.]);
+    assert!(worn.eye[0].abs() < 1e-3 && worn.eye[1].abs() < 0.5 && (worn.eye[2] - 60.).abs() < 1e-3, "{:?}", worn.eye);
+    // The display two blocks to the left, and the eye is two blocks to the right of its middle.
+    let moved = SurfaceView { center: (START + FAR - DVec3::X * 2.).to_array(), ..surface };
+    show(vec![(view_key, bytes_of(&moved))]);
+    let (_, aside) = one(frame(&mut game, &mut gpu, &tex, &assets, 0.));
+    assert!((aside.eye[0] - 2.).abs() < 1e-3 && (aside.eye[2] - 60.).abs() < 1e-3, "{:?}", aside.eye);
+    show(vec![(view_key, bytes_of(&surface))]);
+    frame(&mut game, &mut gpu, &tex, &assets, 0.);
     assert_eq!(worn.clear, own.clear, "what is under the veil is cleared as before");
 
     // Its scene opens: the view that stood closed is drawn under its veil, which clears in the
@@ -193,5 +234,7 @@ fn a_closed_surface_wears_the_veil_its_holder_says() {
     show(vec![(veil_key, bytes_of(&SurfaceVeil { scale: 0., ..said }))]);
     let (_, plain) = one(frame(&mut game, &mut gpu, &tex, &assets, 0.));
     assert_eq!((plain.drift, plain.edge, plain.soft), ([1., 1.], [0.; 4], SurfaceVeil::SOFT));
+    assert_eq!((plain.dust, plain.motes), ([0.; 4], [0.; 2]));
+    assert_eq!((plain.churn, plain.waves), (0., [0.; 4]));
     assert_eq!((plain.low, plain.high), (plain.clear.map(|v| v * 0.95), plain.clear.map(|v| v * 1.05)));
 }

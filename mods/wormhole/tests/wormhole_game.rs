@@ -383,6 +383,8 @@ fn exercise_raft(cache: &Path, cross_dimension: bool) {
         .and_then(|bytes| weft_abi::SurfaceVeil::from_bytes(&bytes))
         .expect("an open way says how it looks while the place beyond is not shown");
     assert!(veil.edge_width > 0. && veil.low != veil.high, "a veil of one color with no line: {veil:?}");
+    assert!(veil.dust_size > 0. && veil.dust_share > 0. && veil.dust_depth > 0., "a veil with no motes behind it: {veil:?}");
+    assert!(veil.churn > 0. && veil.mist_depth > 0. && veil.ripple > 0. && veil.ripple_length > 0., "a calm flat veil: {veil:?}");
 
     // Through the frame in the world onto the deck, where the raft is at that moment.
     let near = a.as_dvec3() + DVec3::new(0.5, 1., 0.75);

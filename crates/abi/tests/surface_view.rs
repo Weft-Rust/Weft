@@ -73,9 +73,30 @@ fn a_veil_that_says_nothing_or_cannot_be_drawn_is_the_engines_own() {
         scale: 2.,
         speed: 0.,
         seconds: SurfaceVeil::SECONDS,
+        dust: [0.6, 0.3, 1.],
+        dust_size: 0.1,
+        dust_share: 0.4,
+        dust_depth: 0.,
+        churn: 1.,
+        mist_depth: 2.,
+        ripple: 0.05,
+        ripple_length: 0.6,
+        ripple_speed: 0.6,
     };
     let bytes = bytes_of(&veil);
     assert_eq!(SurfaceVeil::from_bytes(&bytes), Some(veil));
+    let plain = SurfaceVeil {
+        dust: [0.; 3],
+        dust_size: 0.,
+        dust_share: 0.,
+        churn: 0.,
+        mist_depth: 0.,
+        ripple: 0.,
+        ripple_length: 0.,
+        ripple_speed: 0.,
+        ..veil
+    };
+    assert_eq!(SurfaceVeil::from_bytes(&bytes_of(&plain)), Some(plain), "a veil need have no motes, no depth and no ripples");
     assert_eq!(SurfaceVeil::from_bytes(&bytes[..bytes.len() - 1]), None);
     for invalid in [
         SurfaceVeil::default(),
@@ -85,6 +106,15 @@ fn a_veil_that_says_nothing_or_cannot_be_drawn_is_the_engines_own() {
         SurfaceVeil { edge: [f32::NAN; 3], ..veil },
         SurfaceVeil { edge_width: -1., ..veil },
         SurfaceVeil { soft: f32::INFINITY, ..veil },
+        SurfaceVeil { dust: [0., -1., 0.], ..veil },
+        SurfaceVeil { dust_size: f32::NAN, ..veil },
+        SurfaceVeil { dust_share: -0.1, ..veil },
+        SurfaceVeil { dust_depth: -1., ..veil },
+        SurfaceVeil { churn: -1., ..veil },
+        SurfaceVeil { mist_depth: f32::NAN, ..veil },
+        SurfaceVeil { ripple: -0.1, ..veil },
+        SurfaceVeil { ripple_length: f32::INFINITY, ..veil },
+        SurfaceVeil { ripple_speed: -1., ..veil },
     ] {
         assert_eq!(SurfaceVeil::from_bytes(&bytes_of(&invalid)), None, "{invalid:?}");
     }

@@ -39,14 +39,23 @@ on the holder says how it looks instead:
 
 ```rust
 w.set_component(holder, &SURFACE_VEIL, SurfaceVeil {
-    low: [0.10, 0.02, 0.28],  // the mist where it is thin, linear RGB
-    high: [0.42, 0.12, 0.75], // and where it is thick
-    edge: [0.95, 0.75, 1.0],  // the line along the edge of the veil as it closes and clears
-    edge_width: 0.035,        // 0: no line
-    soft: 0.03,               // how soft that edge is; SurfaceVeil::SOFT is the fog's
-    scale: 1.6,               // how fine the mist is, 1 being the fog's
-    speed: 5.0,               // how fast it drifts, likewise
+    low: [0.01, 0.05, 0.22],  // the mist where it is thin, linear RGB
+    high: [0.25, 0.55, 0.95], // and where it is thick
+    edge: [0.85, 0.95, 1.0],  // the line along the edge of the veil as it closes and clears
+    edge_width: 0.02,         // 0: no line
+    soft: 0.08,               // how soft that edge is; SurfaceVeil::SOFT is the fog's
+    scale: 0.8,               // how fine the mist is, 1 being the fog's
+    speed: 4.0,               // how fast it drifts, likewise
     seconds: 0.9,             // how long closing and clearing take; SurfaceVeil::SECONDS
+    dust: [0.75, 0.9, 1.0],   // motes in the mist
+    dust_size: 0.07,          // the side of the largest, in blocks; 0: no motes
+    dust_share: 0.28,         // how many of their places hold one, 0 to 1
+    dust_depth: 14.0,         // how far behind the surface the farthest of them lie, in blocks
+    churn: 1.0,               // how much the mist billows; 0: the calm mist of the fog
+    mist_depth: 2.0,          // how far behind the surface the mist lies, in blocks; 0: in its plane
+    ripple: 0.05,             // how far ripples on the surface bend the sight; 0: none
+    ripple_length: 0.6,       // the longest ripple, in blocks
+    ripple_speed: 0.6,        // and how fast it runs, in blocks a second
 });
 ```
 
@@ -56,6 +65,25 @@ thin places open first, and the line runs along the edge of what is still closed
 and `soft` are shares of the way from the thinnest mist to the thickest. A view that stood
 closed on the screen clears from under its veil when its scene opens. A zeroed or malformed
 component says nothing. It is saved with the holder.
+
+With `churn` the mist rolls like clouds: finer mist is laid over coarser, and the whole is
+folded by itself as it drifts, with its two colors drawn well apart. From about 1 it reads as
+clouds; the fog of the engine has none and stays calm.
+
+What lies behind the surface is drawn where the ray from the eye through the surface meets
+it, so things at different depths shift against each other as the viewer moves, as things
+behind a window do. The eye is that of the camera the surface is seen by, the view's own for a
+surface inside a view. With `mist_depth` the mist lies that far back, with a second, darker
+bank of it three times as far. The motes are sharp squares of several sizes in five layers,
+close together near the surface and far apart behind, the farthest `dust_depth` blocks back;
+the far ones are smaller by their distance and fainter, and the nearer mist hides those behind
+it. They drift with the mist and close and clear with it.
+
+`ripple` lays waves over the surface, as on water under a wind: they bend the sight of what is
+behind by their slope, the more the deeper it lies, up to two blocks of depth, and the faces
+turned to the light glint in the color of `edge`. `ripple` is how far aside the sight is bent
+for a block of depth where a wave is steepest. An open view is not bent: the ripples are the
+veil's.
 
 See [Scene interest](scene-interest.md) for subscribing to a remote scene and displaying it on a monitor.
 

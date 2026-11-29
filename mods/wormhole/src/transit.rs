@@ -9,17 +9,27 @@ use crate::geometry::{Endpoint, Frame};
 pub(crate) static WAYS: Passages = Passages::named("wormhole:passage", "wormhole:trip");
 
 /// How an opening looks while the place beyond is not shown: too far to open, not here yet, or
-/// one view more than the frame draws. A violet mist that shimmers, and that parts along bright
-/// lines when the way clears. Colors are linear.
+/// one view more than the frame draws. Clouds of light and deep blue rolling some way behind
+/// the opening, pale square motes adrift among and far behind them, and ripples over it all as
+/// on water; it parts along bright lines when the way clears. Colors are linear.
 pub(crate) const VEIL: SurfaceVeil = SurfaceVeil {
-    low: [0.10, 0.02, 0.28],
-    high: [0.42, 0.12, 0.75],
-    edge: [0.95, 0.75, 1.0],
-    edge_width: 0.035,
-    soft: 0.03,
-    scale: 1.6,
-    speed: 5.0,
+    low: [0.01, 0.05, 0.22],
+    high: [0.25, 0.55, 0.95],
+    edge: [0.85, 0.95, 1.0],
+    edge_width: 0.02,
+    soft: 0.08,
+    scale: 0.8,
+    speed: 4.0,
     seconds: 0.9,
+    dust: [0.75, 0.9, 1.0],
+    dust_size: 0.07,
+    dust_share: 0.28,
+    dust_depth: 14.0,
+    churn: 1.0,
+    mist_depth: 2.0,
+    ripple: 0.05,
+    ripple_length: 0.6,
+    ripple_speed: 0.6,
 };
 
 pub(crate) fn register(r: &mut Registry) {

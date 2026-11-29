@@ -20,7 +20,7 @@ use pass::*;
 use targets::{Rect, Targets, ViewTexture};
 
 use super::surface_lod::Kept;
-use super::surface_plan::{Held, Scissor, SurfacePlan, VisibleSurface, Zone};
+use super::surface_plan::{Held, Scissor, Sight, SurfacePlan, VisibleSurface, Zone};
 use glam::{DVec3, Mat4};
 use weft_abi::SurfaceVeil;
 use weft_render::*;
@@ -400,7 +400,7 @@ impl Client {
             else {
                 if let Some(buffer) = self.surfaces.renderer.seals.take(gpu, frame, &view.path) {
                     (quad.veil, quad.time) = (1., clock);
-                    quad.dress(look);
+                    quad.dress(look, view.sight);
                     gpu.mapped(buffer)[..size_of::<Quad>()].copy_from_slice(bytemuck::bytes_of(&quad));
                     let parent = if let Some(p) = node.parent { &mut composites[p] } else { &mut *main };
                     aperture(parent, self.surfaces.renderer.seal, buffer, ((view.aperture.len() - 2) * 3) as u32);
@@ -429,7 +429,7 @@ impl Client {
                 } else {
                     self.surfaces.renderer.seal
                 };
-                quad.dress(look);
+                quad.dress(look, view.sight);
                 gpu.mapped(aperture_buf)[..size_of::<Quad>()].copy_from_slice(bytemuck::bytes_of(&quad));
                 aperture(parent, pipeline, aperture_buf, count);
                 continue;
@@ -526,7 +526,7 @@ impl Client {
                 }
                 None => Picture::Inline,
             };
-            quad.dress(look);
+            quad.dress(look, view.sight);
             gpu.mapped(aperture_buf)[..size_of::<Quad>()].copy_from_slice(bytemuck::bytes_of(&quad));
             // Over all of the view, the views inside it too. One drawn to a texture is veiled
             // where the texture is put on the screen.

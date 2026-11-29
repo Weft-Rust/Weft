@@ -2,7 +2,7 @@ use super::{
     Client,
     modui::ClientView,
     record::Lens,
-    surface_plan::{PlannedPass, SurfacePlan, VisibleSurface, Zone},
+    surface_plan::{PlannedPass, Sight, SurfacePlan, VisibleSurface, Zone},
     world_render::{ApertureVertex, Camera, clip_polygon, projected_apertures, signed_area},
 };
 use glam::{DVec3, Vec2};
@@ -320,6 +320,7 @@ impl Client {
         let mut covers: Vec<Cover> = Vec::new();
         let visible: Vec<_> = candidates_in_view.into_iter().filter_map(|candidate| {
             let Candidate { holder, surface, aperture, mut footprint, near, far, zone, horizon } = candidate;
+            let sight = Sight::of(&surface, camera.pos);
             for cover in &covers {
                 if cover.min_depth > near + 1e-6 {
                     cover.subtract(&mut footprint);
@@ -345,14 +346,14 @@ impl Client {
             // and its view still shows: that is drawn on while fog closes over it.
             let closing = zone == Zone::Far && horizon && self.surfaces.renderer.showing(&path);
             if (zone == Zone::Far && !closing) || calls >= super::surface_plan::MAX_ASKED {
-                return Some(VisibleSurface::closed(path, aperture, camera, projection, dim, aspect, pixels));
+                return Some(VisibleSurface::closed(path, aperture, camera, projection, dim, aspect, pixels).seen(sight));
             }
             calls += 1;
             let asked = self.surface_asked(&mut client, holder, surface, viewer)?;
             // An exit on a structure the client does not have: the scene will bring it. Past the
             // reach of the scene nothing will, and the surface stands closed.
             let Some(output) = self.output_in_world(asked) else {
-                return (zone != Zone::Near).then(|| VisibleSurface::closed(path, aperture, camera, projection, dim, aspect, pixels));
+                return (zone != Zone::Near).then(|| VisibleSurface::closed(path, aperture, camera, projection, dim, aspect, pixels).seen(sight));
             };
             // Keep the overlap checks bounded even in scenes with many tiny displays.
             let cover = (multiple && covers.len() < super::surface_plan::MAX_PASSES)
@@ -377,7 +378,7 @@ impl Client {
             if signed_area < 0. {
                 window.reverse();
             }
-            let view = VisibleSurface::new(path, &surface, aperture, output, aspect, window, pixels / signed_area.abs(), pixels, zone)?;
+            let view = VisibleSurface::new(path, &surface, aperture, output, aspect, window, pixels / signed_area.abs(), pixels, zone)?.seen(sight);
             covers.extend(cover);
             Some(view)
         }).collect();

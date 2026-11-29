@@ -199,7 +199,9 @@ impl SceneInterest {
 /// scene is there, or in a frame with no room for its view. A holder that does not say has the
 /// engine's own veil, a fog of the color of the air where that is known. The veil is a mist of
 /// two colors that drifts over the rectangle; closing and clearing it comes and goes in wisps,
-/// the thin places of the mist first, and may have a line along the edge of what is closed.
+/// the thin places of the mist first, and may have a line along the edge of what is closed. It
+/// may billow like clouds, lie some way behind the rectangle with motes in it, and be seen
+/// through ripples on the rectangle.
 /// Colors are linear RGB, as those of an environment layer are.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -221,10 +223,35 @@ pub struct SurfaceVeil {
     pub speed: f32,
     /// Seconds it takes to close or to clear. `SECONDS` is the engine's own.
     pub seconds: f32,
+    /// Motes in the mist: sharp squares of this color in a few layers behind the rectangle,
+    /// which shift against each other as the eye moves and drift with the mist. The far ones
+    /// are smaller by their distance, and fainter.
+    pub dust: [f32; 3],
+    /// The side of the largest mote, in blocks. 0: no motes.
+    pub dust_size: f32,
+    /// How many of the places a mote could be in hold one, 0 to 1. 0: no motes.
+    pub dust_share: f32,
+    /// How far behind the rectangle the farthest layer lies, in blocks. 0: all of them in its
+    /// plane, where nothing shifts.
+    pub dust_depth: f32,
+    /// How much the mist billows. 0: the calm mist of the engine's fog. From about 1 it rolls
+    /// like clouds, folding into itself as it drifts, its two colors well apart.
+    pub churn: f32,
+    /// How far behind the rectangle the mist lies, in blocks, with a second bank of it three
+    /// times as far: they shift against each other and against the motes as the eye moves, and
+    /// the nearer hides what is behind it. 0: one mist in the plane of the rectangle.
+    pub mist_depth: f32,
+    /// Ripples on the rectangle, as on water: how far they bend the sight of what lies behind,
+    /// in blocks aside for a block of depth at their steepest. Their crests glint in the color
+    /// of `edge`. 0: none.
+    pub ripple: f32,
+    /// The length of the longest ripple, in blocks, and how fast it runs, in blocks a second.
+    pub ripple_length: f32,
+    pub ripple_speed: f32,
 }
 
 impl crate::Schema for SurfaceVeil {
-    const SCHEMA: &'static str = "{low:[f32;3],high:[f32;3],edge:[f32;3],edge_width:f32,soft:f32,scale:f32,speed:f32,seconds:f32}";
+    const SCHEMA: &'static str = "{low:[f32;3],high:[f32;3],edge:[f32;3],edge_width:f32,soft:f32,scale:f32,speed:f32,seconds:f32,dust:[f32;3],dust_size:f32,dust_share:f32,dust_depth:f32,churn:f32,mist_depth:f32,ripple:f32,ripple_length:f32,ripple_speed:f32}";
 }
 
 impl SurfaceVeil {
@@ -243,6 +270,15 @@ impl SurfaceVeil {
         (color(veil.low)
             && color(veil.high)
             && color(veil.edge)
+            && color(veil.dust)
+            && span(veil.dust_size)
+            && span(veil.dust_share)
+            && span(veil.dust_depth)
+            && span(veil.churn)
+            && span(veil.mist_depth)
+            && span(veil.ripple)
+            && span(veil.ripple_length)
+            && span(veil.ripple_speed)
             && span(veil.edge_width)
             && span(veil.soft)
             && span(veil.speed)

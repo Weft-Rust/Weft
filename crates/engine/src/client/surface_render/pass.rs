@@ -18,13 +18,22 @@ pub(super) struct Quad {
     pub(super) time: f32,
     /// How the veil looks (`Quad::dress`): how fine its mist is and how fast it drifts, the
     /// colors of the mist where it is thin and where it is thick, the color of the line along
-    /// its edge with the line's width, and over how much of the mist its edge thins out.
+    /// its edge with the line's width, the color of its motes with their side; where the
+    /// surface is seen from and half its size (`Sight`); over how much of the mist its edge
+    /// thins out and how much the mist billows; how far its ripples bend the sight, their
+    /// length and their speed, and how deep the mist lies; how many of the motes' places hold
+    /// one and how deep their layers lie.
     pub(super) drift: [f32; 2],
     pub(super) low: [f32; 4],
     pub(super) high: [f32; 4],
     pub(super) edge: [f32; 4],
+    pub(super) dust: [f32; 4],
+    pub(super) eye: [f32; 4],
+    pub(super) half: [f32; 2],
     pub(super) soft: f32,
-    pub(super) spare: f32,
+    pub(super) churn: f32,
+    pub(super) waves: [f32; 4],
+    pub(super) motes: [f32; 2],
     pub(super) image: u32,
     pub(super) mapping: u32,
     pub(super) mirror_x: u32,
@@ -47,18 +56,25 @@ impl Quad {
 
     /// Gives the veil the look its holder says, or the engine's own: fog of the color the
     /// picture is cleared to (`clear`, set before this), a little uneven.
-    pub(super) fn dress(&mut self, veil: Option<&SurfaceVeil>) {
+    /// The engine's own is calm, in the plane of the surface, and has no motes and no ripples.
+    /// `sight`: where the surface is seen from, for what a holder says lies behind it.
+    pub(super) fn dress(&mut self, veil: Option<&SurfaceVeil>, sight: Sight) {
         let [r, g, b, _] = self.clear;
         let shade = |by: f32| [r * by, g * by, b * by, 1.];
-        (self.drift, self.low, self.high, self.edge, self.soft) = match veil {
+        let Sight { eye: [x, y, z], half } = sight;
+        (self.eye, self.half) = ([x, y, z, 0.], half);
+        (self.churn, self.waves) = veil.map_or((0., [0.; 4]), |v| (v.churn, [v.ripple, v.ripple_length, v.ripple_speed, v.mist_depth]));
+        (self.drift, self.low, self.high, self.edge, self.soft, self.dust, self.motes) = match veil {
             Some(v) => (
                 [v.scale, v.speed],
                 [v.low[0], v.low[1], v.low[2], 1.],
                 [v.high[0], v.high[1], v.high[2], 1.],
                 [v.edge[0], v.edge[1], v.edge[2], v.edge_width],
                 v.soft,
+                [v.dust[0], v.dust[1], v.dust[2], v.dust_size],
+                [v.dust_share, v.dust_depth],
             ),
-            None => ([1., 1.], shade(0.95), shade(1.05), [0.; 4], SurfaceVeil::SOFT),
+            None => ([1., 1.], shade(0.95), shade(1.05), [0.; 4], SurfaceVeil::SOFT, [0.; 4], [0.; 2]),
         };
     }
 
