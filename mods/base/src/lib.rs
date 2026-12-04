@@ -37,7 +37,7 @@ fn init(r: &mut Registry) {
     for (tab, icon) in [
         (&tabs::BUILDING, &Item::named("bricks")),
         (&tabs::COLORED, &Item::named("red_stained_glass")),
-        (&tabs::NATURAL, &Item::named("grass")),
+        (&tabs::NATURAL, &Item::named("dirt_grass")),
         (&tabs::FUNCTIONAL, &Item::named("crafting_table")),
         (&tabs::TOOLS, &items::IRON_PICKAXE),
         (&tabs::COMBAT, &items::IRON_SWORD),
