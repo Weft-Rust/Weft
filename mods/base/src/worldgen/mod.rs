@@ -94,7 +94,7 @@ pub fn register(r: &mut Registry) {
     // Tags say what a biome is (spawning, decoration and mods ask these, not names).
     let (grass, foliage, water) = (&tints::GRASS, &tints::FOLIAGE, &tints::WATER);
     r.biome(&PLAINS)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tag("animals")
         .tag("spawn_biome")
         .set(&TREES, 0.025)
@@ -107,7 +107,7 @@ pub fn register(r: &mut Registry) {
         .set_text(&FLOWERS, "base:rose base:dandelion base:tulip_orange base:tulip_red base:tulip_yellow base:tulip_white")
         .set(&FLOWER_COVER, 0.02);
     r.biome(&LAVENDER_FIELDS)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tag("animals")
         .tag("spawn_biome")
         .set(&GRASS_COVER, 0.7)
@@ -119,7 +119,7 @@ pub fn register(r: &mut Registry) {
         .set_text(&FLOWERS, "base:lavender")
         .set(&FLOWER_COVER, 0.1);
     r.biome(&HILLS)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tag("animals")
         .tag("spawn_biome")
         .tint(grass, 0x88bb67)
@@ -133,7 +133,7 @@ pub fn register(r: &mut Registry) {
         .set_text(&FLOWERS, "base:lavender base:dandelion base:tulip_pink base:tulip_purple base:tulip_white")
         .set(&FLOWER_COVER, 0.02);
     r.biome(&TALLGRASS_MEADOW)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tag("animals")
         .tag("spawn_biome")
         .set(&TREES, 0.025)
@@ -146,7 +146,7 @@ pub fn register(r: &mut Registry) {
         .set_text(&FLOWERS, "base:dandelion base:inula base:verbascum")
         .set(&FLOWER_COVER, 0.1);
     r.biome(&CLOVER_MEADOW)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tag("animals")
         .tag("spawn_biome")
         .set(&TREES, 0.025)
@@ -157,7 +157,7 @@ pub fn register(r: &mut Registry) {
         .set(&FLOWER_COVER, 0.0);
     r.biome(&FOREST)
         .humidity(0.125..)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tint(grass, 0x79c05a)
         .tint(foliage, 0x59ae30)
         .tag("forest")
@@ -175,7 +175,7 @@ pub fn register(r: &mut Registry) {
     r.biome(&BIRCH_FOREST)
         .temperature(..0.1)
         .humidity(0.05..)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tint(grass, 0x88bb67)
         .tint(foliage, 0x6ba941)
         .tag("forest")
@@ -191,7 +191,7 @@ pub fn register(r: &mut Registry) {
         .set(&TREE_KINDS, "base:birch".to_string());
     r.biome(&TAIGA)
         .temperature(..-0.15)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tint(grass, 0x86b783)
         .tint(foliage, 0x68a464)
         .tint(water, 0x3d57d6)
@@ -204,7 +204,7 @@ pub fn register(r: &mut Registry) {
     r.biome(&SNOWY)
         .snows()
         .temperature(..-0.25)
-        .surface("snowy_grass", "dirt", 3)
+        .surface("dirt_snowy_grass", "dirt", 3)
         .frozen("ice")
         .tint(grass, 0x80b497)
         .tint(foliage, 0x60a17b)
@@ -223,7 +223,7 @@ pub fn register(r: &mut Registry) {
         .tag("dry")
         .tag("hot");
     r.biome(&MOUNTAINS)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tint(grass, 0x8ab689)
         .tint(foliage, 0x6da36b)
         .tag("mountain")
@@ -242,7 +242,7 @@ pub fn register(r: &mut Registry) {
         .tag("cold")
         .erosion(peak_relief(), 99.0, 0.22, 0.5);
     r.biome(&HIGHLANDS)
-        .surface("grass", "dirt", 3)
+        .surface("dirt_grass", "dirt", 3)
         .tint(grass, 0x8fbb78)
         .tint(foliage, 0x72a864)
         .tag("mountain")
@@ -427,7 +427,7 @@ pub fn register(r: &mut Registry) {
                 alpine
                     .height((line - band)..line)
                     .field("base:surface_patch", ..0.0)
-                    .surface("snowy_grass", "dirt", 2)
+                    .surface("dirt_snowy_grass", "dirt", 2)
                     .named(&format!("snow_patches_{i}")),
             );
     }

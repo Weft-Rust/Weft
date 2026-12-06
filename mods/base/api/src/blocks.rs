@@ -2,8 +2,8 @@ use weft_sdk::Block;
 
 pub static DIRT: Block = Block::named("base:dirt");
 pub static COARSE_DIRT: Block = Block::named("base:coarse_dirt");
-pub static GRASS: Block = Block::named("base:grass");
-pub static SNOWY_GRASS: Block = Block::named("base:snowy_grass");
+pub static GRASS: Block = Block::named("base:dirt_grass");
+pub static SNOWY_GRASS: Block = Block::named("base:dirt_snowy_grass");
 pub static SAND: Block = Block::named("base:sand");
 pub static GRAVEL: Block = Block::named("base:gravel");
 pub static CLAY: Block = Block::named("base:clay");
