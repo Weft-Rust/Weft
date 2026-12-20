@@ -24,6 +24,7 @@ mod target_info;
 mod vehicles;
 mod woodcutter;
 mod worldgen;
+mod barrel;
 
 use weft_sdk::*;
 
@@ -75,12 +76,16 @@ fn init(r: &mut Registry) {
     storage::register(r);
     signs::register(r);
     target_info::register(r);
+    barrel::register(r);
     // Its terrain is described in `worldgen`.
     r.dimension(&OVERWORLD)
         .player_spawn()
         .sky_above(16)
         .day_length(24000)
-        .weathers(&[&weathers::RAIN, &weathers::THUNDER]);
+        .weathers(&[&weathers::CLEAR, &weathers::RAIN, &weathers::THUNDER]);
+    r.edit(&weathers::CLEAR).weight(12);
+    r.edit(&weathers::RAIN).weight(2);
+    r.edit(&weathers::THUNDER).weight(1);
     // Second dimension on purpose: nothing in the engine may assume there is only one world.
     r.dimension(&FLATLANDS)
         .generator(worldgen::flat)

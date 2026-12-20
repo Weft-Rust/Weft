@@ -1,6 +1,8 @@
 use weft_sdk::*;
 
 use crate::items::{FLAMMABLE, FUEL};
+use base_api::block_state::{BLOCK_STATE_ACTIVE, WATERED_STATE};
+use base_api::components::{Until, WATERED, WATERED_TICKS};
 
 pub use base_api::blocks::*;
 use base_api::tree_kind::*;
@@ -17,6 +19,7 @@ static BOARDS: Tag = Tag::named("board");
 static GLASS_PANES: Tag = Tag::named("glass_pane");
 static SEAT_ENTITY: EntityKind = EntityKind::named("seat");
 static GRASS_COVER: Condition = Condition::named("grass_cover");
+static CROP_SOIL_WATERED: Condition = Condition::named("base:crop_soil_watered");
 
 #[derive(PartialEq)]
 enum LogType {
@@ -195,6 +198,7 @@ fn plant<'a>(r: &'a mut Registry, handle: &'static Block, tex: &str) -> BlockBui
         .random_height_scale(0.9, 1.1)
         .random_yaw(0.0, 90.0)
         .needs_below("#plant_soil")
+        .tag("plant")
         .tab(&crate::tabs::NATURAL);
     b
 }
@@ -213,6 +217,7 @@ fn glass<'a>(r: &'a mut Registry, block: &'static Block) -> BlockBuilder<'a> {
         .cull_same()
         .hardness(0.3)
         .drops_nothing()
+        .tag("plant")
 }
 fn full_block_face(state: u32) -> bool {
     block_info(state).is_some_and(|i| i.solid()) && !NON_FULL_BLOCK.on_block(state) && !BOARDS.on_block(state)
@@ -271,26 +276,31 @@ fn pick_berries(u: &mut Use, berry: &'static Item) -> bool {
     true
 }
 
-fn generate_shapes(r: &mut Registry, block: &'static Block, generate_wall: bool) {
+fn generate_shapes(r: &mut Registry, block: &'static Block, generate_wall: bool, category: &'static str) {
     r.stairs(block.name())
         .tag(NON_FULL_BLOCK.name())
         .tag(&format!("stairs/{}", block.path()))
+        .tag(&format!("stairs/{}", category))
         .tab(&crate::tabs::BUILDING);
     r.slabs(block.name())
         .tag(NON_FULL_BLOCK.name())
         .tag(&format!("slab/{}", block.path()))
+        .tag(&format!("slab/{}", category))
         .tab(&crate::tabs::BUILDING);
     r.vertical_slabs(block.name())
         .tag(NON_FULL_BLOCK.name())
         .tag(&format!("vertical_slab/{}", block.path()))
+        .tag(&format!("vertical_slab/{}", category))
         .tab(&crate::tabs::BUILDING);
     r.beams(block.name())
         .tag(NON_FULL_BLOCK.name())
         .tag(&format!("beam/{}", block.path()))
+        .tag(&format!("beam/{}", category))
         .tab(&crate::tabs::BUILDING);
     r.eighths(block.name())
         .tag(NON_FULL_BLOCK.name())
         .tag(&format!("eighth/{}", block.path()))
+        .tag(&format!("eighth/{}", category))
         .tab(&crate::tabs::BUILDING);
     if generate_wall {
         wall(r, block.name());
@@ -322,65 +332,65 @@ fn stone_blockset(
             stone = stone.drops(cobblestone.name(), 1);
         }
         std::mem::drop(stone);
-        generate_shapes(r, stone_block, true);
+        generate_shapes(r, stone_block, true, "stone");
     }
     if let Some(cobblestone) = cobblestone {
         stone(r, cobblestone)
             .tag("cobblestone")
             .tag("materials/stone")
             .tag(&format!("cobblestone/{}", set_name));
-        generate_shapes(r, cobblestone, true);
+        generate_shapes(r, cobblestone, true, "stone");
     }
     if let Some(mossy_cobblestone) = mossy_cobblestone {
         stone(r, mossy_cobblestone)
             .tag("mossy_cobblestone")
             .tag(&format!("mossy_cobblestone/{}", set_name));
-        generate_shapes(r, mossy_cobblestone, true);
+        generate_shapes(r, mossy_cobblestone, true, "stone");
     }
     if let Some(smooth) = smooth {
         stone(r, smooth)
             .tag("smooth_rock")
             .tag(&format!("smooth_rock/{}", set_name))
             .tag(set_name);
-        generate_shapes(r, smooth, true);
+        generate_shapes(r, smooth, true, "stone");
     }
     if let Some(bricks) = bricks {
         stone(r, bricks)
             .tag("bricks")
             .tag(&format!("bricks/{}", set_name))
             .tag(set_name);
-        generate_shapes(r, bricks, true);
+        generate_shapes(r, bricks, true, "stone");
     }
     if let Some(cracked_bricks) = cracked_bricks {
         stone(r, cracked_bricks)
             .tag("cracked_bricks")
             .tag(&format!("cracked_bricks/{}", set_name));
-        generate_shapes(r, cracked_bricks, true);
+        generate_shapes(r, cracked_bricks, true, "stone");
     }
     if let Some(mossy_bricks) = mossy_bricks {
         stone(r, mossy_bricks)
             .tag("mossy_bricks")
             .tag(&format!("mossy_bricks/{}", set_name));
-        generate_shapes(r, mossy_bricks, true);
+        generate_shapes(r, mossy_bricks, true, "stone");
     }
     if let Some(tiles) = tiles {
         stone(r, tiles)
             .tag("tiles")
             .tag(&format!("tiles/{}", set_name))
             .tag(set_name);
-        generate_shapes(r, tiles, true);
+        generate_shapes(r, tiles, true, "stone");
     }
     if let Some(cracked_tiles) = cracked_tiles {
         stone(r, cracked_tiles)
             .tag("cracked_tiles")
             .tag(&format!("cracked_tiles/{}", set_name));
-        generate_shapes(r, cracked_tiles, true);
+        generate_shapes(r, cracked_tiles, true, "stone");
     }
     if let Some(mossy_tiles) = mossy_tiles {
         stone(r, mossy_tiles)
             .tag("mossy_tiles")
             .tag(&format!("mossy_tiles/{}", set_name));
-        generate_shapes(r, mossy_tiles, true);
+        generate_shapes(r, mossy_tiles, true, "stone");
     }
     if let Some(pillar) = pillar {
         stone(r, pillar)
@@ -732,6 +742,13 @@ fn seat<'a>(r: &'a mut Registry, block: &'static Block, color_name: &str, tint: 
         })
         .tab(&crate::tabs::FUNCTIONAL)
 }
+
+/// Water `pos` for two in-game days, refreshing any watering already there.
+pub(crate) fn water_farmland(w: &World, pos: BlockPos) {
+    WATERED_STATE.grant(w, pos, WATERED_TICKS);
+    w.prop_set(pos, "watered", "true");
+}
+
 /// Sand and gravel: with nothing under them they fall as an entity and land as a block.
 pub fn register(r: &mut Registry) {
     r.condition(&GRASS_COVER, |ctx| {
@@ -748,6 +765,16 @@ pub fn register(r: &mut Registry) {
             && w.parts(above)
                 .into_iter()
                 .all(|block| liquid_of(block).is_none() && (NON_FULL_BLOCK.on_block(block) || AIR_LIKE.on_block(block)))
+    });
+    // Temporary block states are read from their components, not their block properties. The
+    // properties only drive how a block looks.
+    r.condition(&BLOCK_STATE_ACTIVE, |c| {
+        let Some(w) = c.world() else { return false };
+        c.arg() == "watered" && WATERED_STATE.active(&w, block_pos_of(c.pos()))
+    });
+    r.condition(&CROP_SOIL_WATERED, |c| {
+        let Some(w) = c.world() else { return false };
+        WATERED_STATE.active(&w, block_pos_of(c.pos()).below())
     });
     r.block(&DIRT)
         .sound_group("gravel")
@@ -1038,7 +1065,7 @@ pub fn register(r: &mut Registry) {
                 .set(&FUEL, 300)
                 .tab(&crate::tabs::BUILDING);
             if i == 0 {
-                generate_shapes(r, h, false);
+                generate_shapes(r, h, false, "planks");
             }
         }
         board(r, board_block, 4.0)
@@ -1121,6 +1148,7 @@ pub fn register(r: &mut Registry) {
             .replaceable()
             .needs_below("#plant_soil")
             .tint_kind(&tints::GRASS)
+            .tag("plant")
             .tab(&crate::tabs::NATURAL);
         if texture == "bluegrass" {
             b.tag("dye_source/blue");
@@ -1135,6 +1163,7 @@ pub fn register(r: &mut Registry) {
         // .state_where("half=upper", |s| s.texture("tall_tallgrass_top"))
         // .state_where("half=lower", |s| s.needs_below("#plant_6oil"))
         .tint_kind(&tints::GRASS)
+        .tag("plant")
         .tab(&crate::tabs::NATURAL);
     plant(r, &DANDELION, "flower_dandelion").tag("dye_source/yellow");
     plant(r, &ROSE, "flower_rose").tag("dye_source/red");
@@ -1188,6 +1217,7 @@ pub fn register(r: &mut Registry) {
         .hitbox([0.0; 3], [16.0, 4.0, 16.0])
         .tint_kind(&tints::GRASS)
         .not_solid()
+        .tag("plant")
         .tab(&crate::tabs::NATURAL);
 
     for (sapling, texture, tree_kind, shape) in [
@@ -1246,28 +1276,92 @@ pub fn register(r: &mut Registry) {
         .on_grow(|e| grow_column(e, &CACTUS))
         .tag("dye_source/green")
         .tab(&crate::tabs::NATURAL);
-    r.block(&WHEAT)
-        .sound_group("grass")
-        .prop("age", 0..=7)
-        .states(|p, s| {
-            let age = p.int("age") as usize;
-            let height = [3.0, 6.0, 7.0, 10.0, 11.0, 13.0, 14.0, 15.0][age];
-            s.texture(&format!("wheat_stage_{age}"))
-                .hitbox([2.0, 0.0, 2.0], [14.0, height, 14.0])
-        })
-        .plant()
-        .needs_below("#crop_soil")
-        .no_item()
-        .grows(205.0, 9);
-    // Modern's: unripe gives its seed back, ripe gives the wheat and up to 3 more seeds.
+    fn crop<'a>(r: &'a mut Registry, block: &'static Block, name: &'static str) -> BlockBuilder<'a> {
+        r.block(block)
+            .sound_group("grass")
+            .prop("age", 0..=7)
+            .states(move |p, s| {
+                let age = p.int("age") as usize;
+                let height = [3.0, 6.0, 7.0, 10.0, 11.0, 13.0, 14.0, 15.0][age];
+                s.texture(&format!("{name}_stage_{age}"))
+                    .hitbox([2.0, 0.0, 2.0], [14.0, height, 14.0])
+            })
+            .plant()
+            .needs_below("#crop_soil")
+            .tag("crop")
+            .no_item()
+    }
+    fn regular_growth(b: BlockBuilder, mean_step: f32) -> BlockBuilder {
+        b.rule(
+            Rule::random(mean_step)
+                .grows()
+                .when(Cond::light(9, 15) & (Cond::from(&CROP_SOIL_WATERED) | Cond::chance(0.2))),
+        )
+    }
+    fn use_harvest(u: &mut Use, item: &'static str) -> bool {
+        let (w, pos) = (u.world(), u.pos());
+        if w.prop_int(pos, "age") != Some(7) {
+            return false;
+        }
+        w.spawn_item(block_center(pos), Item::named(item).stack(1));
+        w.prop_set(pos, "age", "5");
+        true
+    }
+    regular_growth(crop(r, &WHEAT, "wheat"), 205.0);
     r.loot(&WHEAT)
-        .pool(Pool::new().when(Cond::state("age=7")).item("wheat"))
-        .pool(Pool::new().entry(Entry::item("wheat_seeds")))
+        .pool(
+            Pool::new()
+                .when(
+                    Cond::state("age=0")
+                        | Cond::state("age=1")
+                        | Cond::state("age=2")
+                        | Cond::state("age=3")
+                        | Cond::state("age=4")
+                        | Cond::state("age=5")
+                        | Cond::state("age=6"),
+                )
+                .entry(Entry::item("wheat_seeds")),
+        )
         .pool(
             Pool::new()
                 .when(Cond::state("age=7"))
-                .entry(Entry::item("wheat_seeds").count(0, 3)),
+                .entry(Entry::item("wheat").count(1, 2)),
         );
+    regular_growth(crop(r, &TOMATO, "tomato"), 410.0).on_use(move |u| use_harvest(u, "tomato"));
+    r.loot(&TOMATO)
+        .pool(Pool::new().entry(Entry::item("tomato_seeds")))
+        .pool(Pool::new().when(Cond::state("age=7")).item("tomato"));
+    regular_growth(crop(r, &CARROT, "carrot"), 205.0);
+    r.loot(&CARROT)
+        .pool(Pool::new().entry(Entry::item("carrot_seeds")))
+        .pool(Pool::new().when(Cond::state("age=7")).item("carrot"))
+        .pool(Pool::new().when(Cond::state("age=7")).item("carrot_seeds"));
+    regular_growth(crop(r, &CUCUMBER, "cucumber"), 410.0).on_use(move |u| use_harvest(u, "cucumber"));
+    r.loot(&CUCUMBER)
+        .pool(Pool::new().entry(Entry::item("cucumber_seeds")))
+        .pool(Pool::new().when(Cond::state("age=7")).item("cucumber"));
+    regular_growth(crop(r, &POTATO, "potato"), 205.0);
+    r.loot(&POTATO)
+        .pool(Pool::new().entry(Entry::item("potato")))
+        .pool(
+            Pool::new()
+                .when(Cond::state("age=7"))
+                .entry(Entry::item("potato").count(1, 2)),
+        );
+    regular_growth(crop(r, &CABBAGE, "cabbage"), 205.0);
+    r.loot(&CABBAGE)
+        .pool(Pool::new().entry(Entry::item("cabbage_seeds")))
+        .pool(Pool::new().when(Cond::state("age=7")).item("cabbage"))
+        .pool(Pool::new().when(Cond::state("age=7")).item("cabbage_seeds"));
+    regular_growth(crop(r, &PEPPER, "pepper"), 410.0).on_use(move |u| use_harvest(u, "pepper"));
+    r.loot(&PEPPER)
+        .pool(Pool::new().entry(Entry::item("pepper_seeds")))
+        .pool(Pool::new().when(Cond::state("age=7")).item("pepper"));
+    // Modern's: unripe gives its seed back, ripe gives the wheat and up to 3 more seeds.
+    WATERED_STATE.on_expire(r, |w, pos| {
+        w.prop_set(pos, "watered", "false");
+    });
+    r.instance_component(&WATERED, Until { at: 0 }, component_flags::SAVE);
     r.block(&FARMLAND)
         .sound_group("gravel")
         .texture("dirt")
@@ -1276,6 +1370,14 @@ pub fn register(r: &mut Registry) {
         .hardness(0.6)
         .mined_by("shovel", tool_tier::HAND)
         .drops("dirt", 1)
+        .prop("watered", ["false", "true"])
+        .states(|p, s| s.top(if p.is("watered", "true") { "farmland_wet" } else { "farmland" }))
+        .attach(&WATERED)
+        .rule(
+            Rule::random(5.0)
+                .when(Cond::raining() & Cond::sky_min(14) & !Cond::with(&BLOCK_STATE_ACTIVE, "watered"))
+                .call(|e| water_farmland(&e.world(), e.pos())),
+        )
         .tab(&crate::tabs::NATURAL);
 
     glass(r, &GLASS).tag("glass").tab(&crate::tabs::BUILDING);
@@ -1374,7 +1476,7 @@ pub fn register(r: &mut Registry) {
         .tag("bricks")
         // .tag("bricks/clay")
         .tab(&crate::tabs::BUILDING);
-    generate_shapes(r, &BRICKS, true);
+    generate_shapes(r, &BRICKS, true, "stone");
 
     stone_blockset(
         r,
@@ -1433,7 +1535,7 @@ pub fn register(r: &mut Registry) {
         .hardness(0.8)
         .mined_by("pickaxe", 0)
         .tab(&crate::tabs::BUILDING);
-    generate_shapes(r, &SANDSTONE, false);
+    generate_shapes(r, &SANDSTONE, false, "stone");
     wall(r, "sandstone")
         .texture("sandstone_side")
         .top("sandstone_top")

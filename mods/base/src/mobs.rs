@@ -3,20 +3,66 @@
 use weft_sdk::ai;
 use weft_sdk::*;
 
+use crate::blocks::{DIRT, GRASS};
 use base_api::entities::*;
 use base_api::items::{ARROW as ARROW_ITEM, BOW, EGG};
 
 value! {
     struct Breeding { fed_until: u64, ready_at: u64 }
 }
+value! {
+    struct Sex { male: bool }
+}
+
 static BREEDING: Component<Breeding> = Component::named("base:breeding");
 static GRAIN: Tag = Tag::named("livestock_feed/grain");
+static VEGETABLES: Tag = Tag::named("vegetable");
 static SEEDS: Tag = Tag::named("livestock_feed/seeds");
+static SEX: Component<Sex> = Component::named("male");
+/// Server-only marker: 0 until a loaded cow has had its sexed look applied.
+static COW_LOOK: Component<u32> = Component::named("base:cow_look");
+/// Server-only marker: 0 until a loaded sheep has had its sexed look applied.
+static SHEEP_LOOK: Component<u32> = Component::named("base:sheep_look");
+/// Server-only marker: 0 until a loaded pig has had its sexed look applied.
+static PIG_LOOK: Component<u32> = Component::named("base:pig_look");
+/// Server-only marker: 0 until a loaded chicken has had its sexed look applied.
+static CHICKEN_LOOK: Component<u32> = Component::named("base:chicken_look");
 
 /// Ticks of whatever a mob counts: a skeleton's reload, a chicken's next egg.
 static FUSE: Component<u32> = Component::named("fuse");
+static SHEARED: Component<u32> = Component::named("base:sheep_sheared");
+/// When a sheared sheep stops wandering and starts looking for grass, in `World::game_time` ticks.
+static GRAZE_AT: Component<u64> = Component::named("base:sheep_graze_at");
+static SHEARS: Tag = Tag::named("tools/shears");
+/// How long a sheared sheep wanders bald before it looks for grass (one minute).
+const GRAZE_DELAY_TICKS: u32 = 20 * 240;
 
-use base_api::entities::COW;
+static PREGNANCY: Event<u64> = Event::named("pregnancy");
+static GROWUP: Event<u64> = Event::named("growup");
+static COW_MALE: EntityKind = EntityKind::named("base:cow_male");
+static COW_FEMALE: EntityKind = EntityKind::named("base:cow_female");
+static SHEEP_MALE: EntityKind = EntityKind::named("base:sheep_male");
+static SHEEP_FEMALE: EntityKind = EntityKind::named("base:sheep_female");
+static PIG_MALE: EntityKind = EntityKind::named("base:pig_male");
+static PIG_FEMALE: EntityKind = EntityKind::named("base:pig_female");
+static CHICKEN_MALE: EntityKind = EntityKind::named("base:chicken_male");
+static CHICKEN_FEMALE: EntityKind = EntityKind::named("base:chicken_female");
+
+fn set_cow_look(w: &World, id: u64, male: bool) {
+    w.set_appearance(id, Some(if male { COW_MALE.name() } else { COW_FEMALE.name() }));
+}
+
+fn set_sheep_look(w: &World, id: u64, male: bool) {
+    w.set_appearance(id, Some(if male { SHEEP_MALE.name() } else { SHEEP_FEMALE.name() }));
+}
+
+fn set_pig_look(w: &World, id: u64, male: bool) {
+    w.set_appearance(id, Some(if male { PIG_MALE.name() } else { PIG_FEMALE.name() }));
+}
+
+fn set_chicken_look(w: &World, id: u64, male: bool) {
+    w.set_appearance(id, Some(if male { CHICKEN_MALE.name() } else { CHICKEN_FEMALE.name() }));
+}
 
 pub fn register(r: &mut Registry) {
     // The engine's player kind, drawn as the same humanoid as the zombie.
@@ -111,6 +157,31 @@ pub fn register(r: &mut Registry) {
         }
     });
     r.shaped(&crate::recipes::CRAFTING, "bow", 1, &[" s#", "s #", " s#"], &[('s', "#stick"), ('#', "#string")]);
+    r.entity_component(&SHEARED, 0u32, component_flags::SAVE | component_flags::SYNC_WATCHERS);
+    r.entity_component(&GRAZE_AT, 0u64, component_flags::SAVE);
+    fn shear(e: &mut EntityEvent) -> bool {
+        let (w, sheep, player) = (e.world(), e.entity(), e.other());
+        if w.component(sheep, &SHEARED).is_some_and(|s| s != 0) {
+            return false;
+        }
+        let slot = w.selected_slot(player);
+        let held = w.inventory(player).get(slot);
+        if !SHEARS.on_item(held.item) {
+            return false;
+        }
+        if let Some(sheared) = w.component_mut(sheep, &SHEARED) {
+            *sheared = 1;
+        }
+        w.set_component(sheep, &GRAZE_AT, w.game_time() + GRAZE_DELAY_TICKS as u64);
+        let pos = w.entity(sheep).map_or(Vec3::ZERO, |s| s.pos);
+        let n = 1 + w.random_below(3);
+        w.spawn_item(Vec3::new(pos.x, pos.y + 0.5, pos.z), Item::named("base:white_wool").stack(n));
+
+        if !w.creative(player) {
+            w.inventory(player).set(slot, held.add_wear(1));
+        }
+        true
+    }
     // Vanilla's arrow: 0.05 a tick down, stuck a minute where it hits a block.
     r.entity(&ARROW)
         .no_egg()
@@ -120,18 +191,153 @@ pub fn register(r: &mut Registry) {
         .walk_speed(0.0)
         .attribute(&attribute::GRAVITY, 0.625)
         .projectile(Projectile::new().sticks(1200));
+
+    // Timer for entities that have children
+    r.on_event(&GROWUP, |events| {
+        let w = events.world();
+
+        for &id in events.iter() {
+            let s = w.entity(id).unwrap().size;
+            w.set_size(id, Some(abi::EntitySize { width: s.width * 2.0, height: s.height * 2.0, eye: s.eye * 2.0 }));
+        }
+    });
+
+    // Timer for entities that get pregnant
+    r.on_event(&PREGNANCY, |events| {
+        let w = events.world();
+
+        for &id in events.iter() {
+            let s = w.entity(id).unwrap();
+
+            let child = w.spawn(s.kind, s.pos);
+            if child == 0 {
+                continue;
+            }
+            let s = w.entity(child).unwrap().size;
+            w.set_size(
+                child,
+                Some(abi::EntitySize { width: s.width / 2.0, height: s.height / 2.0, eye: s.eye / 2.0, ..Default::default() }),
+            );
+            w.timer(child, 6000, &GROWUP, child);
+            w.set_component(child, &BREEDING, Breeding { fed_until: 0, ready_at: w.game_time() + 24000 });
+            w.set_component(child, &SEX, Sex { male: w.random_below(2) != 0 });
+            w.set_component(id, &BREEDING, Breeding { fed_until: 0, ready_at: w.game_time() + 6000 });
+        }
+    });
+
+    // Sexes for animals
+    r.entity_component(&SEX, Sex { male: false }, component_flags::SAVE);
+    r.entity_component(&COW_LOOK, 0u32, 0);
+    r.system(&COW_LOOK, |batch| {
+        let w = batch.world();
+        for (owner, done, _) in batch.iter_mut() {
+            if *done != 0 {
+                continue;
+            }
+            if let Some(sex) = w.component(owner.entity, &SEX) {
+                set_cow_look(&w, owner.entity, sex.male);
+                *done = 1;
+            }
+        }
+    });
+    r.entity_component(&SHEEP_LOOK, 0u32, 0);
+    r.system(&SHEEP_LOOK, |batch| {
+        let w = batch.world();
+        for (owner, done, _) in batch.iter_mut() {
+            if *done != 0 {
+                continue;
+            }
+            if let Some(sex) = w.component(owner.entity, &SEX) {
+                set_sheep_look(&w, owner.entity, sex.male);
+                *done = 1;
+            }
+        }
+    });
+    r.entity_component(&PIG_LOOK, 0u32, 0);
+    r.system(&PIG_LOOK, |batch| {
+        let w = batch.world();
+        for (owner, done, _) in batch.iter_mut() {
+            if *done != 0 {
+                continue;
+            }
+            if let Some(sex) = w.component(owner.entity, &SEX) {
+                set_pig_look(&w, owner.entity, sex.male);
+                *done = 1;
+            }
+        }
+    });
+    r.entity_component(&CHICKEN_LOOK, 0u32, 0);
+    r.system(&CHICKEN_LOOK, |batch| {
+        let w = batch.world();
+        for (owner, done, _) in batch.iter_mut() {
+            if *done != 0 {
+                continue;
+            }
+            if let Some(sex) = w.component(owner.entity, &SEX) {
+                set_chicken_look(&w, owner.entity, sex.male);
+                *done = 1;
+            }
+        }
+    });
+
+    r.on_event(&actions::SPAWN, |batch| {
+        let w = batch.world();
+
+        for spawned in batch.iter() {
+            if spawned.kind != SHEEP.id() && spawned.kind != COW.id() && spawned.kind != PIG.id() && spawned.kind != CHICKEN.id() {
+                continue;
+            }
+
+            let random = w.random_below(2) != 0;
+            w.set_component(spawned.entity, &SEX, Sex { male: random });
+
+            if spawned.kind == COW.id() {
+                set_cow_look(&w, spawned.entity, random);
+                w.set_component(spawned.entity, &COW_LOOK, 1u32);
+            } else if spawned.kind == SHEEP.id() {
+                set_sheep_look(&w, spawned.entity, random);
+                w.set_component(spawned.entity, &SHEEP_LOOK, 1u32);
+            } else if spawned.kind == PIG.id() {
+                set_pig_look(&w, spawned.entity, random);
+                w.set_component(spawned.entity, &PIG_LOOK, 1u32);
+            } else if spawned.kind == CHICKEN.id() {
+                set_chicken_look(&w, spawned.entity, random);
+                w.set_component(spawned.entity, &CHICKEN_LOOK, 1u32);
+            }
+        }
+    });
+
     r.entity(&SHEEP)
+        .attach(&SHEARED)
+        .attach(&GRAZE_AT)
         .attach(&BREEDING)
-        .on_interact(|e| feed(e, &SHEEP, &GRAIN))
+        .attach(&SEX)
+        .attach(&SHEEP_LOOK)
+        .on_interact(|e| {
+            let w = e.world();
+            let player = e.other();
+            let held = w.inventory(player).get(w.selected_slot(player));
+            if SHEARS.on_item(held.item) { shear(e) } else { feed(e, &SHEEP, &GRAIN) }
+        })
         .hitboxes(sheep_parts())
         .tag("livestock")
         .size(0.9, 1.3)
         .max_health(8.0)
         .walk_speed(2.3)
         .passive()
-        .brain(passive(&GRAIN));
+        .brain(passive(&GRAIN).rule(sheep_graze()));
+    r.client_entity_frame(&SHEEP, |c, e| {
+        if c.component_of(e.id(), &SHEARED).is_some_and(|s| s != 0) {
+            for bone in ["wool", "leg0_wool", "leg1_wool", "leg2_wool", "leg3_wool"] {
+                c.bone_scale(e.id(), bone, [0.0; 3]);
+            }
+        }
+    });
     r.entity(&CHICKEN)
         .attach(&BREEDING)
+        .attach(&SEX)
+        .attach(&CHICKEN_LOOK)
+        .texture("chicken")
         .on_interact(|e| feed(e, &CHICKEN, &SEEDS))
         .hitboxes(chicken_parts())
         .tag("livestock")
@@ -143,7 +349,9 @@ pub fn register(r: &mut Registry) {
         .brain(passive_chicken());
     r.entity(&PIG)
         .attach(&BREEDING)
-        .on_interact(|e| feed(e, &PIG, &GRAIN))
+        .attach(&SEX)
+        .attach(&PIG_LOOK)
+        .on_interact(|e| feed(e, &PIG, &VEGETABLES))
         .hitboxes(pig_parts())
         .tag("livestock")
         .sound("ambient")
@@ -153,9 +361,11 @@ pub fn register(r: &mut Registry) {
         .max_health(10.0)
         .walk_speed(2.5)
         .passive()
-        .brain(passive(&GRAIN));
+        .brain(passive(&VEGETABLES));
     r.entity(&COW)
         .attach(&BREEDING)
+        .attach(&SEX)
+        .attach(&COW_LOOK)
         .on_interact(|e| feed(e, &COW, &GRAIN))
         .hitboxes(Hitboxes::quadruped())
         .tag("livestock")
@@ -167,6 +377,23 @@ pub fn register(r: &mut Registry) {
         .walk_speed(2.2)
         .passive()
         .brain(passive(&GRAIN));
+    // Look-only kinds for sexed livestock models; the animals keep their own kinds and behavior.
+    r.set_model(&COW, "base:cow_male");
+    r.set_model(&SHEEP, "base:sheep_male");
+    r.set_model(&PIG, "base:pig_male");
+    for (kind, model, texture) in [
+        (&COW_MALE, "base:cow_male", "cow"),
+        (&COW_FEMALE, "base:cow_female", "cow"),
+        (&SHEEP_MALE, "base:sheep_male", "sheep"),
+        (&SHEEP_FEMALE, "base:sheep_female", "sheep"),
+        (&PIG_MALE, "base:pig_male", "pig"),
+        (&PIG_FEMALE, "base:pig_female", "pig"),
+        (&CHICKEN_MALE, "base:chicken", "rooster"),
+        (&CHICKEN_FEMALE, "base:chicken", "chicken"),
+    ] {
+        r.entity(kind).no_egg().texture(texture);
+        r.set_model(kind, model);
+    }
     // Vanilla amounts; meat comes out cooked when the animal burns.
     r.loot(&ZOMBIE)
         .pool(Pool::new().items("rotten_flesh", 0, 2));
@@ -404,16 +631,16 @@ fn feed(e: &mut EntityEvent, kind: &'static EntityKind, food: &Tag) -> bool {
             w.component(n.id, &BREEDING)
                 .is_some_and(|b| b.fed_until > now)
                 && w.block_path_clear(id, n.pos.offset(0.0, 0.25, 0.0))
+                && (w.component(id, &SEX).unwrap().male != w.component(n.id, &SEX).unwrap().male)
         });
     if let Some(other) = partner {
-        let child = w.spawn(kind, state.pos);
-        if child == 0 {
-            return false;
+        if !w.component(id, &SEX).unwrap().male {
+            w.timer(id, 24000 * 3, &PREGNANCY, id);
+        } else {
+            w.timer(other.id, 24000 * 3, &PREGNANCY, other.id);
         }
-        w.set_component(child, &BREEDING, Breeding { fed_until: 0, ready_at: now + 24000 });
-        for parent in [id, other.id] {
-            w.set_component(parent, &BREEDING, Breeding { fed_until: 0, ready_at: now + 6000 });
-        }
+        w.set_component(id, &BREEDING, Breeding { fed_until: 0, ready_at: now + 6000 });
+        w.set_component(other.id, &BREEDING, Breeding { fed_until: 0, ready_at: now + 6000 });
     } else {
         w.set_component(id, &BREEDING, Breeding { fed_until: now + 600, ready_at: 0 });
     }
@@ -450,6 +677,63 @@ fn passive(food: &'static Tag) -> ai::Brain {
             .player_notice_range(10.0),
         )
         .rule(ai::wander(0.5, 10.0))
+}
+
+/// A sheared sheep finds nearby grass, walks onto it and eats it, which regrows its wool.
+fn sheep_graze() -> ai::Rule {
+    ai::Rule::action(
+        "base:sheep_graze",
+        ai::MOVE,
+        |ctx| {
+            let w = ctx.world();
+            if w.component(ctx.id(), &SHEARED).is_none_or(|s| s == 0) {
+                return None;
+            }
+            // Wander bald for a while before starting to look for grass.
+            if w.game_time() < w.component(ctx.id(), &GRAZE_AT).unwrap_or(0) {
+                return None;
+            }
+            let st = w.entity(ctx.id())?;
+            let here = block_pos_of(st.pos);
+            let mut best: Option<(BlockPos, i32)> = None;
+            for dy in -1..=0 {
+                for dz in -6..=6 {
+                    for dx in -6..=6 {
+                        let p = here.offset(dx, dy, dz);
+                        if !GRASS.is(w.block(p)) {
+                            continue;
+                        }
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if best.is_none_or(|(_, b2)| d2 < b2) {
+                            best = Some((p, d2));
+                        }
+                    }
+                }
+            }
+            let (p, _) = best?;
+            let point = Vec3::new(p.x as f64 + 0.5, p.y as f64 + 1.0, p.z as f64 + 0.5);
+            Some(ai::Offer::new(0, 30.0).toward(point, 0.6))
+        },
+        |ctx, phase, offer| {
+            let w = ctx.world();
+            let Some(st) = w.entity(ctx.id()) else { return };
+            let target = offer.point();
+            let (dx, dz) = (st.pos.x - target.x, st.pos.z - target.z);
+            if dx * dx + dz * dz <= 2.0 {
+                let grass = block_pos_of(target).below();
+                if GRASS.is(w.block(grass)) {
+                    w.set_block(grass, DIRT.id());
+                    w.set_component(ctx.id(), &SHEARED, 0);
+                }
+            } else if matches!(phase, ai::Phase::Start | ai::Phase::Update) {
+                w.navigate(ctx.id(), target, offer.speed());
+            }
+        },
+    )
+    .reads(&SHEARED)
+    .reads(&GRAZE_AT)
+    .every(20)
+    .step_every(4)
 }
 
 // Where each of base's mobs is hit, part by part, in the pixels of its model: what its body

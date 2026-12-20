@@ -4,9 +4,10 @@
 use weft_sdk::*;
 
 use crate::blocks::COLORS;
-pub use base_api::recipes::{CRAFTING, SMELTING};
+pub use base_api::recipes::{CRAFTING, SMELTING, FERMENTING};
 const C: &RecipeKind = &CRAFTING;
 const S: &RecipeKind = &SMELTING;
+const F: &RecipeKind = &FERMENTING;
 
 pub fn register(r: &mut Registry) {
     // A crafting table's grid is 3 x 3 in the recipe viewer, whatever a recipe fills of it.
@@ -34,11 +35,11 @@ pub fn register(r: &mut Registry) {
 
     r.shaped(C, "woodcutter", 1, &[" i ", "###"], &[('i', "#ingots/iron"), ('#', "#planks")]);
     r.shaped(C, "crafting_table", 1, &["##", "##"], &[('#', "#planks")]);
+    r.shaped(C, "barrel", 1, &["#-#", "# #", "#-#"], &[('#', "#planks"), ('-', "#board")]);
     r.shaped(C, "furnace", 1, &["###", "# #", "###"], &[('#', "#cobblestone")]);
     r.shaped(C, "chest", 1, &["###", "# #", "###"], &[('#', "#planks")]);
     r.shaped(C, "torch", 4, &["c", "s"], &[('c', "#gems/coal"), ('s', "#stick")]);
     r.shaped(C, "ladder", 3, &["s s", "sss", "s s"], &[('s', "#stick")]);
-    r.shaped(C, "bread", 1, &["www"], &[('w', "#crops/wheat")]);
     r.shaped(C, "paper", 3, &["sss"], &[('s', "sugar_cane")]);
     r.shaped(C, "white_wool", 1, &["ss", "ss"], &[('s', "#string")]);
     r.shaped(C, "bucket", 1, &["i i", " i "], &[('i', "#ingots/iron")]);
@@ -61,7 +62,31 @@ pub fn register(r: &mut Registry) {
     r.shaped(C, "glass_pane", 16, &["###", "###"], &[('#', "glass")]);
     r.shaped(C, "#stained_glass_pane/{m}", 16, &["###", "###"], &[('#', "#stained_glass/{m}")]);
     r.shaped(C, "#window_pane/{m}", 16, &["###", "###"], &[('#', "#window/{m}")]);
+    r.shaped(C, "glass_bottle", 2, &["# #", " # "], &[('#', "#glass")]);
+    r.shaped(C, "bowl", 2, &["# #", " # "], &[('#', "#planks")]);
 
+    r.shapeless(C, "#flour/{m}", 1, &["#mortar", "{m}"], 0)
+        .wear(0, 1);
+    r.shapeless(C, "#dough/{m}", 1, &["water_bottle", "#flour/{m}"], 0);
+    r.shapeless(C, "#dough/{m}", 4, &["water_bucket", "#flour/{m}"], 0)
+        .input_amounts(&[1, 4]);
+    r.shaped(C, "uncooked_bread", 1, &["##"], &[('#', "dough")]);
+    r.shapeless(S, "bread", 1, &["uncooked_bread"], 200);
+    r.shapeless(C, "#cut_vegetable/{m}", 2, &["#knife", "{m}"], 0)
+        .wear(0, 1);
+
+    r.shapeless(C, "vegetable_salad", 1, &["bowl", "cabbage_cut", "cucumber_cut", "tomato_cut"], 0);
+    r.shapeless(F, "pickle", 1, &["cucumber"], 24000);
+
+    for (crop, seed) in [
+        ("wheat", "wheat_seeds"),
+        ("tomato", "tomato_seeds"),
+        ("cucumber", "cucumber_seeds"),
+        // ("potato_berry", "potato_seeds"),
+        ("pepper", "pepper_seeds"),
+    ] {
+        r.shapeless(C, seed, 2, &[crop], 0);
+    }
     // Every mod's `ore_blocks/<m>` packs its `ingots/<m>` or `gems/<m>`, and its ores smelt into them.
     for kind in ["#ingots/{m}", "#gems/{m}"] {
         r.shaped(C, "#ore_blocks/{m}", 1, &["###", "###", "###"], &[('#', kind)]);
@@ -114,10 +139,14 @@ pub fn register(r: &mut Registry) {
         ("hoes", &["XX", " #", " #"]),
         ("swords", &["X", "X", "#"]),
         ("shearss", &[" X", "X "]),
+        ("sickles", &["XXX", "  X", " # "]),
+        ("knifes", &["X", "#"]),
     ] {
         r.shaped(C, &format!("#{tool}/{{m}}"), 1, pattern, &[('X', "#materials/{m}"), ('#', "#stick")]);
     }
     r.shaped(C, "#mortar/{m}", 1, &[" X ", "#X#", " # "], &[('X', "#materials/{m}"), ('#', "#rock")]);
+    r.shaped(C, "watering_can", 1, &["# #", "###", " # "], &[('#', "iron_ingot")]);
+    r.shaped(C, "copper_watering_can", 1, &["# #", "###", " # "], &[('#', "copper_ingot")]);
     for (slot, pattern) in
         crate::items::ARMOR_SLOTS
             .iter()
