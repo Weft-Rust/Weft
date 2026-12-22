@@ -4111,15 +4111,6 @@ impl Dim {
         if sneaking && self.edit_controller(space_id, c, p, state, face, player) {
             return true;
         }
-        if let Some(menu) = opens {
-            // Its inventory menu, or one of its own (a crafting table).
-            let on = self
-                .anchored_part(space_id, c, p, state)
-                .map(|id| crate::server::holder::Inv::own(crate::server::holder::At::Block(id)));
-            self.events
-                .push(DimEvent::OpenMenu { player, menu, on, block: state });
-            return true;
-        }
         let r = self.as_part(space_id, p, state, |d| {
             d.call_block(
                 space_id,
@@ -4137,7 +4128,19 @@ impl Dim {
                 },
             )
         });
-        r.is_some_and(|a| a.handled != 0)
+        if r.is_some_and(|a| a.handled != 0) {
+            return true;
+        }
+        if let Some(menu) = opens {
+            // Its inventory menu, or one of its own (a crafting table).
+            let on = self
+                .anchored_part(space_id, c, p, state)
+                .map(|id| crate::server::holder::Inv::own(crate::server::holder::At::Block(id)));
+            self.events
+                .push(DimEvent::OpenMenu { player, menu, on, block: state });
+            return true;
+        }
+        false
     }
 
     /// What time does to `p` next, in `mean` ticks on average from `from` (an exponential wait
@@ -4657,4 +4660,78 @@ struct Chance {
     part: u32,
     then: Then,
     cond: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::sync::atomic::AtomicU32;
+
+    use super::*;
+    use crate::content::{ModMeta, RawRegistrar};
+    use crate::entries::RawEntry;
+
+    static ON_USE_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn use_block_cb(data: *const c_void, args: *mut c_void) -> u32 {
+        ON_USE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let a = unsafe { &mut *(args as *mut abi::UseArgs) };
+        a.handled = data as usize as u32;
+        0
+    }
+
+    #[test]
+    fn block_on_use_runs_before_opening_menu() {
+        let mut reg = RawRegistrar::new(abi::ModId(0));
+        let owned = |kind, name| RawEntry { owner: abi::ModId(0), ..RawEntry::engine(kind, name) };
+        reg.game.entries.push(owned(ek::MENU, "m:bench"));
+        reg.game.entries.push(
+            owned(ek::BLOCK, "m:handled_gui")
+                .set(abi::comp::block::ON_USE, abi::Callback { func: Some(use_block_cb), data: 1 as *const c_void })
+                .set(abi::comp::block::OPENS, "m:bench".to_string()),
+        );
+        reg.game.entries.push(
+            owned(ek::BLOCK, "m:passthrough_gui")
+                .set(abi::comp::block::ON_USE, abi::Callback { func: Some(use_block_cb), data: std::ptr::null() })
+                .set(abi::comp::block::OPENS, "m:bench".to_string()),
+        );
+        let mods = vec![ModMeta {
+            side: abi::ModSide::Both,
+            revision: 0,
+            id: "m".into(),
+            version: "0.1.0".into(),
+            deps: Vec::new(),
+            after: Vec::new(),
+            before: Vec::new(),
+            order: 0,
+            assets: Default::default(),
+            source: Default::default(),
+        }];
+        crate::content::set(crate::content::freeze(mods, vec![reg], "", Path::new("")).unwrap());
+        let c = content();
+        let handled = c.state_by_name("m:handled_gui").unwrap();
+        let passthrough = c.state_by_name("m:passthrough_gui").unwrap();
+
+        ON_USE_CALLS.store(0, Ordering::Relaxed);
+        let mut dim = Dim::new(0, 1, Arc::new(AtomicU64::new(1)), Default::default());
+
+        assert!(dim.player_use(0, c, IVec3::ZERO, handled, 0, 1, false));
+        assert_eq!(ON_USE_CALLS.load(Ordering::Relaxed), 1);
+        assert!(
+            !dim.events
+                .iter()
+                .any(|e| matches!(e, DimEvent::OpenMenu { .. })),
+            "handled on_use should prevent the menu from opening"
+        );
+
+        assert!(dim.player_use(0, c, IVec3::ZERO, passthrough, 0, 1, false));
+        assert_eq!(ON_USE_CALLS.load(Ordering::Relaxed), 2);
+        assert!(
+            dim.events
+                .iter()
+                .any(|e| matches!(e, DimEvent::OpenMenu { player: 1, block, .. } if *block == passthrough)),
+            "unhandled on_use should fall through to opening the menu"
+        );
+    }
 }
