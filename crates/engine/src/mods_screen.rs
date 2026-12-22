@@ -63,6 +63,33 @@ struct Row {
     entry: Option<IndexMod>,
 }
 
+/// A mod's translated name when available in `lang`, else its catalog name, else its id.
+fn display_name(lang: &crate::ui::lang::Lang, id: &str, fallback: Option<&str>) -> Vec<Span> {
+    let key = format!("mod.{id}.name");
+    if lang.has(&key) {
+        mod_name(lang, id)
+    } else if let Some(name) = fallback.filter(|n| !n.is_empty()) {
+        text::plain(name)
+    } else {
+        text::plain(id)
+    }
+}
+
+fn mod_author(lang: &crate::ui::lang::Lang, id: &str, fallback: Option<&str>) -> String {
+    let key = format!("mod.{id}.authors");
+    if lang.has(&key) { lang.get(&key).to_string() } else { fallback.unwrap_or_default().to_string() }
+}
+
+fn local_mod_icon(m: &crate::content::ModMeta) -> Option<String> {
+    let icon = format!("{}:gui/icon", m.id);
+    if crate::assets::texture_size(&icon).is_some() {
+        return Some(icon);
+    }
+    let file = m.assets.join("textures/gui/icon.png");
+    file.is_file()
+        .then(|| format!("{}{}", crate::ui::render::FILE, file.display()))
+}
+
 impl ModsScreen {
     fn rows(&self, cx: &BuildCx, tab: Tab, dir: &std::path::Path, cache: &std::path::Path) -> Vec<Row> {
         let index = mod_index::index().unwrap_or_default();
@@ -108,18 +135,12 @@ impl ModsScreen {
                             .as_ref()
                             .filter(|_| removable(&m.id))
                             .map_or((State::Local, None), state_of);
-                        let key = format!("mod.{}.authors", m.id);
-                        let author = if cx.lang.has(&key) {
-                            cx.lang.get(&key).to_string()
-                        } else {
-                            e.as_ref().map(|e| e.author.clone()).unwrap_or_default()
-                        };
-                        let icon = format!("{}:gui/icon", m.id);
+                        let icon = local_mod_icon(m).or_else(|| e.as_ref().and_then(|e| mod_index::icon(cache, e)));
                         Row {
                             id: m.id.clone(),
-                            name: mod_name(cx.lang, &m.id),
-                            author,
-                            icon: crate::assets::texture_size(&icon).map(|_| icon),
+                            name: display_name(cx.lang, &m.id, e.as_ref().map(|e| e.name.as_str())),
+                            author: mod_author(cx.lang, &m.id, e.as_ref().map(|e| e.author.as_str())),
+                            icon,
                             verified,
                             state,
                             removable: removable(&m.id),
@@ -137,8 +158,8 @@ impl ModsScreen {
                     let (state, verified) = e.as_ref().map_or((State::Local, None), state_of);
                     rows.push(Row {
                         id: id.clone(),
-                        name: text::plain(e.as_ref().map_or(id.as_str(), |e| e.name.as_str())),
-                        author: e.as_ref().map(|e| e.author.clone()).unwrap_or_default(),
+                        name: display_name(cx.lang, id, e.as_ref().map(|e| e.name.as_str())),
+                        author: mod_author(cx.lang, id, e.as_ref().map(|e| e.author.as_str())),
                         icon: e.as_ref().and_then(|e| mod_index::icon(cache, e)),
                         verified,
                         state,
@@ -154,25 +175,40 @@ impl ModsScreen {
                 index
                     .iter()
                     .filter(|m| self.unverified.get() || m.builds.iter().any(|b| b.verified))
-                    .filter(|m| {
-                        query.is_empty()
-                            || [&m.name, &m.summary, &m.author, &m.id]
-                                .iter()
-                                .any(|t| t.to_lowercase().contains(&query))
-                    })
-                    .map(|m| {
+                    .filter_map(|m| {
+                        let name = display_name(cx.lang, &m.id, Some(&m.name));
+                        let plain_name = text::plain_text(&name);
+                        let author = mod_author(cx.lang, &m.id, Some(&m.author));
+                        if !query.is_empty()
+                            && ![
+                                plain_name.as_str(),
+                                m.name.as_str(),
+                                m.summary.as_str(),
+                                author.as_str(),
+                                m.author.as_str(),
+                                m.id.as_str(),
+                            ]
+                            .iter()
+                            .any(|t| t.to_lowercase().contains(&query))
+                        {
+                            return None;
+                        }
                         let (state, verified) = state_of(m);
-                        Row {
+                        let icon = known_mods()
+                            .find(|o| o.id == m.id)
+                            .and_then(local_mod_icon)
+                            .or_else(|| mod_index::icon(cache, m));
+                        Some(Row {
                             id: m.id.clone(),
-                            name: text::plain(&m.name),
-                            author: m.author.clone(),
-                            icon: mod_index::icon(cache, m),
+                            name,
+                            author,
+                            icon,
                             verified,
                             state,
                             removable: removable(&m.id),
                             toggle: false,
                             entry: Some(m.clone()),
-                        }
+                        })
                     })
                     .collect()
             }
@@ -342,7 +378,7 @@ impl Screen for InstallMods {
                     ui.panel("well", style, |ui| {
                         for m in plan {
                             ui.container(Style::row().gap(4.0).align(Align::Center), |ui| {
-                                ui.text(text::plain(&m.name), "default");
+                                ui.text(display_name(cx.lang, &m.id, Some(&m.name)), "default");
                                 let b = m.fitting().unwrap();
                                 ui.text(text::plain(&b.version), "dim");
                                 badge(
@@ -776,8 +812,10 @@ fn detail(ui: &mut Ui, cx: &BuildCx, r: &Row, dir: &PathBuf, busy: bool, width: 
         if deps.is_empty() {
             label(ui, cx, "mods.nothing_else", &[], "dim");
         }
+        let index = mod_index::index().unwrap_or_default();
         for d in &deps {
-            let name = text::plain_text(&mod_name(cx.lang, d));
+            let fallback = index.iter().find(|m| &m.id == d).map(|m| m.name.as_str());
+            let name = text::plain_text(&display_name(cx.lang, d, fallback));
             badge(ui, cx, "badge_dep", "mods.plain", &[Arg::Text(name)], None);
         }
     });
@@ -849,4 +887,39 @@ fn detail(ui: &mut Ui, cx: &BuildCx, r: &Row, dir: &PathBuf, busy: bool, width: 
             set_enabled(ui, b, !busy);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::Assets;
+    use crate::ui::lang::Lang;
+
+    #[test]
+    fn display_name_and_author_prefer_translations_over_catalog_fallback() {
+        let root = std::env::temp_dir().join(format!("weft-mods-screen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lang_dir = root.join("beauty/lang");
+        std::fs::create_dir_all(&lang_dir).unwrap();
+        std::fs::write(
+            lang_dir.join("en_us.lang"),
+            "mod.beauty_of_nature.name = Beauty of Nature\nmod.beauty_of_nature.authors = Translated Author\n",
+        )
+        .unwrap();
+
+        let assets = Assets::new([], Vec::new());
+        let disabled = [("beauty_of_nature", root.join("beauty"))];
+        let refs: Vec<(&str, &std::path::Path)> = disabled.iter().map(|(id, p)| (*id, p.as_path())).collect();
+        let lang = Lang::load_with_disabled(&assets, &refs, "en_us", false);
+
+        assert_eq!(text::plain_text(&display_name(&lang, "beauty_of_nature", Some("beauty_of_nature"))), "Beauty of Nature");
+        assert_eq!(text::plain_text(&display_name(&lang, "uninstalled_mod", Some("Uninstalled Mod"))), "Uninstalled Mod");
+        assert_eq!(text::plain_text(&display_name(&lang, "bare_id", Some(""))), "bare_id");
+        assert_eq!(text::plain_text(&display_name(&lang, "bare_id", None)), "bare_id");
+        assert_eq!(mod_author(&lang, "beauty_of_nature", Some("Index Author")), "Translated Author");
+        assert_eq!(mod_author(&lang, "uninstalled_mod", Some("Index Author")), "Index Author");
+        assert_eq!(mod_author(&lang, "bare_id", None), "");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

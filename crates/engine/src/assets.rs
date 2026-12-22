@@ -28,6 +28,10 @@ impl Assets {
         self.packs = packs;
     }
 
+    pub(crate) fn packs(&self) -> &[PathBuf] {
+        &self.packs
+    }
+
     /// Re-lists files after they changed on disk (hot reload).
     pub fn rescan(&mut self) {
         let mut files = FxHashSet::default();

@@ -6,6 +6,7 @@
 //! line. Values are templates, see `text.rs`.
 
 use std::cell::RefCell;
+use std::path::Path;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -28,13 +29,37 @@ fn parse(src: &str, into: &mut FxHashMap<String, String>) {
     }
 }
 
+fn parse_prefixed(src: &str, prefix: &str, into: &mut FxHashMap<String, String>) {
+    for (_, k, v) in crate::kv::long_pairs(src) {
+        if k.starts_with(prefix) {
+            into.insert(k.to_string(), v.replace("\\n", "\n"));
+        }
+    }
+}
+
 /// Every mod's file for `code`, then the packs' on top: a pack's file changes only the keys it has.
-fn load_code(assets: &Assets, code: &str) -> FxHashMap<String, String> {
+/// Turned-off mods contribute only their own `mod.<id>.*` metadata keys so the mods screen can
+/// display their translated name, description, author, and URL without letting disabled mods alter
+/// running game translations or colors.
+fn load_code(assets: &Assets, disabled: &[(&str, &Path)], code: &str) -> FxHashMap<String, String> {
     let mut map = FxHashMap::default();
+    let file = format!("{code}.lang");
+    for &(id, root) in disabled {
+        if let Ok(src) = std::fs::read_to_string(root.join("lang").join(&file)) {
+            parse_prefixed(&src, &format!("mod.{id}."), &mut map);
+        }
+    }
     for (name, path) in assets.layers("lang", "lang") {
         if name.ends_with(&format!(":{code}")) {
             if let Ok(src) = std::fs::read_to_string(&path) {
                 parse(&src, &mut map);
+            }
+        }
+    }
+    for pack in assets.packs().iter().rev() {
+        for &(id, _) in disabled {
+            if let Ok(src) = std::fs::read_to_string(pack.join(id).join("lang").join(&file)) {
+                parse_prefixed(&src, &format!("mod.{id}."), &mut map);
             }
         }
     }
@@ -43,8 +68,16 @@ fn load_code(assets: &Assets, code: &str) -> FxHashMap<String, String> {
 
 impl Lang {
     pub fn load(assets: &Assets, code: &str, dev: bool) -> Lang {
-        let fallback = load_code(assets, FALLBACK);
-        let entries = if code == FALLBACK { FxHashMap::default() } else { load_code(assets, code) };
+        let disabled: Vec<(&str, &Path)> = crate::modloader::turned_off()
+            .iter()
+            .map(|m| (m.id.as_str(), m.assets.as_path()))
+            .collect();
+        Self::load_with_disabled(assets, &disabled, code, dev)
+    }
+
+    pub(crate) fn load_with_disabled(assets: &Assets, disabled: &[(&str, &Path)], code: &str, dev: bool) -> Lang {
+        let fallback = load_code(assets, disabled, FALLBACK);
+        let entries = if code == FALLBACK { FxHashMap::default() } else { load_code(assets, disabled, code) };
         Lang { code: code.to_string(), entries, fallback, dev, reported: RefCell::new(FxHashSet::default()) }
     }
 
@@ -132,5 +165,42 @@ mod tests {
         parse("# c\na = one\n    two\n\n\tthree\nb = x\\ny\n", &mut m);
         assert_eq!(m["a"], "one\ntwo\nthree");
         assert_eq!(m["b"], "x\ny");
+    }
+
+    #[test]
+    fn disabled_mods_contribute_only_their_own_metadata() {
+        let root = std::env::temp_dir().join(format!("weft-lang-disabled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let active_lang = root.join("active/lang");
+        let disabled_lang = root.join("disabled/lang");
+        let pack_disabled_lang = root.join("pack/offmod/lang");
+        std::fs::create_dir_all(&active_lang).unwrap();
+        std::fs::create_dir_all(&disabled_lang).unwrap();
+        std::fs::create_dir_all(&pack_disabled_lang).unwrap();
+
+        std::fs::write(active_lang.join("en_us.lang"), "block.base.dirt = Dirt\nmod.active.name = Active Mod\n").unwrap();
+        std::fs::write(
+            disabled_lang.join("en_us.lang"),
+            "mod.offmod.name = Off Mod\nmod.offmod.description = Disabled desc\nmod.offmod.authors = Author A\nmod.offmod.url = https://example.com\nblock.base.dirt = Hijacked\ncolor.default = {#ff0000}\nmod.active.name = Hijacked Active\n",
+        )
+        .unwrap();
+        std::fs::write(disabled_lang.join("fr_fr.lang"), "mod.offmod.name = Mod Desactive\n").unwrap();
+        std::fs::write(pack_disabled_lang.join("fr_fr.lang"), "mod.offmod.description = Description Pack\nblock.base.dirt = Pack Hijack\n")
+            .unwrap();
+
+        let assets = Assets::new([("active".to_string(), root.join("active"))], vec![root.join("pack")]);
+        let disabled = [("offmod", root.join("disabled"))];
+        let refs: Vec<(&str, &Path)> = disabled.iter().map(|(id, p)| (*id, p.as_path())).collect();
+        let lang = Lang::load_with_disabled(&assets, &refs, "fr_fr", false);
+
+        assert_eq!(lang.get("mod.offmod.name"), "Mod Desactive");
+        assert_eq!(lang.get("mod.offmod.description"), "Description Pack");
+        assert_eq!(lang.get("mod.offmod.authors"), "Author A");
+        assert_eq!(lang.get("mod.offmod.url"), "https://example.com");
+        assert_eq!(lang.get("block.base.dirt"), "Dirt");
+        assert_eq!(lang.get("mod.active.name"), "Active Mod");
+        assert!(!lang.has("color.default"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
