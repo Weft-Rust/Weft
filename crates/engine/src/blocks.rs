@@ -1221,7 +1221,7 @@ fn expand_templates(
 }
 
 fn has_source(v: &RawValue) -> bool {
-    v.bytes.windows(7).any(|w| w == b"{source")
+    (v.schema.is_empty() && v.name.contains("{source")) || v.bytes.windows(7).any(|w| w == b"{source")
 }
 
 /// `v` of a block made of `source` (its name) with `{source}` in its texts as that name,
@@ -1269,12 +1269,13 @@ fn of_source(v: RawValue, source: &str, textures: &[String; 6]) -> RawValue {
             .cloned()
             .unwrap_or_default()
     };
+    let name = if v.schema.is_empty() && v.name.contains("{source") { one(&v.name) } else { v.name };
     let bytes = crate::components::map_texts(&v.schema, &v.bytes, &mut f).unwrap_or(v.bytes);
     let text = v
         .text
         .as_ref()
         .map(|_| abi::data::from_bytes::<String>(&bytes).unwrap_or_default());
-    RawValue { bytes, text, ..v }
+    RawValue { name, bytes, text, ..v }
 }
 
 /// A template's state `own` made of `source`'s first state: its textures and light filter; for a
@@ -1346,6 +1347,8 @@ mod tests {
         // No such texture: the next one.
         assert_eq!(list[0].texture, "m:block/log_top");
         assert_eq!(name.text.as_deref(), Some("m:log"));
+        let tag = of_source(RawValue::tag("ores/nickel/{source.mod}/{source.name}"), "m:limestone", &textures);
+        assert_eq!(tag.name, "ores/nickel/m/limestone");
     }
 
     #[test]
@@ -1374,6 +1377,7 @@ mod tests {
                     .set(b::SHAPES_OF, abi::ShapesOf { kind: "first".into(), sources: "m:wood".into(), suffix: "_first".into() })
                     .set(b::DENSITY, 0.6f32),
                 shape("m:second", "_second")
+                    .tag("ores/nickel/{source.name}")
                     .set(b::DENSITY, 0.7f32)
                     .set(b::TEXTURES, abi::FACE_NAMES.map(|face| format!("{{source.{face}}} m:block/overlay"))),
                 edit("#first/*").set(abi::comp::HARDNESS, 2.0f32),
@@ -1420,5 +1424,16 @@ mod tests {
                 assert_eq!(textures[(face - 1) as usize], want, "{name}");
             }
         }
+        let second_states = &blocks.block_values[blocks.block_names["m:wood_second"] as usize].1[0];
+        assert!(
+            second_states
+                .iter()
+                .any(|v| v.schema.is_empty() && v.name == "ores/nickel/wood")
+        );
+        assert!(
+            !second_states
+                .iter()
+                .any(|v| v.name == "ores/nickel/{source.name}")
+        );
     }
 }
