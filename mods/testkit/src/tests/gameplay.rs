@@ -2613,7 +2613,7 @@ pub async fn names_translated(t: T) -> R {
         return Err("no base mod sources".into());
     };
     let root = game.join("mods/base/assets/lang").display().to_string();
-    for lang in ["en_us", "ru_ru"] {
+    for lang in ["en_us", "ru_ru", "zh_cn"] {
         let text = std::fs::read_to_string(format!("{root}/{lang}.lang")).map_err(|e| e.to_string())?;
         let has = |key: String| {
             text.lines()

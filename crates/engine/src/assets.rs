@@ -42,7 +42,7 @@ impl Assets {
     /// `kind` is the top folder ("textures", "lang", "ui", "shaders").
     pub fn path(&self, name: &str, kind: &str, ext: &str) -> Option<PathBuf> {
         let (ns, rel) = name.split_once(':').unwrap_or(("core", name));
-        let file = format!("{kind}/{rel}.{ext}");
+        let file = if kind.is_empty() { format!("{rel}.{ext}") } else { format!("{kind}/{rel}.{ext}") };
         for p in &self.packs {
             let candidate = p.join(ns).join(&file);
             if self.files.contains(&candidate) {
@@ -56,7 +56,7 @@ impl Assets {
     /// `path`, if a resource pack has the file (not only a mod).
     pub fn pack_path(&self, name: &str, kind: &str, ext: &str) -> Option<PathBuf> {
         let (ns, rel) = name.split_once(':').unwrap_or(("core", name));
-        let file = format!("{kind}/{rel}.{ext}");
+        let file = if kind.is_empty() { format!("{rel}.{ext}") } else { format!("{kind}/{rel}.{ext}") };
         self.packs
             .iter()
             .map(|p| p.join(ns).join(&file))
@@ -687,6 +687,26 @@ mod layer_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_kindless_asset_path_stays_under_its_root() {
+        let root = std::env::temp_dir().join(format!("weft_asset_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |p: &str| {
+            let p = root.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        };
+        put("mod/fonts/unifont.hex");
+        put("top/core/fonts/unifont.hex");
+        // Packs are searched first, each file under its namespace.
+        let with_pack = Assets::new([("core".to_string(), root.join("mod"))], vec![root.join("top")]);
+        assert_eq!(with_pack.path("core:fonts/unifont", "", "hex"), Some(root.join("top/core/fonts/unifont.hex")));
+        // Without a pack the core mod's own file is used, not the root of the drive.
+        let alone = Assets::new([("core".to_string(), root.join("mod"))], Vec::new());
+        assert_eq!(alone.path("core:fonts/unifont", "", "hex"), Some(root.join("mod/fonts/unifont.hex")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn rules_go_with_their_picture() {

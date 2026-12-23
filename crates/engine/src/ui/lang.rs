@@ -133,4 +133,17 @@ mod tests {
         assert_eq!(m["a"], "one\ntwo\nthree");
         assert_eq!(m["b"], "x\ny");
     }
+
+    #[test]
+    fn simplified_chinese_is_available() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let assets = Assets::new([("core".to_string(), root)], Vec::new());
+        let languages = Lang::available(&assets);
+        assert!(
+            languages
+                .iter()
+                .any(|(code, name)| code == "zh_cn" && name == "简体中文"),
+            "{languages:?}"
+        );
+    }
 }
